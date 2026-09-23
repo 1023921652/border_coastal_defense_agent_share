@@ -1,0 +1,71 @@
+/* ============================================================
+   边海防指控平台 主题：军事深蓝色板 + Element Plus 变量映射
+   - --bcd-* 是平台自有色板（单一来源）
+   - html:root 映射 --el-*（特异性 0-1-1，与 SDK 主 CSS 同级；
+     SDK CSS 后注入会覆盖同名项，最终由 loader 注入的
+     sdk-override.css 在 SDK 之后收尾还原 —— 见 assistant/loader.ts）
+   - z-index 纪律：页面自有元素 ≤ 100；
+     SDK 阶梯：Panel 99998 < FAB 99999 < EP overlay 100000+ < toast 100002
+   ============================================================ */
+:root {
+  /* 平台色板 */
+  --bcd-bg-0: #081226;            /* 页面最底层 */
+  --bcd-bg-1: #0d1b38;            /* 卡片/面板底 */
+  --bcd-bg-2: #12234a;            /* 悬浮 / hover 层 */
+  --bcd-border: rgba(56, 116, 226, 0.28);
+  --bcd-accent: #2f7bff;          /* 主强调（军蓝，与助手 SDK primaryColor 一致） */
+  --bcd-cyan: #37d5ff;            /* 数据高亮（荧青） */
+  --bcd-text: #d6e4ff;
+  --bcd-text-muted: #7d93c0;
+  --bcd-danger: #ff5c5c;
+  --bcd-warn: #ffb020;
+  --bcd-ok: #34d399;
+}
+
+/* Element Plus 变量映射（在 EP index.css 之后 import 生效） */
+html:root {
+  --el-bg-color: var(--bcd-bg-1);
+  --el-bg-color-overlay: var(--bcd-bg-2);
+  --el-bg-color-page: var(--bcd-bg-0);
+  --el-border-color: var(--bcd-border);
+  --el-border-color-light: var(--bcd-border);
+  --el-border-color-lighter: var(--bcd-border);
+  --el-text-color-primary: var(--bcd-text);
+  --el-text-color-regular: var(--bcd-text);
+  --el-text-color-secondary: var(--bcd-text-muted);
+  --el-text-color-placeholder: var(--bcd-text-muted);
+  --el-color-primary: var(--bcd-accent);
+  --el-fill-color-blank: var(--bcd-bg-1);
+  --el-fill-color-light: var(--bcd-bg-2);
+  --el-disabled-bg-color: var(--bcd-bg-1);
+  --el-mask-color: rgba(4, 10, 24, 0.7);
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--bcd-bg-0);
+  color: var(--bcd-text);
+  font-family: 'Microsoft YaHei', 'PingFang SC', 'Helvetica Neue', Arial, sans-serif;
+}
+
+#app {
+  height: 100%;
+}
+
+/* 主页滚动条（SDK 会全局化 4px 细条，这里在页面容器上保持平台风格） */
+.bcd-app {
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: rgba(56, 116, 226, 0.35);
+    border-radius: 3px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+}

@@ -1,0 +1,22 @@
+// 全局键盘焦点可见性规范（键盘可达性配套）
+//
+// :focus-visible 只在键盘导航时显示焦点环（鼠标点击不显示），
+// 不打扰鼠标用户；:where() 零特异性，组件内局部样式可覆盖。
+// --ba-focus-ring 在 tokens.scss 派生区定义（引用 --ba-header-logo，
+// applyTheme 换主题色后焦点环自动跟随品牌色）。
+:where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--ba-focus-ring, var(--ba-header-logo, #3b82f6));
+  outline-offset: 2px;
+  border-radius: inherit;
+}
+
+// 鼠标点击的即时焦点（:focus 但非 :focus-visible）不画环——浏览器原生行为，
+// 此处显式声明防止组件用 outline:none 全局去除后键盘焦点也丢失。
+// 注意：不写 `outline: none` 全局重置；个别组件需自定义焦点样式时在其内覆盖。
+
+// 滚动容器获焦（tabindex=0 的列表容器）时环贴边可能被 overflow 裁切，
+// 用 inset outline 缓解（offset 2px 向内）
+:where([tabindex="0"]):focus-visible {
+  outline-offset: 0;
+  box-shadow: inset 0 0 0 2px var(--ba-focus-ring, var(--ba-header-logo, #3b82f6));
+}

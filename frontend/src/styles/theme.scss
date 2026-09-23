@@ -1,0 +1,284 @@
+// 全局基础 + Element Plus 深色覆盖
+@use './tokens.scss';
+@use './focus.scss';
+
+* {
+  box-sizing: border-box;
+}
+
+// 文本选区：跟随品牌色（默认 UA 选区浅蓝底在深色主题下与白字低对比）
+::selection {
+  background: var(--ba-brand-dim);
+  color: inherit;
+}
+
+html,
+body,
+#app {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  background: var(--ba-page-bg);
+  color: var(--ba-messages-asst-text);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+// ============ Element Plus 主题变量映射 ============
+// EP 2.x 组件内部全部走 var(--el-xxx, 默认值)，挂 body 的弹层（messagebox /
+// el-dialog / select dropdown / 色板）同样读取 :root 变量 → 一处映射全局生效
+//（含未来新增组件）。值跟随主题 token：深色主题弹层深底浅字，浅色主题自动反转。
+// 选择器用 html:root（特异性 0-1-1）：压过 EP base.css 的 :root（0-1-0），
+// 与样式注入顺序无关——按需样式链晚于本文件注入时不再覆盖映射
+html:root {
+  // 弹层 / 表单底色
+  --el-bg-color: var(--ba-dialog-bg);
+  --el-bg-color-overlay: var(--ba-dialog-bg);
+  // 文字
+  --el-text-color-primary: var(--ba-card-text);
+  --el-text-color-regular: var(--ba-card-text);
+  --el-text-color-secondary: var(--ba-card-muted);
+  --el-text-color-placeholder: var(--ba-input-placeholder);
+  // 边框
+  --el-border-color: var(--ba-card-border);
+  --el-border-color-light: var(--ba-card-border);
+  --el-border-color-lighter: var(--ba-card-border);
+  // 填充（el-input / el-radio 底、option hover）
+  --el-fill-color-blank: var(--ba-card-bg);
+  --el-fill-color-light: var(--ba-card-hover-bg);
+  // 遮罩（el-dialog / messagebox 的 overlay 底）
+  --el-overlay-color-lighter: var(--ba-dialog-overlay);
+  // 对话框阴影：EP 默认固定浅色 --el-box-shadow 不随主题，改由 dialog 组驱动
+  --el-dialog-box-shadow: 0 12px 32px 4px var(--ba-dialog-shadow);
+  // 品牌色（按钮 / 链接 / 选中态；hover 渐变档用 color-mix 与弹层底混合）
+  --el-color-primary: var(--ba-accent-brand);
+  --el-color-primary-light-3: color-mix(in srgb, var(--ba-accent-brand) 70%, var(--ba-dialog-bg));
+  --el-color-primary-light-5: color-mix(in srgb, var(--ba-accent-brand) 50%, var(--ba-dialog-bg));
+  --el-color-primary-light-7: color-mix(in srgb, var(--ba-accent-brand) 30%, var(--ba-dialog-bg));
+  --el-color-primary-light-8: color-mix(in srgb, var(--ba-accent-brand) 20%, var(--ba-dialog-bg));
+  --el-color-primary-light-9: color-mix(in srgb, var(--ba-accent-brand) 10%, var(--ba-dialog-bg));
+  --el-color-primary-dark-2: color-mix(in srgb, var(--ba-accent-brand) 80%, #000);
+  --el-color-success: var(--ba-status-success);
+  --el-color-warning: var(--ba-status-warning);
+  --el-color-danger: var(--ba-accent-danger);
+  --el-color-error: var(--ba-accent-danger);
+  --el-color-info: var(--ba-status-info);
+  // 状态色阶（el-tag light/dark 型、el-message 彩色底等消费 light-3..9 / dark-2）：
+  // 不补则露 EP 浅色主题默认 palette（白系底），深色主题下突兀
+  --el-color-success-light-3: color-mix(in srgb, var(--ba-status-success) 70%, var(--ba-dialog-bg));
+  --el-color-success-light-5: color-mix(in srgb, var(--ba-status-success) 50%, var(--ba-dialog-bg));
+  --el-color-success-light-7: color-mix(in srgb, var(--ba-status-success) 30%, var(--ba-dialog-bg));
+  --el-color-success-light-8: color-mix(in srgb, var(--ba-status-success) 20%, var(--ba-dialog-bg));
+  --el-color-success-light-9: color-mix(in srgb, var(--ba-status-success) 10%, var(--ba-dialog-bg));
+  --el-color-success-dark-2: color-mix(in srgb, var(--ba-status-success) 80%, #000);
+  --el-color-warning-light-3: color-mix(in srgb, var(--ba-status-warning) 70%, var(--ba-dialog-bg));
+  --el-color-warning-light-5: color-mix(in srgb, var(--ba-status-warning) 50%, var(--ba-dialog-bg));
+  --el-color-warning-light-7: color-mix(in srgb, var(--ba-status-warning) 30%, var(--ba-dialog-bg));
+  --el-color-warning-light-8: color-mix(in srgb, var(--ba-status-warning) 20%, var(--ba-dialog-bg));
+  --el-color-warning-light-9: color-mix(in srgb, var(--ba-status-warning) 10%, var(--ba-dialog-bg));
+  --el-color-warning-dark-2: color-mix(in srgb, var(--ba-status-warning) 80%, #000);
+  --el-color-info-light-3: color-mix(in srgb, var(--ba-status-info) 70%, var(--ba-dialog-bg));
+  --el-color-info-light-5: color-mix(in srgb, var(--ba-status-info) 50%, var(--ba-dialog-bg));
+  --el-color-info-light-7: color-mix(in srgb, var(--ba-status-info) 30%, var(--ba-dialog-bg));
+  --el-color-info-light-8: color-mix(in srgb, var(--ba-status-info) 20%, var(--ba-dialog-bg));
+  --el-color-info-light-9: color-mix(in srgb, var(--ba-status-info) 10%, var(--ba-dialog-bg));
+  --el-color-info-dark-2: color-mix(in srgb, var(--ba-status-info) 80%, #000);
+  --el-color-danger-light-3: color-mix(in srgb, var(--ba-accent-danger) 70%, var(--ba-dialog-bg));
+  --el-color-danger-light-5: color-mix(in srgb, var(--ba-accent-danger) 50%, var(--ba-dialog-bg));
+  --el-color-danger-light-7: color-mix(in srgb, var(--ba-accent-danger) 30%, var(--ba-dialog-bg));
+  --el-color-danger-light-8: color-mix(in srgb, var(--ba-accent-danger) 20%, var(--ba-dialog-bg));
+  --el-color-danger-light-9: color-mix(in srgb, var(--ba-accent-danger) 10%, var(--ba-dialog-bg));
+  --el-color-danger-dark-2: color-mix(in srgb, var(--ba-accent-danger) 80%, #000);
+  --el-color-error-light-3: color-mix(in srgb, var(--ba-accent-danger) 70%, var(--ba-dialog-bg));
+  --el-color-error-light-5: color-mix(in srgb, var(--ba-accent-danger) 50%, var(--ba-dialog-bg));
+  --el-color-error-light-7: color-mix(in srgb, var(--ba-accent-danger) 30%, var(--ba-dialog-bg));
+  --el-color-error-light-8: color-mix(in srgb, var(--ba-accent-danger) 20%, var(--ba-dialog-bg));
+  --el-color-error-light-9: color-mix(in srgb, var(--ba-accent-danger) 10%, var(--ba-dialog-bg));
+  --el-color-error-dark-2: color-mix(in srgb, var(--ba-accent-danger) 80%, #000);
+  // loading 遮罩（v-loading 的 .el-loading-mask 底色）：不补露 EP 默认白 90%，
+  // 深色主题下刺眼；走浮层遮罩 token
+  --el-mask-color: var(--ba-dialog-overlay);
+  // 圆角 / 禁用态
+  --el-border-radius-base: var(--ba-radius-sm);
+  --el-disabled-bg-color: var(--ba-card-bg);
+  --el-disabled-text-color: var(--ba-card-muted);
+  --el-disabled-border-color: var(--ba-card-border);
+}
+
+// EP 弹层细节补覆盖（变量映射之外的边框 / 圆角 / 标题层级）
+// 边框 / 标题 / 正文 / 阴影统一走 dialog 组（此前借用 card / shadow 组，预设切换观感不完整）
+.el-message-box {
+  border: 1px solid var(--ba-dialog-border) !important;
+  border-radius: var(--ba-radius-md) !important;
+  box-shadow: 0 12px 32px 4px var(--ba-dialog-shadow) !important;
+
+  .el-message-box__title {
+    color: var(--ba-dialog-title);
+    font-weight: 600;
+  }
+  .el-message-box__message {
+    color: var(--ba-dialog-text);
+  }
+}
+
+.el-dialog {
+  border: 1px solid var(--ba-dialog-border);
+  border-radius: var(--ba-radius-lg);
+  color: var(--ba-dialog-text);
+
+  .el-dialog__title {
+    color: var(--ba-dialog-title);
+  }
+  // 表单文字跟随对话框组（EP 默认走全局 text 色阶 = card 组）
+  .el-form-item__label,
+  .el-input__inner,
+  .el-textarea__inner {
+    color: var(--ba-dialog-text);
+  }
+}
+
+// 色板预定义色块在深底下的可见边框
+.el-color-predefine__color-selector {
+  border-color: var(--ba-card-border);
+}
+
+// Element Plus 主题覆盖
+// 实心主按钮（登录「进入」/弹窗「确定」/新建库等主要操作）→ --ba-button-* 实心组
+.el-button--primary {
+  --el-button-bg-color: var(--ba-button-primary);
+  --el-button-border-color: var(--ba-button-primary);
+  --el-button-hover-bg-color: var(--ba-button-hover);
+  --el-button-hover-border-color: var(--ba-button-hover);
+  // 文字 / 按下态：不补则文字露 EP 默认白、按下态跟 primary-dark-2（accent 组）
+  --el-button-text-color: var(--ba-button-text);
+  --el-button-active-bg-color: var(--ba-button-hover);
+  --el-button-active-border-color: var(--ba-button-hover);
+  --el-button-active-text-color: var(--ba-button-text);
+}
+
+// 朴素/次要按钮 → --ba-button-plain-* 组：EP 默认态按钮（弹窗「取消」等）与
+// .is-plain（登录 dev bootstrap）统一走主题朴素按钮配置。
+// fallback 值保证 token 未注入（首屏异常）时按钮不裸奔
+.el-button:not(.el-button--primary):not(.el-button--danger) {
+  --el-button-bg-color: var(--ba-button-plain-bg, transparent);
+  --el-button-border-color: var(--ba-button-plain-border, var(--el-border-color));
+  --el-button-text-color: var(--ba-button-plain-text, var(--el-text-color-regular));
+  --el-button-hover-bg-color: var(--ba-button-plain-bg-hover, var(--el-fill-color-light));
+  --el-button-hover-border-color: var(--ba-button-plain-border, var(--el-border-color));
+  --el-button-hover-text-color: var(--ba-button-plain-text-hover, var(--el-color-primary));
+  --el-button-active-bg-color: var(--ba-button-plain-bg-hover, var(--el-fill-color));
+  --el-button-active-border-color: var(--ba-button-plain-border, var(--el-border-color));
+  --el-button-active-text-color: var(--ba-button-plain-text-hover, var(--el-color-primary));
+}
+
+.el-collapse,
+.el-collapse-item__header,
+.el-collapse-item__wrap {
+  background: transparent;
+  color: var(--ba-messages-asst-text);
+  border-color: var(--ba-sidebar-border);
+}
+
+.el-collapse-item__content {
+  color: var(--ba-sidebar-muted);
+}
+
+// 滚动条（与 v3 一致：4px 宽，半透明）
+::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--ba-scrollbar-thumb);
+  border-radius: 2px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--ba-scrollbar-thumb-hover);
+}
+
+// Element Plus 弹层 z-index 全局覆盖
+// Panel z-index: 99998，ep 默认从 2000 起递增会被 Panel 盖住，
+// 导致 dialog/messagebox 看不见 / 输入框无法 focus。
+// 强制提升到 100000+，确保任何 ep 弹层都高于 Panel。
+.el-overlay {
+  z-index: 100000 !important;
+}
+.el-overlay-dialog,
+.el-overlay-message-box,
+.el-overlay-image-viewer {
+  z-index: 100001 !important;
+}
+
+// Element Plus popper 弹层 z-index 全局覆盖
+// color-picker / tooltip / dropdown / date-picker 等基于 popperjs 的弹层不经过 .el-overlay，
+// 默认 z-index 2000+ 会被 Panel(99998) 完全遮挡。
+// 强制提升到 100000+，与 overlay 同级（仍低于 messagebox/notification 100001-100002）。
+.el-popper {
+  z-index: 100000 !important;
+}
+
+// ============ ElColorPicker 复位按钮文字覆盖 ============
+// EP 默认"清空"语义不符合主题编辑场景（colors 不允许 null）
+// 重新解释为"复位到打开色板时的颜色"（onColorPickerChange 检测 v===null 时还原）
+// CSS 把"清空"文字替换为"复位"保持视觉一致；textContent 仍是"清空"（aria 暂不动）
+.ba-v3-theme-color-picker-popper {
+  .el-color-footer__link-btn {
+    // 隐藏原"清空"文字（font-size: 0 让 textNode 不占位）
+    font-size: 0;
+    // 用 ::after 显示"复位"
+    &::after {
+      content: '复位';
+      font-size: 12px; // EP 默认 footer 按钮字号
+    }
+  }
+}
+
+// ============ ElNotification 通知样式（消息系统）============
+// 与 .el-overlay 同样原因：ep 默认 z-index 2000+ 远低于 Panel 99998
+// 强制提升到 100000+ 让 toast 在 embed 模式不被 panel 盖住
+.el-notification {
+  z-index: 100002 !important;
+  border-radius: var(--ba-radius-sm) !important;
+  box-shadow: var(--ba-shadow-md) !important;
+  // 右→左滑入（默认 EP 是从右侧出现，这里覆盖动画）
+  animation: ba-v3-notif-slide-in 0.3s cubic-bezier(0.16, 1, 0.3, 1) !important;
+
+  // 自定义 severity 边框（前缀 ba-v3-notif-<severity>）
+  // error 沿用 warning 色阶（与原设计一致），critical 才升级为红
+  &.ba-v3-notif-success { border-left: 4px solid var(--ba-status-success) !important; }
+  &.ba-v3-notif-info { border-left: 4px solid var(--ba-status-info) !important; }
+  &.ba-v3-notif-warning { border-left: 4px solid var(--ba-status-warning) !important; }
+  &.ba-v3-notif-error { border-left: 4px solid var(--ba-status-warning) !important; }
+  &.ba-v3-notif-critical {
+    border-left: 4px solid var(--ba-accent-danger) !important;
+    // critical 持久显示，加底部脉冲提醒
+    animation: ba-v3-notif-slide-in 0.3s cubic-bezier(0.16, 1, 0.3, 1),
+               ba-v3-notif-pulse 2s ease-in-out infinite 0.3s !important;
+  }
+}
+
+@keyframes ba-v3-notif-slide-in {
+  from {
+    transform: translateX(120%);
+    opacity: 0;
+  }
+  to {
+    transform: translateX(0);
+    opacity: 1;
+  }
+}
+
+@keyframes ba-v3-notif-pulse {
+  0%, 100% {
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.2),
+      0 0 0 0 color-mix(in srgb, var(--ba-accent-danger) 50%, transparent);
+  }
+  50% {
+    // 扩散端点全透明：动画插值终点，字面量 transparent
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.2), 0 0 0 8px transparent;
+  }
+}

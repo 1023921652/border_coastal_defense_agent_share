@@ -1,0 +1,52 @@
+/* ============================================================
+   SDK 主样式（defense-assistant.css）全局污染还原层
+   - 由 loader 在 SDK css 之后动态注入（同特异性，后加载者赢）
+   - SDK 污染面：html/body/#app 深色底、html:root 全套 --el-* 深色
+     映射、全局 4px 滚动条 —— 本文件只还原 theme.css 已定义的项
+     （还原目标 = theme.css 的值），SDK 额外定义的 primary 阶梯等
+     深色变量与平台色调兼容，保留
+   - EP 弹层 z-index（100000+）被 SDK 接管为已知项，不还原
+   ============================================================ */
+
+html,
+body,
+#app {
+  margin: 0;
+  height: 100%;
+  background: var(--bcd-bg-0);
+  color: var(--bcd-text);
+  font-family: 'Microsoft YaHei', 'PingFang SC', 'Helvetica Neue', Arial, sans-serif;
+}
+
+html:root {
+  --el-bg-color: var(--bcd-bg-1);
+  --el-bg-color-overlay: var(--bcd-bg-2);
+  --el-bg-color-page: var(--bcd-bg-0);
+  --el-border-color: var(--bcd-border);
+  --el-border-color-light: var(--bcd-border);
+  --el-border-color-lighter: var(--bcd-border);
+  --el-text-color-primary: var(--bcd-text);
+  --el-text-color-regular: var(--bcd-text);
+  --el-text-color-secondary: var(--bcd-text-muted);
+  --el-text-color-placeholder: var(--bcd-text-muted);
+  --el-color-primary: var(--bcd-accent);
+  --el-fill-color-blank: var(--bcd-bg-1);
+  --el-fill-color-light: var(--bcd-bg-2);
+  --el-disabled-bg-color: var(--bcd-bg-1);
+  --el-mask-color: rgba(4, 10, 24, 0.7);
+}
+
+/* 还原 SDK 全局 4px 细滚动条为平台风格（面板内部同样生效，无伤） */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(56, 116, 226, 0.35);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}

@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>边海防智能指控平台</title>
+    <!--
+      智能助手 SDK（vue.global.prod.js / defense-assistant.js / 主 CSS）不在本文件硬编码：
+      由 src/assistant/loader.ts 在运行期动态注入 —— 加载失败可感知、可降级、
+      时序可控（ready 监听先于脚本注入）。产物来源见 scripts/sync-assistant.mjs。
+    -->
+  </head>
+  <body>
+    <div id="app"></div>
+    <!-- #assistant-root 由 main.ts 动态创建并 append 到 body：
+         FAB position:fixed 要求 mount 容器为 body 直系且祖先无 transform -->
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
