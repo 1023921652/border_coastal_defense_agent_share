@@ -192,6 +192,7 @@ async def aexecute(
     for attempt in range(attempts):
         try:
             return await asyncio.to_thread(_execute_sync, ngql, use_space=use_space)
+        # GraphUnavailableError（瞬时连接失败——网络闪断 / get_session 借不到 / 池耗尽）
         except GraphUnavailableError as e:
             last_exc = e
             if attempt + 1 < attempts:

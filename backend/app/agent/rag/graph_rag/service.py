@@ -89,8 +89,7 @@ async def aprofile(
 ) -> TargetBackgroundReport:
     """穿透目标表面伪装：真实控制人 / 团伙网络 / 套牌史 / 地缘规律 一站式报告。"""
     eid = _require_enterprise_id(enterprise_id)
-    hops = min(max_hops or settings.graph_rag_controller_max_hops,
-               settings.graph_rag_controller_max_hops)
+    hops = min(max_hops or settings.graph_rag_controller_max_hops,settings.graph_rag_controller_max_hops)
 
     # 1. 起点解析（表面标识 → vid；跨租户等同不存在）
     start = await repo.afind_target_by_identifier(identifier, eid=eid, target_type=target_type)
@@ -99,6 +98,7 @@ async def aprofile(
     start_vid = start["vid"]
 
     # 2. 控制链 / 套牌链（正向改装去向 + 反向还原前身身份）并行遍历（互不依赖）
+    # 字典结构{'src':, 'dst':, 'eprops':,'edge':}
     controller_edges, sleeve_fwd, sleeve_rev = await asyncio.gather(
         repo.ago_edges([start_vid], "controlled_by", hops),
         repo.ago_edges([start_vid], "sleeve_swap", settings.graph_rag_sleeve_max_steps),
@@ -106,6 +106,7 @@ async def aprofile(
             [start_vid], "sleeve_swap", settings.graph_rag_sleeve_max_steps, reversely=True
         ),
     )
+    # 伪装目标的套牌记录
     sleeve_edges: list[dict[str, Any]] = []
     _seen_sleeve: set[tuple[str, str]] = set()
     for e in sleeve_fwd + sleeve_rev:
@@ -118,6 +119,11 @@ async def aprofile(
     for e in controller_edges + sleeve_edges:
         involved.add(e["src"])
         involved.add(e["dst"])
+    # 所有点的tag和其属性
+    # infos为["vid"] = {
+    #                 "tags": [],
+    #                 "props": {},
+    #             }
     infos = repo.tenant_filter_infos(involved, await repo.afetch_vertices(involved), eid)
     if start_vid not in infos:  # 起点本身被过滤（理论不可能，防御）
         raise GraphTargetNotFoundError(f"target {identifier!r} not found")
@@ -144,6 +150,7 @@ async def aprofile(
         ))
         if terminal.kind == "person":
             controller_terminal_persons.append(terminal.vid)
+    # 拿到的是整个控制链上的人排序，最总控制人在第一个
     controllers.sort(key=lambda c: (-c.hops, c.controller.vid))
 
     # 5. 团伙网络：控制链全体 person 的归属组织 + 组织全成员
