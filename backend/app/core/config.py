@@ -340,34 +340,6 @@ class Settings(BaseSettings):
     log_backup_count: int = 10
     log_level_thread: str = "INFO"
 
-    # ============ 威胁评估 PACT 模型 ============
-    # Score = pact_base_score × P × A × C × T（截断到 [0,100]）
-    # 权重乘积理论区间 [0.0375, 16.0]，base_score = 100/16 = 6.25 让最大理论值 = 100
-    pact_base_score: float = 6.25
-    pact_algo_version: str = "1.0"
-    threat_level_low: float = 0.0       # [low, medium)
-    threat_level_medium: float = 30.0   # [medium, high)
-    threat_level_high: float = 60.0     # [high, critical)
-    threat_level_critical: float = 85.0 # [critical, 100]
-    # 置信度折扣：confidence < 阈值 → final_score × low_confidence_discount
-    confidence_threshold: float = 0.7
-    low_confidence_discount: float = 0.8
-
-    # ============ Defense 租户隔离 ============
-    # True（默认）：repository where 加 enterprise_id 过滤
-    # False：跳过过滤（灰度回退用；切到 False 需重启 pod，进程内一致）
-    defense_tenant_isolation_enabled: bool = True
-
-    # ============ Situation 预评估（调用 situation @tool 前自动批量评估未评估目标）============
-    # 业务背景：defense_targets.threat_level 为 NULL 时聚合 SQL 全为 0，
-    #          主 agent 输出"目标未进行威胁评估"。本开关控制是否在 situation
-    #          subagent service 入口自动批量 PACT 评估未评估目标。
-    # 资源控制：PACT 是纯算法 + DB 写入，对 situation 请求延迟有影响（30s 内完成）
-    situation_pre_evaluate_enabled: bool = True            # 总开关，False 跳过（即时回滚）
-    situation_pre_evaluate_max_targets: int = 200           # 单次评估上限（防 PACT 雪崩）
-    situation_pre_evaluate_concurrency: int = 5            # 并发上限（防 DB 写入压垮）
-    situation_pre_evaluate_timeout_seconds: float = 30.0   # 整体墙钟超时
-
     # ============ 和风天气 QWeather ============
     # 私有化部署 host（用户提供的私有域名）
     qweather_base_url: str = "https://ku3mdb5b4t.re.qweatherapi.com"
@@ -431,6 +403,33 @@ class Settings(BaseSettings):
     # ============ 用户偏好端点限流 ============
     rate_limit_pref_get_per_min: int = 60
     rate_limit_pref_put_per_min: int = 10
+
+    # ============ 算子服务 operator（独立 FastAPI 项目 :8005）============
+    # 四算子：意图识别 / 威胁评估 / 态势综合（真实 LLM）+ 方案生成（规则模板）
+    operator_base_url: str = "http://localhost:8005"
+    operator_connect_timeout_sec: float = 3.0   # 连不上快速失败（算子挂了单目标降级）
+    operator_request_timeout_sec: float = 30.0  # read 放宽：算子内部还要调 LLM
+    operator_max_retries: int = 2
+    operator_backoff_initial_sec: float = 0.5
+
+    # ============ 增量航迹接入链（app/agent/tracks/）============
+    tracks_channel: str = "tracks:incremental"  # 指控平台增量航迹 Redis 频道
+    tracks_window_sec: int = 300                # 时间窗 TTL：过时航迹点自动淘汰
+    # 主控自动激活总开关（演示/排障可关：只入队不激活）
+    tracks_auto_activation_enabled: bool = True
+    # 系统 AuthContext 身份（后台自动激活不走 JWT 链；token 用量记到该用户名下）
+    tracks_system_tenant_id: int = 1
+    tracks_system_user_id: int = 1
+
+    # ============ 态势推送（situation WS 三通道 P0/P1/P2）============
+    situation_channel: str = "situation:cards"  # 研判卡片 Redis 频道
+    situation_ws_max_connections: int = 20      # WS Semaphore 并发上限
+    situation_p1_min_interval_sec: float = 5.0  # P1 弱打扰限频
+    situation_p2_heartbeat_sec: float = 30.0    # P2 静默心跳保底
+
+    # ============ 海防研判子图（app/agent/subagent/maritime/）============
+    maritime_graph_timeout_sec: float = 120.0   # 整图墙钟（覆盖 N 目标 × 2 算子最坏路径）
+    maritime_operator_concurrency: int = 20      # Send 并行算子限流（防打爆 operator）
 
     @model_validator(mode="after")
     def _validate_prod_secrets(self) -> "Settings":

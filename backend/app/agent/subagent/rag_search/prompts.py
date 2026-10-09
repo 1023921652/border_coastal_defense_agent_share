@@ -30,8 +30,6 @@ RAG_SEARCH_SYSTEM_PROMPT = """你是边海空防文档检索专家。任务：�
 
 [约束]
 - 严禁编造未检索到的条款
-- 不做综合研判（→ route_to_threat_assessment）
-- 不查情报数据（→ route_to_intel_query）
 - 不查天气（→ route_to_weather）
 - 直接输出 [输出格式] 内容
 """

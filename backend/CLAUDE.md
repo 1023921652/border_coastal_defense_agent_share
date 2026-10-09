@@ -4,7 +4,7 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-**文档约定**：本文件只保留「不可从代码推导」的知识（设计决策 / 铁律 / 踩过的坑 / 装配顺序）。端点清单读 `app/api/v1/*.py`，配置项读 `app/core/config.py`（按 `# ===` 分组，env 同名大写直接命中），defense 表结构读 `backend/README.md`，各测试内容直接读测试文件。
+**文档约定**：本文件只保留「不可从代码推导」的知识（设计决策 / 铁律 / 踩过的坑 / 装配顺序）。端点清单读 `app/api/v1/*.py`，配置项读 `app/core/config.py`（按 `# ===` 分组，env 同名大写直接命中），各测试内容直接读测试文件。
 
 ## 构建与开发命令
 
@@ -14,10 +14,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 uv sync                          # 安装依赖
 uv run fastapi dev               # 开发服务器 :8000（entrypoint = "app.main:app"）
 uv run pytest                    # 全量测试
-uv run pytest app/tests/test_defense_tenant_isolation.py::test_cross_tenant_fetch_returns_not_found   # 单测
+uv run pytest app/tests/test_time_professional.py -v              # 单文件
 
-uv run python -m app.agent.defense.seed --enterprise-id 1     # dev 模拟数据（幂等；企业不存在 exit 2；--force 跳过检查）
-uv run python -m app.agent.defense.verify                     # 业务自检（含第 8 节租户隔离断言）
 uv run python -m app.agent.rag.graph_rag.seed --enterprise-id 1   # 图谱 seed（幂等；建库走 POST /v1/graph/admin/ensure-schema 或测试 fixture）
 uv run pytest app/tests/test_graph_rag.py -v                      # 图谱集成测试（Nebula 不可达整组 skip）
 ```
@@ -25,23 +23,21 @@ uv run pytest app/tests/test_graph_rag.py -v                      # 图谱集成
 **prod 一次性迁移**（均幂等；默认 dry-run，`--apply` 才执行）。⚠️ **lifespan 的 `Base.metadata.create_all` 已被注释禁用——dev / prod 建表一律走迁移脚本**；且 `create_all` 不会 ALTER 既有表，dev 老库加列同样必须跑对应脚本：
 
 ```bash
-uv run python -m app.agent.defense.migrations.add_enterprise_id --default-enterprise-id 1   # defense 5 表加 enterprise_id + 复合唯一键
-uv run python -m app.agent.defense.migrations.normalize_domain_type_to_vessel --apply       # domain_type 'sea'→'vessel'
-uv run python -m app.agent.defense.migrations.migrate_utc_to_beijing --apply                # UTC→北京墙上时间；⚠️ 重复执行 +16h 不可逆
-uv run python -m app.agent.defense.migrations.add_chat_messages_and_keywords --apply        # chat 3 表（sessions/messages/keywords）
-uv run python -m app.agent.defense.migrations.add_chat_assets --apply                       # chat_assets 资产表
-uv run python -m app.agent.defense.migrations.add_chat_notifications --apply                # notifications 表
-uv run python -m app.agent.defense.migrations.add_token_usages_table --apply                # token_usages（存量管理员须重新登录才有新 scope）
-uv run python -m app.agent.defense.migrations.add_user_sidebar_config --apply               # sidebar_config JSON 列
-uv run python -m app.agent.defense.migrations.add_user_preferences --apply                  # preferences JSON 列（主题 v3 存储）
-uv run python -m app.agent.defense.migrations.add_mineru_categories --apply                 # MinerU v3 三连：
-uv run python -m app.agent.defense.migrations.add_mineru_workspace --apply
-uv run python -m app.agent.defense.migrations.rebuild_mineru_collections --apply            # Milvus schema 变更后必跑
+uv run python -m app.migrations.add_chat_sessions --apply                                     # chat_sessions 表
+uv run python -m app.migrations.add_chat_messages_and_keywords --apply                        # chat messages/keywords 表 + sessions 加列
+uv run python -m app.migrations.add_chat_assets --apply                                       # chat_assets 资产表
+uv run python -m app.migrations.add_chat_notifications --apply                                # notifications 表
+uv run python -m app.migrations.add_token_usages_table --apply                                # token_usages（存量管理员须重新登录才有新 scope）
+uv run python -m app.migrations.add_user_sidebar_config --apply                               # sidebar_config JSON 列
+uv run python -m app.migrations.add_user_preferences --apply                                  # preferences JSON 列（主题 v3 存储）
+uv run python -m app.migrations.add_mineru_categories --apply                                 # MinerU v3 三连：
+uv run python -m app.migrations.add_mineru_workspace --apply
+uv run python -m app.migrations.rebuild_mineru_collections --apply                            # Milvus schema 变更后必跑
 uv run python -m app.agent.rag.mineru_rag.migrations.fix_category_drift --apply
 uv run python -m app.agent.rag.mineru_rag.migrations.add_category_name_unique --apply       # 存量同名库 exit 2，先人工改名再重跑
 uv run python -m app.notifications.migrations.add_displayed_at --apply
 uv run python -m app.notifications.migrations.expand_categories_ops --apply                 # category 扩 'ops'
-uv run python -m app.agent.defense.migrations.restore_asset_urls_in_messages --apply        # 一次性修复历史 data URL→asset://（新数据自动还原）
+uv run python -m app.migrations.restore_asset_urls_in_messages --apply                       # 一次性修复历史 data URL→asset://（新数据自动还原）
 ```
 
 **pytest 配置**（`pyproject.toml`）：`pythonpath=["."]` + `asyncio_mode="auto"`（`async def test_*` 自动识别，无需装饰器）+ session 级 event loop（防 aiomysql 连接跨 loop 复用报 `NoneType send`）。测试一律 `from app.main import app` 绝对导入。
@@ -50,7 +46,7 @@ uv run python -m app.agent.defense.migrations.restore_asset_urls_in_messages --a
 
 ## 外部服务依赖
 
-- **MySQL**：RBAC + defense + chat history + mineru 元信息 + notifications + token_usages。连接层强制 `SET time_zone='+08:00'`（见「时区统一约定」）。
+- **MySQL**：RBAC + chat history + mineru 元信息 + notifications + token_usages（库中可能残留旧 `defense_*` 表，代码零引用不迁移不 drop）。连接层强制 `SET time_zone='+08:00'`（见「时区统一约定」）。
 - **Redis**（`localhost:6379/db=0`）：LangGraph checkpointer（连不上降级无状态 agent）+ slowapi 多 pod 限流 + 语音会话互斥 + mineru 任务状态机。
 - **Milvus**（`http://localhost:19530`）：**版本约定（2026-09 版本对齐事故固化）：server ≥2.5.7（当前 milvusdb/milvus:v2.5.27，禁升 v3 / 禁降 2.4），pymilvus 锁 `>=2.5.7,<2.6`**——chapter schema 依赖 2.5.7+ 的服务端 BM25 Function / `multi_analyzer_params` / SPARSE_INVERTED_INDEX 等特性。不可达时 `/v1/rag/*` 返 503，不拖垮 agent。两个方法面约定：① search/query 前必须 `ensure_loaded`（`app/agent/rag/milvus_lifecycle.py`，server 重启/换版后 load 易失）；② **AsyncMilvusClient 只做数据面**（insert/search/delete/upsert），控制面（has_collection / describe / get_load_state / flush / query_iterator）一律 sync `MilvusClient` 单例 + `asyncio.to_thread`。
 
@@ -78,14 +74,14 @@ app/chat/service.py::stream_chat / nonstream_chat
 
 ### 启动 lifespan（`app/core/lifespan.py`）
 
-1. import 全部 ORM（auth / agent.defense / chat / agent.rag.mineru_rag / notifications / agent.llm.token_usage.models）+ `verify_mysql_timezone()`（dev WARN / prod 拒绝启动）
+1. import 全部 ORM（auth / chat / agent.rag.mineru_rag / notifications / agent.llm.token_usage.models）+ `verify_mysql_timezone()`（dev WARN / prod 拒绝启动）
 2. 预热：jieba 词典、chat_history_root / user_prefs_root 可写探测（失败仅 WARN 降级）
-3. 分组 import 工具，**任一组失败 → 该组降级为 `[]` 不阻塞 agent**：rag_tools(3) / mineru_tools(3) / common_tools(ALL_COMMON_TOOLS=17) / frontend_tools(5) / subagent_tools（supervisor=6 个 `route_to_*`：threat / emergency / intel_query / rag_search / weather / situation；flat=2）
+3. 分组 import 工具，**任一组失败 → 该组降级为 `[]` 不阻塞 agent**：rag_tools(3) / mineru_tools(3) / common_tools(ALL_COMMON_TOOLS=4：time+weather3) / frontend_tools(5) / subagent_tools（supervisor=3 个 `route_to_*`：rag_search / weather / maritime，maritime 独立 try 不拖垮前两者）+ coa_tools（op_coa 独立 try）；flat=1
 4. `tools_context()`（`app/agent/mcp/client.py`）以 stdio 启动 `python -m app.agent.mcp.main` 子进程，yield 期间存活
-5. 按模式装配：**supervisor（默认）** main_tools = time + 5 ui_* + 6 route_to_* + mcp（=12+len(mcp)，rag/mineru/common 下沉 inner agent）；**flat**（`.env` 设 `AGENT_ROUTING_MODE=flat` 灰度回退）全量挂主 agent
+5. 按模式装配：**supervisor（默认）** main_tools = time + 5 ui_* + 3 route_to_* + op_coa + mcp（=11+len(mcp)，rag/mineru/common 下沉 inner agent；构建成功后 `set_auto_agent(app.state.agent)` 注入 tracks 激活器）；**flat**（`.env` 设 `AGENT_ROUTING_MODE=flat` 灰度回退）全量挂主 agent
 6. `set_agent` → `create_agent` + 七层中间件（见下）→ `app.state.agent`（构建失败 → None → HTTP 503）
-7. MinerU 元信息对账（回放 Redis `mineru:meta_pending`）+ **6 个后台任务**：chat 资产孤儿 GC(1h) / persist retry(60s) / chat TTL GC(6h) / notif 双阶段 GC(5min+30min) / mineru 文档一致性 GC(6h) / token 用量 flush
-8. 关闭顺序：cancel 后台任务 → token shutdown flush → **voice_shutdown（须在 redis 前）** → redis pool → mysql engine → mineru/qweather httpx client
+7. MinerU 元信息对账（回放 Redis `mineru:meta_pending`）+ **7 个后台任务**：chat 资产孤儿 GC(1h) / persist retry(60s) / chat TTL GC(6h) / notif 双阶段 GC(5min+30min) / mineru 文档一致性 GC(6h) / token 用量 flush / **tracks subscriber（增量航迹消费，见「1Hz 航迹研判链」）**
+8. 关闭顺序：cancel 后台任务（**tracks subscriber 最前**——先停增量消费防关闭期触发主控 LLM）→ token shutdown flush → **voice_shutdown（须在 redis 前）** → redis pool → mysql engine → mineru/qweather/operator httpx client
 
 三层降级链（改启动顺序必须保留）：MCP 失败 → 无 MCP 的 agent；工具组 import 失败 → 该组 `[]`；agent 构建失败 → 503；Redis 异常 → 无状态 agent。
 
@@ -93,16 +89,16 @@ app/chat/service.py::stream_chat / nonstream_chat
 
 | 路径 | 职责 |
 |---|---|
-| `app/api/v1/` | HTTP 路由（薄包装）：chat（OpenAI 兼容 + `/v1/models`）/ auth / weather / notifications / voice / user_preferences / mineru_rag（33 端点）；`rag` / `contextual_rag` 已注释按需放开 |
-| `app/chat/` | OpenAI 兼容 schemas + 流式/非流式分流（`service.py`）+ `presets.py`（5 条预制问答，前端按钮直发）+ `tool_labels.py`（tool→中文状态文案，与前端 `toolLabels.ts` 镜像）+ `history/`（Chat History v2） |
+| `app/api/v1/` | HTTP 路由（薄包装）：chat（OpenAI 兼容 + `/v1/models`）/ auth / weather / notifications / voice / user_preferences / mineru_rag（33 端点）/ tracks（航迹发布）/ situation（大屏卡片 WS）；`rag` / `contextual_rag` 已注释按需放开 |
+| `app/chat/` | OpenAI 兼容 schemas + 流式/非流式分流（`service.py`）+ `presets.py`（3 条预制问答，前端按钮直发）+ `tool_labels.py`（tool→中文状态文案，与前端 `toolLabels.ts` 镜像）+ `history/`（Chat History v2） |
 | `app/auth/` | RBAC：12 表 ORM / Argon2 + JWT 签发校验 + refresh 旋转 / jti 黑名单 + 用户级 logout_at 黑名单 / PERMISSION_TEMPLATES。`/v1/auth/bootstrap` 仅首次部署用（register+建企业+owner 一条龙），≠ 日常 `register` |
-| `app/agent/main.py` | 主 agent 工厂：路由型 SYSTEM_PROMPT（意图 A 威胁评估 / A2 应急响应 / B0 综合态势 / B-E 情报查询 / E 文档检索 / G 天气 / H 前端 UI / 兜底自处理零工具） |
+| `app/agent/main.py` | 主 agent 工厂：路由型 SYSTEM_PROMPT（E 文档检索 / G 天气 / H 前端 UI / 兜底自处理零工具；defense 意图段已删，E/G/H 编号保留防引用漂移） |
 | `app/agent/llm/` | provider 注册表 + `stream_compat.py`（astream_events v3 兼容）+ `token_usage/`（用量统计子包） |
 | `app/agent/middleware/` | 七层中间件（见「Agent 中间件」） |
-| `app/agent/tool/` | 公共工具层：`_shared/`（repository 裸 async 函数 / exceptions / geo / weather / dt_format）+ 查询 @tool（targets5+zones4+devices2+assessments1）+ weather4 + situation6 + `frontend/`（5 ui_*）。分组常量在 `__init__.py`：`ALL_COMMON_TOOLS(17)` / `INTEL_QUERY_TOOLS(12)` / `RAG_SEARCH_TOOLS(3)` / `WEATHER_TOOLS(4)` / `FRONTEND_TOOLS(5)` / `EMERGENCY_RESPONES_TOOLS(16，拼写是代码原样)` / `SITUATION_TOOLS(6)` |
-| `app/agent/subagent/` | 6 个业务子代理：threat_assessment（PACT 纯算法，无 agent.py）/ emergency_response（LLM 型变体，多 config/context/schemas 文件）/ intel_query / rag_search / weather / situation（此四个为标准 LLM 型 6 文件同构：`agent/service/tools/prompts/exceptions/__init__`） |
+| `app/agent/tool/` | 公共工具层：`_shared/`（exceptions / weather / dt_format / operators——operator 服务 httpx 客户端）+ time + weather3（latlon）+ `frontend/`（5 ui_*）+ `operators.py`（4 算子 @tool）。分组常量在 `__init__.py`：`ALL_COMMON_TOOLS(4)` / `RAG_SEARCH_TOOLS(3)` / `WEATHER_TOOLS(3)` / `FRONTEND_TOOLS(5)` / `MARITIME_TOOLS(3)` |
+| `app/agent/subagent/` | 2 个 LLM 型子代理（rag_search / weather，6 文件同构：`agent/service/tools/prompts/exceptions/__init__`）+ 1 个编排图子代理 `maritime/`（海防研判 StateGraph：Send 并行算子 + gate 推送门禁 + assembly 装配推卡，见「1Hz 航迹研判链」） |
+| `app/agent/tracks/` | 增量航迹接入链：`schemas.py`（TrackPoint）+ `window.py`（TrackWindowRegistry 时间窗 TTL 300s——主控的态势记忆）+ `subscriber.py`（Redis 订阅后台 task）+ `activator.py`（1Hz busy-lock 主控激活） |
 | `app/agent/rag/` | RAG 全家桶：`document_rag/`（全 async）/ `contextual_rag/`（仍 sync）/ `mineru_rag/`（全 async，含 MySQL 三表 + Milvus 双集合）/ `parser/`（MinerU httpx + ZIP→chapters）/ `milvus_lifecycle.py` / `graph_rag/`（NebulaGraph 战术知识图谱，REST `/v1/graph/*`，不接 agent） |
-| `app/agent/defense/` | defense 5 表 ORM（字段见 README.md）+ seed + verify + migrations/（14 脚本）。无 HTTP 路由，业务访问全走 @tool |
 | `app/agent/voice/` | 语音会话状态机 + DashScope ASR/TTS（见「语音实时对话」） |
 | `app/agent/mcp/` | MCP 服务端（stdio）+ client `tools_context()` |
 | `app/notifications/` | 通知：单表 + Redis pubsub SSE + 双阶段 GC + `ops_alert.py`（运维告警） |
@@ -122,17 +118,12 @@ app/chat/service.py::stream_chat / nonstream_chat
 
 ## Agent 工具层与子代理约定
 
-- 主 agent supervisor 模式仅 12 工具（time + 5 ui_* + 6 route_to_*）；兜底对话（身份/闲聊/开发中）由 SYSTEM_PROMPT 自处理零工具调用。
-- **子代理 service 层直接调 `_shared/repository.py` 裸 async 函数**（绕过 @tool 序列化开销）；@tool 包装层只给 flat 模式主 agent 和 inner LLM agent 用。
+- 主 agent supervisor 模式 11 + len(mcp) 工具（time + 5 ui_* + 3 route_to_*（rag_search/weather/maritime）+ op_coa + mcp）；兜底对话（身份/闲聊/开发中/已下线 defense 业务）由 SYSTEM_PROMPT 自处理零工具调用；SYSTEM_PROMPT **I 段**（态势事件）指令主控收到 `[态势事件]` 消息立即调 route_to_maritime 并一句话确认调度。
 - **@tool 层（route_to_*）永远 try/except 返回字符串不抛**，让 agent 可继续对话；但 `TenantContextMissingError` 必须 re-raise（系统级 bug 走 500）。
-- **内层 LLM agent 超时双保险**：`asyncio.wait_for` 墙上时钟（intel=30s / rag=60s / weather=20s / situation=40s）+ `recursion_limit`（25/15/12/20）。
+- **内层 LLM agent 超时双保险**：`asyncio.wait_for` 墙上时钟（rag=60s / weather=20s）+ `recursion_limit`（15/12）。
 - **inner agent 懒加载**：lifespan 不构建，首次调用时双检锁 `asyncio.Lock` 构建；`get_subagent_checkpointer()` 按子代理名 namespace 隔离。
 - **跨 task tenant 兜底**：inner agent.ainvoke 前包 `propagate_tenant_context_from_config(config)`（`app/agent/subagent/_shared.py`）——contextvar 已 set 沿用，否则从 `config["configurable"]` 重建。
 - **子代理扩展范式**（新业务照抄）：① 建 `app/agent/subagent/<name>/` 6 文件包；② `app/agent/tool/__init__.py` 加工具分组常量；③ `lifespan.py` subagent_tools 追加 `route_to_<name>`；④ 主 agent SYSTEM_PROMPT 意图段上移。主 agent 工具数稳定 5-15 个。
-- **PACT 评分**：`Score = min(6.25 × P × A × C × T, 100)`，四因子 clamp；`confidence<0.7` 打 8 折标记低置信。阈值在 `subagent/threat_assessment/thresholds.py`，全局系数在 `app/core/config.py`。
-- **批量评估 + 态势预评估**（`situation/service.py::_pre_evaluate_unassessed`）：调 inner agent 前自动批量评估未评估目标（否则态势聚合全 0）。**6 层降级全 try/except 不抛**（flag off / 缺 `defense:assess` scope / list 异常 / 空 / batch 超时 / 部分失败仅 WARN），态势查询永远能完成。批量核心 `aassess_threat_batch` 永不抛业务异常（转 failed/skipped），乐观锁 `only_if_unassessed=True` 防并发覆盖。
-- **写审计不阻塞**：`aassess_threat` 末尾 `acreate_assessment_log` 失败仅 WARN，同时回写 `defense_targets.threat_level`。
-- **几何查询用 BBox + DECIMAL 双列**（非 POINT）：bbox 预筛 + Python haversine 精筛。
 
 ## RAG 子包（`app/agent/rag/`）
 
@@ -150,7 +141,7 @@ MySQL 四表（sessions / messages / keywords / assets）+ 文件双写（jsonl 
 
 - **永不阻塞主聊天路径**：`apersist_messages` 每条消息独立 try/except，MySQL/文件/jieba 三层失败互不影响；文件 IO 走熔断器（5 次失败 open 60s）。
 - **双写顺序**：MySQL → jieba keywords → 文件；MySQL 幂等命中则后续跳过。manifest 原子写（`.tmp` + `os.replace`）。
-- **跨租户隔离**：repository 全部 where 加 `enterprise_id`，跨租户返 NotFound 不抛 403（防存在性泄露，与 defense 一致）。
+- **跨租户隔离**：repository 全部 where 加 `enterprise_id`，跨租户返 NotFound 不抛 403（防存在性泄露，见「多租户 contextvar 约定」）。
 - **图片资产（Phase 2）**：magic bytes 嗅探 mime（不信客户端 Content-Type）/ **EXIF 强制剥离（军事安全要求，不开关不配置）** / sha256 内容寻址去重（同 enterprise 同 sha 复用行 `ref_count+=1` 不重复写文件）/ 配额软限制 500MB / Range 透传 / LRU + orphan GC（orphan 已挂后台 1h）。历史消息里的 `asset://` 协议在调 LLM 前会换 base64 data URL，持久化时由 `chat/service.py` 还原（老数据跑 `restore_asset_urls_in_messages` 修复）。
 - **TTL**：`_chat_ttl_gc_loop`（6h）按 `chat_ttl_months`（默认 6，0=禁用）逐 enterprise 删过期消息 + 资产 ref_count 级联。
 - 配置集中在 `app/core/config.py` 的 `chat_history_*` / `chat_asset_*` / `chat_ttl_*` 组。
@@ -168,16 +159,40 @@ MySQL 四表（sessions / messages / keywords / assets）+ 文件双写（jsonl 
 
 全双工：AudioWorklet 16k PCM → DashScope 流式 ASR → `stream_chat`（复用主 agent）→ 切句喂 TTS → 24k PCM 下行。`session.py` 状态机 LISTENING→THINKING→SPEAKING，含 barge-in 打断、回声防御（echo guard 拦截 TTS 播放期间 ASR 收到的自身声音）、turn 代际防迟到分片。横切：query `?token=` 认证（4401）/ Redis SET NX 单会话互斥（4409）/ Semaphore 并发上限（4429）/ 60s 心跳。配置见 config.py voice 组（`voice_max_concurrent_sessions=8` 等）。**关闭顺序铁律：`voice_shutdown()` 必须在 redis pool 关闭之前**。语音链路消费 SSE 契约（content delta + tool_status），thinking/ui_action 帧被忽略——改 SSE 帧结构必须跑 `test_chat_stream_v3.py` 确认 voice 兼容。
 
-## Defense 业务与租户隔离（按企业隔离）
+## 1Hz 航迹研判链（tracks → maritime → 三通道推送）
 
-5 张表（zones / devices / targets / threat_assessments / device_status_history，字段详见 `backend/README.md`）全部按 `enterprise_id` 隔离；软删除约定所有查询 `deleted_at IS NULL`（repository 已统一）。**核心机制**：
+「算要每秒算，推要择机推」：指控平台 1Hz 增量航迹 → 全量解算 → 差异门禁过滤 90% 平庸增量 → P0/P1/P2 三通道推卡。
 
-- **contextvar 传递**：HTTP 入口 `with_tenant_context` 设 contextvar → 同 task 内自动透传到 @tool / repository；`_require_tenant()` 在每个 repository 函数开头校验，缺失抛 `TenantContextMissingError`（**@tool 必须 re-raise 不吞**）。
-- **跨租户 = NotFound**：写函数双条件 where + `rowcount==0 → NotFoundError`，不泄露存在性。
-- **强制注入**：`acreate_assessment_log` 内部强制覆写 `enterprise_id`，caller 无法越权写入；`triggered_by` 从 contextvar 取。
-- **Scope gate**：`route_to_threat_assessment` 是写操作，入口校验 `defense:assess` scope，缺权限返「⚠️ 无权限」字符串。其余查询 @tool 任意登录态可调。
-- **异常处理矩阵**：`NotFoundError` → @tool 返「未找到」（200）；`TenantContextMissingError` → 500（ToolErrorMiddleware 白名单保穿透）；`DataAccessError` → @tool 返「查询失败」（200）；`openai.APIError` → SSE error chunk + [DONE]（200）；其余工具异常 → ToolErrorMiddleware 降级 ToolMessage 继续循环（200）。
-- Feature flag `defense_tenant_isolation_enabled` 关闭时 where 放开但 `_require_tenant()` 仍执行。权限 scope 现 28 项（见 `app/auth/permissions.py`）。
+```
+POST /api/v3/tracks/publish → Redis tracks:incremental
+  → subscriber（lifespan 后台 task）→ TrackWindowRegistry（TTL 300s 态势记忆）
+  → activator（busy-lock 跳拍）→ nonstream_chat(主控, thread="supervisor-auto")
+  → route_to_maritime → maritime StateGraph：
+      prepare → [Send×N] intent → join → [Send×N] threat → gate → assemble → END
+      （intent/threat/synthesis 是 operator :8005 的真实 LLM 算子，httpx 客户端在
+        tool/_shared/operators.py；单目标失败降级 status=failed 不阻断整图）
+  → gate 放行 → 卡片 publish situation:cards → WS /api/v3/situation/stream → 大屏
+```
+
+**不可从代码推导的设计决策**：
+
+- **Gate 基线语义（最关键）**：突变判定对比「上次**推送**时的快照（baseline）」而非上一帧——若每帧更新缓存，意图/等级第二帧就「相同」，持久性/降级稳定判定永远无法达成。skip 轮不更新基线；failed 目标冻结旧基线；推送轮整体快照。首轮强制 P2（防重启警报风暴）。
+- **Send 链式 fanout 的 N² 陷阱**：Send 节点的 conditional edges 每实例完成各触发一次（各自只见部分 state），intent→threat 直接链 Send 会把 threat 调用放大 N 倍——**中间加空 join 节点**收敛（普通节点把同 superstep 并行写归一）。`test_maritime.py` barrier 断言是 N² 回归守护。
+- **订阅循环绝不可 await 主控**：主控一轮 30-120s（三层 LLM 算子），在收包循环里 await 会让 pubsub 积压按轮消化、Registry 落后实时态势一整轮——`asyncio.create_task` 发射 + busy-lock 跳拍（drop-stale 取最新快照）。
+- **多 worker 防重复**：Redis `tracks:subscriber_lock`（TTL 30s / 10s 续期）；拿不到锁的进程降级 passive（只入队不激活）。Windows dev 清场必须按 PID 杀进程树，残留进程会持锁把新进程挤成 passive。**锁三操作全走 Lua**（`subscriber.py`）：acquire-or-keep（锁归我原子续期，不归才 NX 抢）+ 重建路径不释放锁（仅任务取消时 Lua 比对删除）——曾有「GET 比对 + DELETE 释放→重抢」写法，因 `str_redis_client` 实际返回 bytes（见坑列表）str 比对恒 False 释放哑掉，单实例看门狗重建后 NX 撞自己未过期的锁，active/passive 每 60s 交替。
+- **`str_redis_client` 名不副实（bytes 陷阱）**：`app/db/redis/clients.py` 双客户端共享同一 connection pool，decode_responses 在 pool 建连接时已定型——`str_redis_client` 的 `decode_responses=True` 实际不生效，`get/hget` 返回 bytes。现有消费方恰好全 bytes 兼容（`int(b"...")` / `json.loads(bytes)` / EXISTS）；**禁止对它的返回值做 str 等值比对**——需要 value 比对（锁/信号量释放）一律放 Lua 里在服务端做。
+- **thread_id `supervisor-auto` 不用冒号**：chat history 文件持久化拿 thread_id 当文件名，冒号在 Windows 非法。
+- 阈值归属：Gate 算法阈值（升级 75/降级 60/持久 5 窗 3 中/置信度门 0.7）在 `maritime/gate.py`；运行参数（P1 限频 5s / P2 心跳 30s / 图墙钟 120s / Send 并发 5）在 config.py。
+- headline 思考型 LLM 首字延迟高，超时须 15s（8s 实测不够，降级模板兜底仍在）。
+- 测试：`test_maritime.py` / `test_tracks_activation.py` / `test_situation_ws.py` / `test_tracks.py` 全部打 `no_db_reset` marker（纯内存单测跳过 conftest 全表 TRUNCATE，单文件 26-42s）。**ts 必须相对当前时间生成**（`_now_iso()` / `_iso(time.time()-N)` helper）——写死历史日期的测试点隔天被 TTL 窗口当过期点清掉，append 返回 0 断言全崩（写测试当天绿、跨天集体红的隐形陷阱）。
+
+## 多租户 contextvar 约定（按企业隔离）
+
+defense 业务已下线（v3，旧 defense_* 表仍在库中但代码零引用），contextvar 租户机制仍是 chat history / MinerU / graph_rag 等的公共底座：
+
+- **contextvar 传递**：HTTP 入口 `with_tenant_context` 设 contextvar → 同 task 内自动透传到 repository；缺失抛 `TenantContextMissingError`（**@tool 必须 re-raise 不吞**，ToolErrorMiddleware 白名单保穿透走 500）。
+- **跨租户 = NotFound**：repository where 加 `enterprise_id`，跨租户返 NotFound 不抛 403（防存在性泄露，chat history / MinerU 同此约定）。
+- 权限 scope 现 25 项（见 `app/auth/permissions.py`；defense:read / defense:assess 已删，zone/target/device/assessment 四个 :read 仅为存量角色数据兼容保留，无代码消费方）。
 
 ## 时区统一约定（v3.0）
 
@@ -189,7 +204,7 @@ MySQL 四表（sessions / messages / keywords / assets）+ 文件双写（jsonl 
 
 - **@tool 返回层铁律**：markdown 里的时间必须经 `fmt_beijing(dt)`（`app/agent/tool/_shared/dt_format.py`，None 安全），**禁止直接 `.isoformat()`**（输出 naive ISO，LLM 误按 UTC 解析再 +8h 双重偏移）。
 - pydantic datetime 字段统一 `BjDatetime`（PlainSerializer → `'2026-08-03T14:00:00+08:00'`，见 `app/auth/schemas.py`）。
-- 启动校验 `verify_mysql_timezone`（dev WARN / prod 拒启动）只校验**连接级时区**不校验数据语义——新环境必须先跑 `migrate_utc_to_beijing --apply`，否则 silent 8h 偏移。
+- 启动校验 `verify_mysql_timezone`（dev WARN / prod 拒启动）只校验**连接级时区**不校验数据语义——存量 UTC 数据需自行确认偏移（原 `migrate_utc_to_beijing` 脚本已随 defense 业务下线移除）。
 - 测试涉及 logging 用**行为断言**（是否抛异常/调用次数）——`app.core.logging` 绑定 stdout 引用，caplog/capsys 拿不到日志文本。
 
 ## 用户偏好学习（main agent 装配的三件套）
@@ -207,7 +222,7 @@ MySQL 四表（sessions / messages / keywords / assets）+ 文件双写（jsonl 
 ## 踩过的坑（关键代码约定）
 
 - **按业务模块组织**：每模块自带 schemas/service/models（参考 `app/auth/`、`app/chat/`、`app/agent/rag/*/`）。**禁止**全局 `app/schemas/` / `app/services/`；路由薄包装放 `app/api/v1/`。
-- **配置单一真相源**：全部运行配置只在 `app/core/config.py::Settings`（pydantic-settings，env 同名大写覆盖）。**子模块禁止建 config.py re-export 层**（历史上 document_rag / contextual_rag / mineru_rag 三处已删，graph_rag 起未再建）——一份配置两个名字，改 env 不生效。子包直接 `from app.core.config import settings` 用 `settings.xxx`。纯代码常量（算法阈值 / DDL / prompt / 检索模式标记 / schema 版本号）按性质归业务文件（`threat_assessment/thresholds.py`、各包 `schemas.py`、`prompts.py`），**不进 Settings 也不建 config.py**。
+- **配置单一真相源**：全部运行配置只在 `app/core/config.py::Settings`（pydantic-settings，env 同名大写覆盖）。**子模块禁止建 config.py re-export 层**（历史上 document_rag / contextual_rag / mineru_rag 三处已删，graph_rag 起未再建）——一份配置两个名字，改 env 不生效。子包直接 `from app.core.config import settings` 用 `settings.xxx`。纯代码常量（算法阈值 / DDL / prompt / 检索模式标记 / schema 版本号）按性质归业务文件（各包 `schemas.py`、`prompts.py`），**不进 Settings 也不建 config.py**。
 - **`state_redis_client` 绝对不要加 `decode_responses=True`**：LangGraph checkpointer 需要 bytes，加了反序列化失败。
 - **MCP 子进程必须在 agent 整个生命周期内存活**：`tools_context()` 包住 yield，不要绑到单请求。
 - **SSE 三响应头必带**：`Cache-Control: no-cache` / `X-Accel-Buffering: no` / `Connection: keep-alive`，否则反代缓冲流式失效。LLM 异常（`openai.APIError`）时已发 200 无法改状态码——用 SSE error chunk（`[stream error] ...`）+ 正常 stop + `[DONE]` 收尾，不让异常冒泡致 RST。
@@ -220,14 +235,13 @@ MySQL 四表（sessions / messages / keywords / assets）+ 文件双写（jsonl 
 - **Pydantic v2 `RequestValidationError.errors()` 的 `ctx.error` 保留原始异常对象**，`json.dumps` 序列化失败会二次抛 TypeError——`app/core/errors.py::_sanitize_validation_errors()` 已处理，新增字段校验器确认该路径生效。
 - **`user_blocklist` 秒级时间戳**：同秒内 `iat < revoke_ts` 不成立，改密/封禁测试需 `await asyncio.sleep(1.1)` 隔开。
 - **chat_completions 测试 mock**：`app.dependency_overrides[get_current_user] = lambda: AuthContext(...)` 绕过强制鉴权（参考 `test_chat_completions.py::_install_mocks`）。
-- **situation @tool 时间窗范式**：统一 `since_hours` 接口 + `_clamp_int(1..720)` + markdown 标题「（近 N 小时）」同步后缀；None=全域全时段 或 默认 24 两种变体。**`_DOMAIN_LABEL`**（`app/agent/tool/situation.py`）当前 `{"vessel":"海域","air":"空域","border":"边域"}`，改值必须同步 P1 测试断言；`zone_code` 里的 `SEA` 是地理标识与 domain_type 独立，**不要**联动修改。
 - **@tool pydantic 校验是 LLM 误传第一道防线**：schema 已声明类型，LLM 传错类型在进函数体前被拦——函数内 `try/except (ValueError, TypeError)` 只防 clamp 边界值。
 
 ## 常见运维任务
 
-### 清空 auth / defense 业务表（dev 重置）
+### 清空 auth 业务表（dev 重置）
 
-12 张 auth 表 + 5 张 defense 表有 FK 依赖，**必须同连接关 `FOREIGN_KEY_CHECKS` 一起 TRUNCATE**（GUI 工具逐表删会报 1451，且每个 SQL 标签可能开独立连接导致 SET 失效）：
+12 张 auth 表有 FK 依赖，**必须同连接关 `FOREIGN_KEY_CHECKS` 一起 TRUNCATE**（GUI 工具逐表删会报 1451，且每个 SQL 标签可能开独立连接导致 SET 失效）：
 
 ```sql
 SET FOREIGN_KEY_CHECKS = 0;
@@ -235,14 +249,12 @@ TRUNCATE auth_audit_logs; TRUNCATE auth_invitations; TRUNCATE auth_email_verific
 TRUNCATE auth_password_reset_tokens; TRUNCATE auth_refresh_tokens; TRUNCATE auth_user_roles;
 TRUNCATE auth_role_permissions; TRUNCATE auth_enterprise_members; TRUNCATE auth_roles;
 TRUNCATE auth_permissions; TRUNCATE auth_users; TRUNCATE auth_enterprises;
-TRUNCATE defense_zones; TRUNCATE defense_devices; TRUNCATE defense_targets;
-TRUNCATE defense_threat_assessments; TRUNCATE defense_device_status_history;
 SET FOREIGN_KEY_CHECKS = 1;
 ```
 
 - Windows 下 mysql CLI 可能不可用：用项目自带 aiomysql 在单 `engine.begin()` 事务内执行上述语句。
 - **Redis 也要清**（否则旧 access_token 仍有效）：`auth:blk:*` / `auth:user_revoke:*` / `mineru:task:*` / `mineru:dedup:*`，用 `scan_iter` 不用 `keys`。
-- 清完重新 bootstrap/register 企业 + `seed --enterprise-id <EID>`。
+- 清完重新 bootstrap/register 企业（`/v1/auth/bootstrap` 仅首次部署，日常用 `register`）。
 
 ## 健康检查 / 部署
 

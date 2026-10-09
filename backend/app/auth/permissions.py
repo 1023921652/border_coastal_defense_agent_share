@@ -30,15 +30,13 @@ PERMISSIONS: dict[str, tuple[str, str]] = {
     "invitation:delete": ("invitation", "delete"),
     "permission:read": ("permission", "read"),
     "audit:read": ("audit", "read"),
-    # ============ Defense 业务（按企业隔离后）============
-    # 只读 5 项：member 角色 read_only_scopes() 自动包含
-    "defense:read": ("defense", "read"),       # defense 业务统一只读（备用，细分见 zone/target/device）
+    # ============ Defense 业务遗留只读 scope ============
+    # v3 defense 业务已下线（@tool 与子代理删除）；以下 :read scope 仅为
+    # 存量角色数据兼容保留，无任何代码消费方
     "zone:read": ("zone", "read"),
     "target:read": ("target", "read"),
     "device:read": ("device", "read"),
     "assessment:read": ("assessment", "read"),
-    # 评估（写）：route_to_threat_assessment 入口校验；member 不持有
-    "defense:assess": ("defense", "assess"),
     # ============ 模型用量统计（token_usages 表）============
     # 企业级汇总（GET /v1/auth/enterprises/{eid}/token-usage，含用户排行）。
     # 刻意不以 :read 结尾：member 模板 = read_only_scopes() 自动持有所有 *:read，

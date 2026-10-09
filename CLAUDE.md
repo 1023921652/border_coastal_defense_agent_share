@@ -4,15 +4,16 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 仓库结构
 
-这是一个三项目工作区（**非 monorepo 工具链**，根目录无构建系统），包含一个 Python 后端和两个独立的前端：
+这是一个四项目工作区（**非 monorepo 工具链**，根目录无构建系统），包含两个 Python 服务和两个独立的前端：
 
 | 目录 | 角色 | 技术栈 | 工具链 |
 |---|---|---|---|
-| `backend/` | FastAPI 服务，把 LangChain Agent 包装成 OpenAI 兼容 `/v1/chat/completions` 接口，含 RAG / MinerU / MCP 工具 / RBAC | Python 3.13，FastAPI，LangGraph，pymilvus，FastMCP | `uv`（见 `backend/pyproject.toml`） |
+| `backend/` | FastAPI 服务，把 LangChain Agent 包装成 OpenAI 兼容 `/v1/chat/completions` 接口，含 RAG / MinerU / MCP 工具 / RBAC / 1Hz 航迹研判链（tracks→maritime→三通道推送，见其 CLAUDE.md「1Hz 航迹研判链」） | Python 3.13，FastAPI，LangGraph，pymilvus，FastMCP | `uv`（见 `backend/pyproject.toml`） |
+| `operator/` | 独立算子服务（:8005，模拟「其他系统提供的 http 算子」）：意图识别 / 威胁评估 / 态势综合三个真实 LLM 端点 + 方案生成规则模板；backend 只 httpx 调用不 import 其代码 | Python，FastAPI，openai（dashscope 网关） | `uv`（见 `operator/pyproject.toml`） |
 | `frontend/` | 边海防智能助手 V3 前端，**双形态构建**：SPA demo + UMD library（`new DefenseAssistant(opts)`）供宿主平台嵌入 | Vue 3 + TypeScript + Vite 8 | npm（见 `frontend/package.json`） |
-| `BorderCoastalDefense/` | 宿主平台演示主页（边海防智能指控平台，军事深蓝风格），以 UMD Library 形态嵌入 frontend 助手（页面上只有 FAB 悬浮球 + Panel，**无 SPA demo 页与登录页**） | Vue 3 + TypeScript + Element Plus + Vite 8 | npm（见 `BorderCoastalDefense/package.json`） |
+| `BorderCoastalDefense/` | 宿主平台演示主页（边海防智能指控平台，军事深蓝风格），以 UMD Library 形态嵌入 frontend 助手（页面上只有 FAB 悬浮球 + Panel，**无 SPA demo 页与登录页**）；兼指控平台模拟器 + 三通道态势大屏（1Hz 剧本推航迹 / P0 中央警报 / P1 研判流水 / P2 静默刷新，见其 README「AI 协同作战」节） | Vue 3 + TypeScript + Element Plus + Vite 8 | npm（见 `BorderCoastalDefense/package.json`） |
 
-根目录只有 `.idea/`（JetBrains 工作区）、`.claude/` 和这三个子目录，**没有顶层 package.json / pyproject.toml**。所有命令必须在对应子目录里执行。
+根目录只有 `.idea/`（JetBrains 工作区）、`.claude/` 和这四个子目录，**没有顶层 package.json / pyproject.toml**。所有命令必须在对应子目录里执行。
 
 ## 子模块详细文档（必读）
 
@@ -33,7 +34,7 @@ backend 与 frontend 各有详尽的 `CLAUDE.md`，BorderCoastalDefense 的文�
 - **SSE 流式**：frontend 用 fetch + ReadableStream + AbortController（**不用 EventSource**，为了能主动中断），双换行分块；backend `stream_chat` 必须 `Cache-Control: no-cache` + `X-Accel-Buffering: no`，否则反代会缓冲。LLM 异常时后端发 SSE error chunk（`[stream error] ...`）+ 正常 stop + `[DONE]` 收尾，前端 chat store 把它当成 assistant 消息文本渲染。
 - **宿主嵌入链（BorderCoastalDefense ↔ frontend）**：frontend lib 产物（`dist/defense-assistant.{js,css}`）经 `BorderCoastalDefense/scripts/sync-assistant.mjs` 同步到其 `public/`（`predev` / `prebuild` 钩子自动执行）——**frontend 业务代码变更后须重跑 lib 构建**，宿主才会拿到新 SDK。宿主的 `vite.config.ts` 同样把 `/v1` 与 `/api`（`ws: true`）反代到 `:8000`。
 - **宿主独占 token 生命周期**：embed 形态无登录页，认证由宿主 `silentAuth` 状态机持有（静默认证 → `postMessage setToken` 注入 SDK → access 到期前 120s 旋转刷新）；宿主在 SDK 构造**之前**删除 `localStorage['v3_refresh_token']`，防止与 SDK 自带的 `tryAutoLogin` 并发旋转互相作废 refresh token。
-- **并行开发**：backend / frontend / BorderCoastalDefense 是独立进程，分别 `cd backend && uv run fastapi dev`（:8000，**无热重载——改代码后须手动重启**）、`cd frontend && npm run dev`（:5173 SPA demo）、`cd BorderCoastalDefense && npm run dev`（:5174 宿主页，须先完成上述 SDK 构建同步）。
+- **并行开发**：backend / operator / frontend / BorderCoastalDefense 是独立进程，分别 `cd backend && uv run fastapi dev`（:8000，**无热重载——改代码后须手动重启**）、`cd operator && uv run fastapi dev --port 8005`（算子服务）、`cd frontend && npm run dev`（:5173 SPA demo）、`cd BorderCoastalDefense && npm run dev`（:5174 宿主页，须先完成上述 SDK 构建同步）。AI 协同作战全链路须 backend + operator + redis/mysql/milvus 同时在线。
 
 ## 通用约定
 

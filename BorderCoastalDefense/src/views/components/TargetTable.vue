@@ -1,50 +1,29 @@
 <script setup lang="ts">
-// 目标列表占位：静态演示数据（与 backend defense_targets 词汇对齐：vessel/air/border）
-import { ref } from 'vue'
+// 重点目标监控：消费 situation store 的 latestByTarget（P2 静默刷新数据面）
+// 无研判数据时显示空态提示（值班员点击启动模拟后 ~30s 内出首卡）
+import { computed } from 'vue'
+import { useSituationStore, type Flag, type ThreatLevel } from '../../store/situation'
 
-interface TargetRow {
-  trackId: string
-  domain: 'vessel' | 'air' | 'border'
-  targetType: string
-  zone: string
-  speedKn: number
-  threatLevel: 'low' | 'medium' | 'high' | 'critical'
-  status: 'tracking' | 'warning'
+const { state } = useSituationStore()
+
+const rows = computed(() =>
+  Object.values(state.latestByTarget).sort((a, b) => b.threat_score - a.threat_score),
+)
+
+const FLAG_LABEL: Record<Flag, string> = { white: '白名单', black: '黑名单', unknown: '未定性' }
+const FLAG_TAG: Record<Flag, 'success' | 'danger' | 'info'> = {
+  white: 'success', black: 'danger', unknown: 'info',
 }
 
-const rows = ref<TargetRow[]>([
-  { trackId: 'V-101', domain: 'vessel', targetType: '不明渔船', zone: 'SEA_CORE_01', speedKn: 8.4, threatLevel: 'medium', status: 'tracking' },
-  { trackId: 'A-204', domain: 'air', targetType: '低空慢速小目标', zone: 'AIR_WARN_02', speedKn: 92, threatLevel: 'high', status: 'warning' },
-  { trackId: 'V-115', domain: 'vessel', targetType: '货轮', zone: 'SEA_FAR_03', speedKn: 14.2, threatLevel: 'low', status: 'tracking' },
-  { trackId: 'V-132', domain: 'vessel', targetType: '高速快艇', zone: 'SEA_CORE_01', speedKn: 32.6, threatLevel: 'critical', status: 'warning' },
-  { trackId: 'B-077', domain: 'border', targetType: '巡逻车辆', zone: 'BORDER_MON_05', speedKn: 45, threatLevel: 'low', status: 'tracking' },
-  { trackId: 'A-211', domain: 'air', targetType: '运输机', zone: 'AIR_CORE_01', speedKn: 340, threatLevel: 'medium', status: 'tracking' },
-])
-
-const DOMAIN_LABEL: Record<TargetRow['domain'], string> = {
-  vessel: '海域',
-  air: '空域',
-  border: '边域',
+const THREAT_LABEL: Record<ThreatLevel, string> = {
+  low: '低', medium: '中', high: '高', critical: '危急',
+}
+const THREAT_TAG: Record<ThreatLevel, 'info' | 'warning' | 'danger'> = {
+  low: 'info', medium: 'warning', high: 'danger', critical: 'danger',
 }
 
-const DOMAIN_TAG: Record<TargetRow['domain'], 'primary' | 'warning' | 'success'> = {
-  vessel: 'primary',
-  air: 'warning',
-  border: 'success',
-}
-
-const THREAT_LABEL: Record<TargetRow['threatLevel'], string> = {
-  low: '低',
-  medium: '中',
-  high: '高',
-  critical: '危急',
-}
-
-const THREAT_TAG: Record<TargetRow['threatLevel'], 'info' | 'warning' | 'danger' | 'danger'> = {
-  low: 'info',
-  medium: 'warning',
-  high: 'danger',
-  critical: 'danger',
+function fmtSpeed(row: { position: { sog: number } | null }): string {
+  return row.position ? row.position.sog.toFixed(1) : '—'
 }
 </script>
 
@@ -52,39 +31,59 @@ const THREAT_TAG: Record<TargetRow['threatLevel'], 'info' | 'warning' | 'danger'
   <div class="bcd-table-card">
     <div class="bcd-table-title">
       <span class="bcd-table-title-main">重点目标监控</span>
-      <span class="bcd-table-title-sub">演示数据 · 接入 defense_targets 后实时刷新</span>
+      <span class="bcd-table-title-sub">AI 研判实时刷新 · {{ rows.length }} 目标</span>
     </div>
 
     <el-table :data="rows" size="small" class="bcd-table" :row-class-name="
-      ({ row }: { row: TargetRow }) => (row.status === 'warning' ? 'bcd-row-warning' : '')
+      ({ row }: { row: { threat_level: ThreatLevel } }) =>
+        row.threat_level === 'critical' || row.threat_level === 'high' ? 'bcd-row-warning' : ''
     ">
-      <el-table-column prop="trackId" label="航迹号" width="90" />
-      <el-table-column label="域" width="70">
+      <el-table-column prop="target_id" label="航迹号" width="80" />
+      <el-table-column label="定性" width="86">
         <template #default="{ row }">
-          <el-tag :type="DOMAIN_TAG[row.domain as TargetRow['domain']]" size="small" effect="dark">
-            {{ DOMAIN_LABEL[row.domain as TargetRow['domain']] }}
+          <el-tag :type="FLAG_TAG[row.flag as Flag]" size="small" effect="dark">
+            {{ FLAG_LABEL[row.flag as Flag] }}
           </el-tag>
         </template>
       </el-table-column>
-      <el-table-column prop="targetType" label="目标类型" min-width="120" />
-      <el-table-column prop="zone" label="所属防区" min-width="130" />
-      <el-table-column label="速度 (kn/km·h)" width="120" align="right">
-        <template #default="{ row }">{{ row.speedKn.toFixed(1) }}</template>
-      </el-table-column>
-      <el-table-column label="威胁等级" width="90">
+      <el-table-column prop="intent" label="意图研判" min-width="110">
         <template #default="{ row }">
-          <el-tag :type="THREAT_TAG[row.threatLevel as TargetRow['threatLevel']]" size="small" effect="plain">
-            {{ THREAT_LABEL[row.threatLevel as TargetRow['threatLevel']] }}
-          </el-tag>
-        </template>
-      </el-table-column>
-      <el-table-column label="状态" width="80">
-        <template #default="{ row }">
-          <span :class="['bcd-status', row.status]">
-            {{ row.status === 'warning' ? '告警' : '跟踪' }}
+          <span :class="{ 'bcd-degraded': row.degraded }">
+            {{ row.degraded ? `${row.intent}（降级）` : row.intent }}
           </span>
         </template>
       </el-table-column>
+      <el-table-column label="威胁分" width="80" align="right">
+        <template #default="{ row }">{{ row.threat_score }}</template>
+      </el-table-column>
+      <el-table-column label="等级" width="70">
+        <template #default="{ row }">
+          <el-tag :type="THREAT_TAG[row.threat_level as ThreatLevel]" size="small" effect="plain">
+            {{ THREAT_LABEL[row.threat_level as ThreatLevel] }}
+          </el-tag>
+        </template>
+      </el-table-column>
+      <el-table-column label="航速 (kn)" width="84" align="right">
+        <template #default="{ row }">{{ fmtSpeed(row) }}</template>
+      </el-table-column>
+      <el-table-column label="异常标签" min-width="140">
+        <template #default="{ row }">
+          <template v-if="row.anomaly_tags.length">
+            <el-tag v-for="tag in row.anomaly_tags" :key="tag" size="small" type="danger" effect="plain" class="bcd-tag-gap">
+              {{ tag }}
+            </el-tag>
+          </template>
+          <span v-else class="bcd-muted">—</span>
+        </template>
+      </el-table-column>
+      <el-table-column label="更新" width="76">
+        <template #default="{ row }">
+          <span class="bcd-muted">{{ row.updated_at }}</span>
+        </template>
+      </el-table-column>
+      <template #empty>
+        <div class="bcd-empty">等待研判数据——启动协同模拟后约 1-2 分钟出首张卡片</div>
+      </template>
     </el-table>
   </div>
 </template>
@@ -141,13 +140,26 @@ const THREAT_TAG: Record<TargetRow['threatLevel'], 'info' | 'warning' | 'danger'
 }
 
 .bcd-table :deep(.bcd-row-warning > td.el-table__cell) {
-  background: rgba(255, 176, 32, 0.06) !important;
+  background: rgba(255, 92, 92, 0.07) !important;
 }
 
-.bcd-status {
+.bcd-degraded {
+  color: var(--bcd-warn);
+}
+
+.bcd-muted {
+  color: var(--bcd-text-muted);
   font-size: 12px;
 }
 
-.bcd-status.tracking { color: var(--bcd-ok); }
-.bcd-status.warning { color: var(--bcd-warn); }
+.bcd-tag-gap {
+  margin-right: 4px;
+}
+
+.bcd-empty {
+  padding: 24px 0;
+  color: var(--bcd-text-muted);
+  font-size: 12px;
+  letter-spacing: 1px;
+}
 </style>

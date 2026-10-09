@@ -5,11 +5,11 @@
 2. app/agent/tool/_shared/dt_format.py：fmt_beijing None 安全
 3. app/db/mysql/session.py::verify_mysql_timezone：dev/prod 行为差异
 4. pydantic BjDatetime 序列化：naive/aware UTC/aware Beijing/None 全矩阵
-5. 集成（@tool 返回）：mock repository → 工具返回字符串含 +08:00
-6. 迁移脚本：dry-run 状态 + --apply 路径
-7. 并发安全：N 个并发任务调用 now_bj_naive 不串扰
-8. 跨时区一致性：UTC/北京/纽约同一时刻输出相同墙上时间
-9. 边缘案例：Unix 纪元 / Y2K38 / 2099-12-31
+5. 并发安全：N 个并发任务调用 now_bj_naive 不串扰
+6. 跨时区一致性：UTC/北京/纽约同一时刻输出相同墙上时间
+7. 边缘案例：Unix 纪元 / Y2K38 / 2099-12-31
+
+注：原「@tool 返回集成」「migrate_utc_to_beijing 迁移脚本」两节已随 defense 业务下线移除。
 """
 from __future__ import annotations
 
@@ -17,8 +17,7 @@ import asyncio
 import datetime as dt_module
 import logging
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -439,54 +438,29 @@ class TestVerifyMysqlTimezone:
 # =====================================================================
 
 class TestPydanticBjDatetime:
-    """auth/schemas.py + threat_assessment/schemas.py 的 BjDatetime 序列化。"""
+    """auth/schemas.py 的 BjDatetime 序列化。"""
 
-    def test_threat_report_naive_datetime_attaches_tz(self):
-        """ThreatReport.assessed_at naive → dump 后带 +08:00。"""
-        from app.agent.subagent.threat_assessment.schemas import (
-            PACTBreakdown, ThreatReport,
+    def test_me_out_aware_utc_converted(self):
+        """last_login_at aware UTC → dump 后转北京墙上时间。"""
+        from app.auth.schemas import MeOut
+
+        me = MeOut(
+            user_id=1,
+            username="alice",
+            email="alice@x.com",
+            email_verified=False,
+            phone_verified=False,
+            status="active",
+            last_login_at=datetime(2026, 8, 3, 6, 0, 0, tzinfo=timezone.utc),
+            enterprise_id=1,
+            enterprise_name="Acme",
+            roles=[],
+            scopes=[],
         )
+        dumped = me.model_dump()
+        assert dumped["last_login_at"] == "2026-08-03T14:00:00+08:00"
 
-        report = ThreatReport(
-            target_id=1,
-            track_id="V001",
-            domain="vessel",
-            target_type="驱逐舰",
-            breakdown=PACTBreakdown(
-                p=1.0, a=1.0, c=1.0, t=1.0, raw_score=50.0, final_score=50.0,
-            ),
-            threat_level="medium",
-            recommended_action="监控",
-            confidence=0.9,
-            is_low_confidence=False,
-            assessed_at=datetime(2026, 8, 3, 14, 0, 0),  # naive
-        )
-        dumped = report.model_dump()
-        assert dumped["assessed_at"] == "2026-08-03T14:00:00+08:00"
-
-    def test_threat_report_aware_utc_converted(self):
-        from app.agent.subagent.threat_assessment.schemas import (
-            PACTBreakdown, ThreatReport,
-        )
-
-        report = ThreatReport(
-            target_id=1,
-            track_id="V001",
-            domain="vessel",
-            target_type="驱逐舰",
-            breakdown=PACTBreakdown(
-                p=1.0, a=1.0, c=1.0, t=1.0, raw_score=50.0, final_score=50.0,
-            ),
-            threat_level="medium",
-            recommended_action="监控",
-            confidence=0.9,
-            is_low_confidence=False,
-            assessed_at=datetime(2026, 8, 3, 6, 0, 0, tzinfo=timezone.utc),
-        )
-        dumped = report.model_dump()
-        assert dumped["assessed_at"] == "2026-08-03T14:00:00+08:00"
-
-    def test_threat_report_none_stays_none(self):
+    def test_me_out_none_stays_none(self):
         """Optional[BjDatetime] 字段 None → 序列化 None。"""
         from app.auth.schemas import MeOut, MeRole
 
@@ -575,223 +549,7 @@ class TestPydanticBjDatetime:
 
 
 # =====================================================================
-# 8. 集成：@tool 返回字符串包含 +08:00
-# =====================================================================
-
-class TestToolReturnsBeijingTime:
-    """@tool 层 fmt_beijing 替换后的返回值检查。"""
-
-    async def test_query_target_by_id_returns_beijing_time(self):
-        """mock repository 返回 detected_at naive → @tool 返回含 +08:00。"""
-        from app.agent.tool import targets as targets_mod
-        from app.core.tenant import with_tenant_context
-
-        mock_target = SimpleNamespace(
-            id=1,
-            track_id="V001",
-            track_seq=1,
-            target_type="驱逐舰",
-            domain="vessel",
-            longitude=121.5,
-            latitude=31.2,
-            speed=15.0,
-            heading=90.0,
-            altitude=None,
-            zone_code="SEA_CORE_01",
-            source_type="radar",
-            source_device_code="RADAR_01",
-            confidence=0.85,
-            anomalies=None,
-            threat_level="medium",
-            detected_at=datetime(2026, 8, 3, 14, 0, 0),  # naive
-            received_at=datetime(2026, 8, 3, 14, 0, 5),
-            enterprise_id=1,
-        )
-
-        with patch.object(targets_mod, "afetch_target", AsyncMock(return_value=mock_target)):
-            async with with_tenant_context(tenant_id=1, user_id=1, scopes=["*"]):
-                result = await targets_mod.query_target_by_id.ainvoke({"target_id": 1})
-
-        assert "+08:00" in result, f"@tool 返回值应含 +08:00，实际：{result}"
-        assert "2026-08-03 14:00:00+08:00" in result
-
-    async def test_query_assessment_history_returns_beijing_time(self):
-        from app.agent.tool import assessments as ass_mod
-        from app.core.tenant import with_tenant_context
-
-        mock_report = SimpleNamespace(
-            target_id=1,
-            track_id="V001",
-            domain="vessel",
-            target_type="驱逐舰",
-            zone_code="SEA_CORE_01",
-            distance_km=15.0,
-            eta_minutes=60.0,
-            factor_p=1.0,
-            factor_a=1.0,
-            factor_c=1.0,
-            factor_t=1.0,
-            raw_score=50.0,
-            final_score=50.0,
-            threat_level="medium",
-            recommended_action="监控",
-            confidence=0.9,
-            is_low_confidence=False,
-            algo_version="v1.0",
-            triggered_by=None,
-            assessed_at=datetime(2026, 8, 3, 14, 0, 0),  # naive
-            enterprise_id=1,
-        )
-
-        with patch.object(ass_mod, "alist_assessments_by_target", AsyncMock(return_value=[mock_report])):
-            async with with_tenant_context(tenant_id=1, user_id=1, scopes=["*"]):
-                result = await ass_mod.query_assessment_history.ainvoke({"target_id": 1})
-
-        assert "+08:00" in result
-        assert "2026-08-03 14:00:00+08:00" in result
-
-    async def test_query_device_status_history_returns_beijing_time(self):
-        """设备状态历史：changed_at naive → @tool 返回含 +08:00。"""
-        from app.agent.tool import devices as dev_mod
-        from app.core.tenant import with_tenant_context
-
-        mock_history = [
-            SimpleNamespace(
-                prev_status="online",
-                new_status="offline",
-                changed_at=datetime(2026, 8, 3, 13, 55, 0),
-                reason="心跳超时",
-            ),
-        ]
-
-        with patch.object(dev_mod, "alist_device_status_history", AsyncMock(return_value=mock_history)):
-            async with with_tenant_context(tenant_id=1, user_id=1, scopes=["*"]):
-                result = await dev_mod.query_device_status_history.ainvoke(
-                    {"device_code": "RADAR_01"}
-                )
-
-        assert "+08:00" in result
-        assert "2026-08-03 13:55:00+08:00" in result
-
-
-# =====================================================================
-# 9. 迁移脚本
-# =====================================================================
-
-class TestMigrationScript:
-    """migrate_utc_to_beijing.py dry-run / --apply 路径。"""
-
-    async def test_show_status_calls_execute_for_each_column(self):
-        """dry-run：execute 应被调 len(COLUMNS) + 1 次（1 次 SELECT NOW() + 每列 1 次）。"""
-        from app.agent.defense.migrations import migrate_utc_to_beijing as mig
-
-        conn = MagicMock()
-        results = [
-            SimpleNamespace(first=lambda: (datetime(2026, 8, 3, 14, 0, 0), datetime(2026, 8, 3, 6, 0, 0))),
-        ]
-        for _ in mig.COLUMNS:
-            results.append(SimpleNamespace(first=lambda: (10, datetime(2026, 1, 1, 0, 0, 0), datetime(2026, 8, 3, 14, 0, 0))))
-        conn.execute = AsyncMock(side_effect=results)
-        ctx = MagicMock()
-        ctx.__aenter__ = AsyncMock(return_value=conn)
-        ctx.__aexit__ = AsyncMock(return_value=None)
-
-        with patch.object(mig, "engine") as mock_eng:
-            mock_eng.connect.return_value = ctx
-            await mig._show_status()
-
-        assert conn.execute.call_count == len(mig.COLUMNS) + 1
-
-    async def test_show_status_handles_per_column_exception(self):
-        """dry-run：单列查询失败应 log + 继续，不抛。"""
-        from app.agent.defense.migrations import migrate_utc_to_beijing as mig
-
-        conn = MagicMock()
-        # 第一次 SELECT NOW() 成功；第二次（首列）抛错；后续成功
-        ok_now = SimpleNamespace(first=lambda: (datetime(2026, 8, 3, 14, 0, 0), datetime(2026, 8, 3, 6, 0, 0)))
-        ok_col = SimpleNamespace(first=lambda: (10, datetime(2026, 1, 1, 0, 0, 0), datetime(2026, 8, 3, 14, 0, 0)))
-        side_effects = [ok_now, RuntimeError("table not found")] + [ok_col] * (len(mig.COLUMNS) - 1)
-        conn.execute = AsyncMock(side_effect=side_effects)
-        ctx = MagicMock()
-        ctx.__aenter__ = AsyncMock(return_value=conn)
-        ctx.__aexit__ = AsyncMock(return_value=None)
-
-        with patch.object(mig, "engine") as mock_eng:
-            mock_eng.connect.return_value = ctx
-            await mig._show_status()  # 不抛
-
-        assert conn.execute.call_count == len(mig.COLUMNS) + 1
-
-    async def test_apply_migration_updates_all_columns(self):
-        """--apply 路径：对每个列各执行一次 UPDATE。"""
-        from app.agent.defense.migrations import migrate_utc_to_beijing as mig
-
-        conn = MagicMock()
-        exec_results = []
-        for i in range(len(mig.COLUMNS)):
-            r = MagicMock()
-            r.rowcount = 5
-            exec_results.append(r)
-        conn.execute = AsyncMock(side_effect=exec_results)
-        ctx = MagicMock()
-        ctx.__aenter__ = AsyncMock(return_value=conn)
-        ctx.__aexit__ = AsyncMock(return_value=None)
-
-        with patch.object(mig, "engine") as mock_eng:
-            mock_eng.begin.return_value = ctx
-            await mig._apply_migration()
-
-        assert conn.execute.call_count == len(mig.COLUMNS), "应为每个 (table, col) 调一次 execute"
-
-    async def test_apply_migration_failure_reraises(self):
-        """--apply 路径：单列失败应 raise（事务回滚）。"""
-        from app.agent.defense.migrations import migrate_utc_to_beijing as mig
-
-        conn = MagicMock()
-        conn.execute = AsyncMock(side_effect=RuntimeError("syntax error"))
-        ctx = MagicMock()
-        ctx.__aenter__ = AsyncMock(return_value=conn)
-        ctx.__aexit__ = AsyncMock(return_value=None)
-
-        with patch.object(mig, "engine") as mock_eng:
-            mock_eng.begin.return_value = ctx
-            with pytest.raises(RuntimeError, match="syntax error"):
-                await mig._apply_migration()
-
-    def test_columns_list_covers_known_tables(self):
-        """COLUMNS 清单应覆盖 defense 5 表 + auth 12 表的所有 DateTime 列。"""
-        from app.agent.defense.migrations import migrate_utc_to_beijing as mig
-        # 防回归：至少有 28 项（plan 写 28，实际更多）
-        assert len(mig.COLUMNS) >= 28, f"列数过少：{len(mig.COLUMNS)}"
-        # 每项必须是 (str, str) 二元组
-        for entry in mig.COLUMNS:
-            assert isinstance(entry, tuple) and len(entry) == 2
-            assert all(isinstance(x, str) and x for x in entry)
-
-    def test_columns_list_no_duplicates(self):
-        """COLUMNS 不应有重复 (table, col)。"""
-        from app.agent.defense.migrations import migrate_utc_to_beijing as mig
-        assert len(mig.COLUMNS) == len(set(mig.COLUMNS)), "存在重复列定义"
-
-    def test_columns_list_covers_known_datetime_fields(self):
-        """抽查关键字段在清单中。"""
-        from app.agent.defense.migrations import migrate_utc_to_beijing as mig
-        cols_set = set(mig.COLUMNS)
-        # defense
-        assert ("defense_targets", "detected_at") in cols_set
-        assert ("defense_targets", "received_at") in cols_set
-        assert ("defense_threat_assessments", "assessed_at") in cols_set
-        assert ("defense_devices", "last_heartbeat_at") in cols_set
-        # auth
-        assert ("auth_users", "created_at") in cols_set
-        assert ("auth_users", "last_login_at") in cols_set
-        assert ("auth_refresh_tokens", "expires_at") in cols_set
-        assert ("auth_invitations", "accepted_at") in cols_set
-        assert ("auth_audit_logs", "created_at") in cols_set
-
-
-# =====================================================================
-# 10. 并发安全
+# 8. 并发安全
 # =====================================================================
 
 class TestConcurrency:
@@ -829,7 +587,7 @@ class TestConcurrency:
 
 
 # =====================================================================
-# 11. 与旧 _utcnow_naive 的语义差异（防回归）
+# 9. 与旧 _utcnow_naive 的语义差异（防回归）
 # =====================================================================
 
 class TestSemanticShiftFromUtc:
@@ -850,17 +608,9 @@ class TestSemanticShiftFromUtc:
         # alias 后两者应是同一个函数对象
         assert auth_svc._utcnow_naive is now_bj_naive
 
-    def test_aliased_import_in_repository(self):
-        import app.agent.tool._shared.repository as repo
-        assert repo._utcnow_naive is now_bj_naive
-
-    def test_aliased_import_in_threat_service(self):
-        import app.agent.subagent.threat_assessment.service as t_svc
-        assert t_svc._utcnow_naive is now_bj_naive
-
 
 # =====================================================================
-# 12. connect_args 配置完整性
+# 10. connect_args 配置完整性
 # =====================================================================
 
 class TestEngineConnectArgs:

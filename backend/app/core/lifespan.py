@@ -383,7 +383,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         from app.db.mysql.base import Base
         from app.db.mysql.session import engine, verify_mysql_timezone
         from app.auth import models  # noqa: F401  确保表元数据被注册到 Base.metadata
-        from app.agent.defense import models as defense_models  # noqa: F401  边海空防业务表
         from app.chat import models as chat_models  # noqa: F401  会话索引表（P1 新增）
         from app.agent.rag.mineru_rag import models as mineru_rag_models  # noqa: F401  v2 多租户 + 分类管理
         from app.notifications import models as notif_models  # noqa: F401  消息系统通知表
@@ -477,9 +476,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     mineru_count = len(mineru_tools)
 
-    # ============ 公共工具层（边海空防业务数据访问）============
-    # v2.1 supervisor 模式：主 agent 不直接用公共查询工具，全部下沉到 intel_query inner
-    # flat 模式（回退）：主 agent 直接挂载全部公共工具
+    # ============ 公共工具层（time + weather）============
+    # v3 defense 下线后公共工具收敛为 time + weather；
+    # supervisor 模式 weather 下沉 inner agent，flat 模式主 agent 直接挂载
     try:
         from app.agent.tool import ALL_COMMON_TOOLS
         common_tools = list(ALL_COMMON_TOOLS)
@@ -499,39 +498,38 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     # ============ 子代理入口工具（route_to_*）============
     # v2.1 supervisor 模式核心：主 agent 仅通过这些工具委派专家
+    # v3 defense 下线后：rag_search / weather + 海防研判子图入口
     try:
-        from app.agent.subagent.threat_assessment.tools import (
-            route_to_threat_assessment,
+        from app.agent.subagent.rag_search.tools import (
+            route_to_rag_search,
         )
-        from app.agent.subagent.emergency_response.tools import (
-            route_to_emergency_response,
-        )
-        subagent_tools = [
-            route_to_threat_assessment,
-            route_to_emergency_response,
-        ]
-        # v2.1 新增 3 个子代理入口（supervisor 模式专用，flat 模式不挂）
-        # v3.1 新增 situation 子代理（态势聚合专家，6 个聚合 @tool）
+        subagent_tools = [route_to_rag_search]
+        # weather 子代理（supervisor 模式专用；flat 模式 weather 工具已在 common_tools）
         if settings.agent_routing_mode == "supervisor":
-            from app.agent.subagent.intel_query.tools import (
-                route_to_intel_query,
-            )
-            from app.agent.subagent.rag_search.tools import (
-                route_to_rag_search,
-            )
             from app.agent.subagent.weather.tools import route_to_weather
-            from app.agent.subagent.situation.tools import route_to_situation
-            subagent_tools.extend([
-                route_to_intel_query,
-                route_to_rag_search,
-                route_to_weather,
-                route_to_situation,
-            ])
+            subagent_tools.append(route_to_weather)
     except Exception:
         logger.exception(
             "subagent tools import failed; agent will start without them"
         )
         subagent_tools = []
+
+    # 海防研判子图入口（独立 try：挂了不拖垮 rag/weather 子代理）
+    try:
+        from app.agent.subagent.maritime.tools import route_to_maritime
+        subagent_tools.append(route_to_maritime)
+    except Exception:
+        logger.exception(
+            "maritime tools import failed; agent will start without them"
+        )
+
+    # op_coa 方案生成算子（规则模板，挂主控：供值班员询问与未来阶段四）
+    coa_tools = []
+    try:
+        from app.agent.tool.operators import op_coa
+        coa_tools = [op_coa]
+    except Exception:
+        logger.exception("coa tool import failed; agent will start without it")
 
     subagent_count = len(subagent_tools)
 
@@ -541,17 +539,18 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         async with tools_context() as mcp_tools:
             # v2.1 按路由模式装配主 agent 工具
             if settings.agent_routing_mode == "supervisor":
-                # supervisor 模式：主 agent 仅 time + 5 route_to_* + 前端 UI 控制 + MCP
+                # supervisor 模式：主 agent 仅 time + 3 route_to_* + op_coa + 前端 UI 控制 + MCP
                 from app.agent.tool.time import get_current_time
                 main_tools = (
                     [get_current_time]
                     + frontend_tools
                     + list(subagent_tools)
+                    + coa_tools
                     + list(mcp_tools)
                 )
                 # supervisor 模式不挂 rag/mineru/common（下沉到 inner agent）
                 logger.info(
-                    "agent mode=supervisor, main_tools=%d (time+routes+mcp=%d, "
+                    "agent mode=supervisor, main_tools=%d (time+routes+coa+mcp=%d, "
                     "submerged rag=%d mineru=%d common=%d)",
                     len(main_tools), len(mcp_tools),
                     rag_count, mineru_count, common_count,
@@ -585,6 +584,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             except Exception:
                 logger.exception("failed to build agent at startup")
                 app.state.agent = None
+
+            # 主控 agent 模块级引用：tracks 后台激活 task 无 Request，
+            # 拿不到 app.state——装配完立即注入（失败 None → 激活降级跳过）
+            from app.agent.tracks.activator import set_auto_agent
+            set_auto_agent(app.state.agent)
 
             # ============ MinerU RAG 元信息对账（fire-and-forget 补偿）============
             # 上次运行期 fire-and-forget MySQL upsert 失败的任务留在 Redis 队列；
@@ -641,9 +645,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     settings.token_usage_flush_interval_sec,
                 )
 
+            # 启动增量航迹订阅者（断线重连 + 60s 看门狗 + worker 锁防多副本重复激活；
+            # auto_activation 开关只控制激活，入队始终进行——值班员手动询问仍可用）
+            from app.agent.tracks.subscriber import run_tracks_subscriber
+            tracks_task = asyncio.create_task(run_tracks_subscriber())
+            logger.info(
+                "tracks subscriber started (channel=%s, auto_activation=%s)",
+                settings.tracks_channel, settings.tracks_auto_activation_enabled,
+            )
+
             yield
 
-            # 关闭后台任务
+            # 关闭后台任务（subscriber 最前：先停增量消费，防关闭期还在触发主控 LLM）
+            tracks_task.cancel()
             gc_task.cancel()
             retry_task.cancel()
             ttl_task.cancel()
@@ -651,7 +665,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             mineru_doc_gc_task.cancel()
             if token_flush_task is not None:
                 token_flush_task.cancel()
-            for t in (gc_task, retry_task, ttl_task, notif_gc_task,
+            for t in (tracks_task, gc_task, retry_task, ttl_task, notif_gc_task,
                       mineru_doc_gc_task, token_flush_task):
                 if t is None:
                     continue
@@ -671,7 +685,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         try:
             if settings.agent_routing_mode == "supervisor":
                 from app.agent.tool.time import get_current_time
-                all_tools = [get_current_time] + frontend_tools + list(subagent_tools)
+                all_tools = (
+                    [get_current_time] + frontend_tools + list(subagent_tools)
+                    + coa_tools
+                )
             else:
                 all_tools = (
                     rag_tools + mineru_tools + common_tools + subagent_tools
@@ -685,6 +702,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         except Exception:
             logger.exception("agent build failed")
             app.state.agent = None
+        # 降级路径同样注入主控引用（None 也要注入：清掉上次引用）
+        from app.agent.tracks.activator import set_auto_agent
+        set_auto_agent(app.state.agent)
         yield
 
     # 关闭 Redis 连接池
@@ -726,3 +746,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         logger.info("qweather httpx client closed")
     except Exception:
         logger.exception("qweather httpx client close failed")
+
+    # 关闭算子服务 httpx.AsyncClient
+    try:
+        from app.agent.tool._shared.operators import close_operator_client
+        await close_operator_client()
+        logger.info("operator httpx client closed")
+    except Exception:
+        logger.exception("operator httpx client close failed")

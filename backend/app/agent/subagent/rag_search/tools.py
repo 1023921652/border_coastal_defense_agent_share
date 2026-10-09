@@ -30,9 +30,6 @@ async def route_to_rag_search(
     - 任意"查文档/搜预案/检索条款"需求
 
     不适用场景：
-    - 情报数据查询（目标/防区/设备）→ route_to_intel_query
-    - 威胁评估 → route_to_threat_assessment
-    - 应急响应方案生成（需要载体 + 预案匹配）→ route_to_emergency_response
     - 天气查询 → route_to_weather
 
     参数：

@@ -1,0 +1,4 @@
+{"id": 1, "message_uuid": "dbf8dbed0f504199b41460e2f249837b", "role": "assistant", "content_text": "agent reply", "created_at": "2026-10-08T09:14:37.501945"}
+{"id": 2, "message_uuid": "fdb29d695a6e4c2c86ef7cc172e2ef14", "role": "assistant", "content_text": "agent reply", "created_at": "2026-10-08T09:14:38.035195"}
+{"id": 1, "message_uuid": "2ee64cd4462d47588237ead1363927da", "role": "assistant", "content_text": "agent reply", "created_at": "2026-10-08T14:22:26.583676"}
+{"id": 2, "message_uuid": "aa6b6bb6f6d94fbea1bb787307c25614", "role": "assistant", "content_text": "agent reply", "created_at": "2026-10-08T14:22:26.742452"}

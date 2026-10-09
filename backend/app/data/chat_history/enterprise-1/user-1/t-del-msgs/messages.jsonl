@@ -1,0 +1,2 @@
+{"id": 1, "message_uuid": "50c67a9b477c498883a8f7b7fed7d3dd", "role": "user", "content_text": "第一问", "created_at": "2026-10-08T14:45:49.906309"}
+{"id": 4, "message_uuid": "746f36f51d29432980a6bb7f28ac168d", "role": "assistant", "content_text": "第二答", "created_at": "2026-10-08T14:45:50.653896"}

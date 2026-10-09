@@ -30,7 +30,7 @@ def _mock_auth_ctx():
         scopes=[
             "enterprise:read", "user:read", "role:read", "member:read",
             "invitation:read", "invitation:create", "permission:read",
-            "audit:read", "defense:read", "defense:assess",
+            "audit:read",
             "zone:read", "target:read", "device:read", "assessment:read",
         ],
         jti="test-jti",

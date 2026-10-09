@@ -305,7 +305,6 @@ class TestAuthorization:
         scopes = r.json()["scopes"]
         assert any(s.endswith(":read") for s in scopes)
         assert not any(s.endswith(":delete") for s in scopes)
-        assert "defense:assess" not in scopes
 
 
 # =====================================================
@@ -439,10 +438,11 @@ class TestBusinessWorkflow:
         r = await client.get("/v1/auth/permissions", headers=headers)
         assert r.status_code == 200
         data = r.json()
-        # 至少 21 个基础 + 6 defense = 27
+        # 基础 scope 全量返回（defense 写权限已随业务下线移除）
         assert len(data) >= 21
         scope_strs = {p.get("scope") if isinstance(p, dict) else p for p in data}
-        assert "defense:assess" in scope_strs
+        assert "zone:read" in scope_strs
+        assert "usage:enterprise" in scope_strs
 
 
 # =====================================================
@@ -705,7 +705,7 @@ class TestChatDefenseTenant:
         app.dependency_overrides[get_agent] = lambda: _CaptureAgent()
         app.dependency_overrides[get_llm] = lambda: _MockLLM()
         app.dependency_overrides[get_current_user] = lambda: AuthContext(
-            user_id=42, tenant_id=7, roles=["owner"], scopes=["defense:assess"],
+            user_id=42, tenant_id=7, roles=["owner"], scopes=["usage:enterprise"],
             jti="jti", exp=9999999999,
         )
         try:
@@ -717,7 +717,7 @@ class TestChatDefenseTenant:
             cfg = captured_config.get("configurable", {})
             assert cfg.get("tenant_id") == 7
             assert cfg.get("user_id") == 42
-            assert "defense:assess" in cfg.get("scopes", [])
+            assert "usage:enterprise" in cfg.get("scopes", [])
         finally:
             app.dependency_overrides.clear()
 

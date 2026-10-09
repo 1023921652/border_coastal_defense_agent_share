@@ -1,0 +1,4 @@
+{"id": 1, "message_uuid": "222c8c3106344f9995dc6e47cbd3f6e1", "role": "user", "content_text": "你好，介绍下黄岩岛", "created_at": "2026-10-08T09:33:13.777004"}
+{"id": 2, "message_uuid": "1e96ec3e9b804724bf5a462e31421e66", "role": "assistant", "content_text": "黄岩岛位于南海，是中国固有领土。", "created_at": "2026-10-08T09:33:13.893212"}
+{"id": 1, "message_uuid": "81292872d0eb4db49526d89c9e0c1641", "role": "user", "content_text": "你好，介绍下黄岩岛", "created_at": "2026-10-08T14:41:32.032032"}
+{"id": 2, "message_uuid": "64cbec115dc84d9dba28fa4828b8d501", "role": "assistant", "content_text": "黄岩岛位于南海，是中国固有领土。", "created_at": "2026-10-08T14:41:32.201177"}

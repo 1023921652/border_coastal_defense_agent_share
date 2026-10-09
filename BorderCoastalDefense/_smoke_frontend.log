@@ -1,0 +1,21 @@
+
+> border-coastal-defense@0.1.0 predev
+> node scripts/sync-assistant.mjs
+
+[sync-assistant] ✓ defense-assistant.js        1.75 MB
+[sync-assistant] ✓ defense-assistant3.css → assistant/defense-assistant.css  467.7 KB（主样式）
+[sync-assistant] ✓ defense-assistant2.css → public/ 根  1.0 KB（hljs 主题）
+[sync-assistant] ✓ defense-assistant.css → public/ 根  1.0 KB（hljs 主题）
+[sync-assistant] ✓ vue.global.prod.js          163.6 KB
+[sync-assistant] 同步完成。
+
+> border-coastal-defense@0.1.0 dev
+> vite
+
+[2m13:21:29[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m Re-optimizing dependencies because vite config has changed
+
+  [32m[1mVITE[22m v8.3.0[39m  [2mready in [0m[1m1777[22m[2m[0m ms[22m
+
+  [32m➜[39m  [1mLocal[22m:   [36mhttp://localhost:[1m5174[22m/[39m
+[2m  [32m➜[39m  [1mNetwork[22m[2m: use [22m[1m--host[22m[2m to expose[22m
+[2m13:21:30[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [optimizer] bundling dependencies...

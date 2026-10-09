@@ -31,7 +31,7 @@ def _make_auth_ctx(tenant_id: int = 1, user_id: int = 1):
         user_id=user_id,
         tenant_id=tenant_id,
         roles=["owner"],
-        scopes=["defense:read", "target:read", "enterprise:read"],
+        scopes=["target:read", "enterprise:read"],
         jti=f"test-jti-{tenant_id}-{user_id}",
         exp=9999999999,
     )

@@ -22,7 +22,7 @@ def _make_auth_ctx(tenant_id: int = 1, user_id: int = 1):
         roles=["owner"],
         scopes=[
             "enterprise:read", "user:read", "role:read", "member:read",
-            "defense:read", "defense:assess", "zone:read", "target:read",
+            "zone:read", "target:read",
             "device:read", "assessment:read",
         ],
         jti=f"test-jti-{tenant_id}-{user_id}",

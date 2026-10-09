@@ -1,0 +1,4 @@
+{"id": 1, "message_uuid": "2260f76c8f5a4d7abe81ed2dbda8a545", "role": "user", "content_text": "hello", "created_at": "2026-10-08T09:30:51.518888"}
+{"id": 2, "message_uuid": "d73a76484a454d7d9615ccd791023698", "role": "assistant", "content_text": "hi", "created_at": "2026-10-08T09:30:51.685700"}
+{"id": 1, "message_uuid": "d73d153203294e8887b9d7c5c1b4c5d8", "role": "user", "content_text": "hello", "created_at": "2026-10-08T14:38:34.878286"}
+{"id": 2, "message_uuid": "fbcd95ebca584e3e9eeaa0f9fc3dd235", "role": "assistant", "content_text": "hi", "created_at": "2026-10-08T14:38:35.118378"}

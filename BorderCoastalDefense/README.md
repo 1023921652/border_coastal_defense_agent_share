@@ -92,6 +92,22 @@ SDK 内部存在模块级共享单例（axios 实例、auth-context 注册表、
 - **localStorage 前缀**：SDK 家族 `v3_*`（其聊天清理会遍历删除 `v3_chat_*`），宿主自有 key 一律 `bcd_` 前缀防撞车；
 - **快捷键**：Panel 的 Ctrl+B/F/1-5/ESC 经焦点门控分发，焦点在主页时不被面板误吞（已知边界：隐藏面板按 Tab 仍可能聚焦进去，SDK 侧设计如此）。
 
+## AI 协同作战（1Hz 航迹 → 研判 → 三通道态势）
+
+本页既是智能助手宿主，也是**指控平台模拟器 + 态势大屏**（与 backend `app/agent/tracks|subagent/maritime` 链路对齐）。入口：主页「AI 协同作战」控制条 →「启动协同模拟」。
+
+**链路**：剧本状态机（`src/api/tracks.ts`，1s/次 POST `/api/v3/tracks/publish`，token 每秒现取 `silentAuth.currentToken`）→ backend 时间窗 Registry → 海防研判 StateGraph（意图/威胁/综合三算子真实 LLM）→ 推送门禁（Differential Gate：90% 平庸增量静默）→ WS `/api/v3/situation/stream`（`src/api/situationWs.ts`，30s 上行 ping / 断线 5s 重连）→ store（`src/store/situation.ts` 模块级 reactive 单例）三通道渲染：
+
+| 通道 | 触发 | 渲染 |
+|---|---|---|
+| **P0** 中央警报卡 | 等级跳变/越核心禁区/名单突变（施密特迟滞+持久性滤波） | 页面中央红闪卡（z-index 90，10s 自动收起/点击消除）+ ElNotification |
+| **P1** 研判看板 | 意图突变/一般越线/运动突变（≥5s 限频） | `AlertTimeline` 增量流水（不弹窗） |
+| **P2** 静默刷新 | 30s 心跳保底 | `TargetTable` / `SituationMap` 数据面刷新（值班员点击才展开） |
+
+剧本：T-09 白名单巡逻（背景）／T-17 主线（40s 名单 unknown→black + 加速 → 55s 转向 → 70s 越核心禁区，触发 P0 三连）／T-21 关AIS静默→恢复（P1）。页面隐藏时剧本暂停（不推进 tick，防后端时间窗空洞）。
+
+**运维注意**：后端研判一轮 30-120s（三层算子真实 LLM），首卡在启动模拟后约 1-2 分钟；研判矩阵同时进入主控记忆（thread `supervisor-auto`），可在助手面板直接追问「刚才 T-17 什么情况」。
+
 ## 已知限制（演示级，未修补）
 
 - 语音功能需安全上下文（HTTPS 或 localhost；内网 http 下 `getUserMedia` 不可用），且语音 WS 的 token 走 URL query；

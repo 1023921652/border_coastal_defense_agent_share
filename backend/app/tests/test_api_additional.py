@@ -453,7 +453,7 @@ class TestChatModelsAndValidation:
         def _mock_ctx() -> AuthContext:
             return AuthContext(
                 user_id=1, tenant_id=1, roles=["owner"],
-                scopes=["enterprise:read", "defense:read"], jti="t", exp=9999999999,
+                scopes=["enterprise:read", "zone:read"], jti="t", exp=9999999999,
             )
 
         app.dependency_overrides[get_current_user] = _mock_ctx
@@ -486,7 +486,7 @@ class TestChatModelsAndValidation:
         def _mock_ctx() -> AuthContext:
             return AuthContext(
                 user_id=1, tenant_id=1, roles=["owner"],
-                scopes=["enterprise:read", "defense:read"], jti="t", exp=9999999999,
+                scopes=["enterprise:read", "zone:read"], jti="t", exp=9999999999,
             )
 
         app.dependency_overrides[get_current_user] = _mock_ctx

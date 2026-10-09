@@ -56,3 +56,7 @@ asyncio_mode = "auto"
 # 单一 session 级 event loop：避免 aiomysql 连接跨 loop 复用导致 NoneType send
 asyncio_default_fixture_loop_scope = "session"
 asyncio_default_test_loop_scope = "session"
+markers = [
+    # 纯内存单测跳过 conftest 每测试全表 TRUNCATE（约 17s/次）
+    "no_db_reset: 跳过每测试清表（不触 MySQL/Redis 的单测用）",
+]

@@ -593,26 +593,6 @@ async def nonstream_chat(
     thread_id: str,
     ctx: AuthContext,
 ) -> ChatCompletionResponse:
-    """根据请求类型分流：task → 直接 LLM；普通对话 → agent（只传最后一条）。
-
-    thread_id 仍传给 agent 的 config（普通对话路径写 checkpoint 用），
-    但不再回传到响应体（OpenAI 标准 ChatCompletionResponse 无 user 字段）。
-    实际使用的 thread_id 由上层通过响应头 X-Thread-Id 回传。
-
-    tenant 上下文：用 with_tenant_context 包裹 agent.ainvoke；
-    contextvar 在同 task 内自动透传到 repository / @tool。
-    config["configurable"] 同时注入 tenant_id/user_id/scopes/roles 作为
-    子代理跨 task 时的兜底重建通道。
-
-    LLM 调用异常（openai.APIError：鉴权 / 限流 / bad request）转成 HTTPException，
-    由 app/core/errors.py 的全局 handler 包成 OpenAI ErrorResponse 返回。
-
-    TenantContextMissingError 视为系统级 bug（不应发生在 with_tenant_context 包裹后），
-    日志告警 + 抛 500，便于排查。
-
-    token 用量：外层 usage_scope 经 contextvar + configure hook 覆盖下方
-    task 直连与 agent 两条路径（含子代理 inner agent），异常时部分 usage 照记。
-    """
     async with usage_scope(user_id=ctx.user_id, tenant_id=ctx.tenant_id):
         return await _nonstream_chat_inner(agent, llm, req, thread_id, ctx)
 
@@ -624,24 +604,24 @@ async def _nonstream_chat_inner(
     thread_id: str,
     ctx: AuthContext,
 ) -> ChatCompletionResponse:
-    if is_openwebui_task(req.messages):
-        # task 请求：自包含 prompt，不写 checkpoint，不需要 tenant context
-        lc_msgs = _map_messages(_take_last(req.messages))
-        try:
-            result = await llm.ainvoke(lc_msgs)
-        except openai.APIError as e:
-            logger.warning("task nonstream LLM error: %s", _openai_error_detail(e))
-            raise HTTPException(
-                status_code=_openai_error_status(e),
-                detail=_openai_error_detail(e),
-            )
-        content = _extract_content(result)
-        logger.info(
-            "task nonstream response: n_lc_msgs=%d content_preview=%r",
-            len(lc_msgs),
-            content[:500],
-        )
-        return _build_response(req, content)
+    # if is_openwebui_task(req.messages):
+    #     # task 请求：自包含 prompt，不写 checkpoint，不需要 tenant context
+    #     lc_msgs = _map_messages(_take_last(req.messages))
+    #     try:
+    #         result = await llm.ainvoke(lc_msgs)
+    #     except openai.APIError as e:
+    #         logger.warning("task nonstream LLM error: %s", _openai_error_detail(e))
+    #         raise HTTPException(
+    #             status_code=_openai_error_status(e),
+    #             detail=_openai_error_detail(e),
+    #         )
+    #     content = _extract_content(result)
+    #     logger.info(
+    #         "task nonstream response: n_lc_msgs=%d content_preview=%r",
+    #         len(lc_msgs),
+    #         content[:500],
+    #     )
+    #     return _build_response(req, content)
 
     # 普通对话：只传最后一条新消息，让 agent 用 checkpoint 里的历史
     # 先快照原始 asset:// URLs（_resolve 会 in-place 改成 data URL，之后提不到了）

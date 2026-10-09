@@ -114,7 +114,7 @@ def _mock_auth_ctx() -> AuthContext:
         tenant_id=1,
         roles=["owner"],
         scopes=["enterprise:read", "user:read", "role:read", "member:read",
-                "defense:read", "defense:assess"],
+                ],
         jti="test-jti",
         exp=9999999999,
     )
@@ -254,9 +254,9 @@ def test_no_frame_for_inner_agent_ui_tool(monkeypatch):
 
     agent = EventListAgent([
         ui_tool_start("ui_open_panel", args={"view": "settings"},
-                      agent_name="intel_query_agent"),
+                      agent_name="rag_search_agent"),
         ui_tool_end("ui_open_panel", output="✅ 已打开：设置",
-                    agent_name="intel_query_agent"),
+                    agent_name="rag_search_agent"),
         stream_ev("最终回复"),
         end_ev(tool_calls=None),
     ])

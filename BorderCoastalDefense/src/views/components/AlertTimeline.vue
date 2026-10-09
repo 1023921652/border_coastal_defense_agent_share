@@ -1,46 +1,43 @@
 <script setup lang="ts">
-// 告警流水占位：静态演示数据
-interface AlertItem {
+// 研判流水（P1 通道）：situation store 的 cards（P0/P1 卡片，最新在前）
+// P2 心跳不进流水（静默刷新表格/地图）——值班员不被平庸数据打扰
+import { computed } from 'vue'
+import { useSituationStore, type Priority } from '../../store/situation'
+
+const { state } = useSituationStore()
+
+interface TimelineItem {
   time: string
-  level: 'primary' | 'warning' | 'danger'
+  level: 'danger' | 'warning' | 'primary'
   title: string
   detail: string
 }
 
-const alerts: AlertItem[] = [
-  {
-    time: '09:42',
-    level: 'danger',
-    title: 'V-132 高速快艇越界',
-    detail: 'SEA_CORE_01 防区，航速 32.6 kn，威胁等级升至「危急」，已联动应急响应预案',
-  },
-  {
-    time: '09:17',
-    level: 'warning',
-    title: 'A-204 低空目标接近',
-    detail: 'AIR_WARN_02 防区探测到低空慢速小目标，持续跟踪中',
-  },
-  {
-    time: '08:55',
-    level: 'primary',
-    title: '设备 RD-07 雷达恢复在线',
-    detail: '例行维护完成，45 台设备在线 42 台',
-  },
-  {
-    time: '08:12',
-    level: 'warning',
-    title: '海况预警',
-    detail: '外海阵风 7 级，建议关注小型目标跟踪稳定性',
-  },
-]
+const PRIORITY_LEVEL: Record<Priority, TimelineItem['level']> = {
+  P0: 'danger', P1: 'warning', P2: 'primary',
+}
+
+function hhmmss(iso: string): string {
+  const m = /T(\d{2}:\d{2}:\d{2})/.exec(iso)
+  return m ? m[1] : iso
+}
+
+const items = computed<TimelineItem[]>(() =>
+  state.cards.map((c) => ({
+    time: hhmmss(c.generated_at),
+    level: PRIORITY_LEVEL[c.priority],
+    title: `[${c.priority}] ${c.headline}`,
+    detail: c.reason,
+  })),
+)
 </script>
 
 <template>
   <div class="bcd-alert-card">
-    <div class="bcd-alert-title">今日告警流水</div>
+    <div class="bcd-alert-title">研判流水（P0/P1 事件驱动 · P2 静默）</div>
     <el-timeline class="bcd-timeline">
       <el-timeline-item
-        v-for="(a, i) in alerts"
+        v-for="(a, i) in items"
         :key="i"
         :type="a.level"
         :timestamp="a.time"
@@ -50,6 +47,9 @@ const alerts: AlertItem[] = [
         <div class="bcd-alert-item-detail">{{ a.detail }}</div>
       </el-timeline-item>
     </el-timeline>
+    <div v-if="!items.length" class="bcd-alert-empty">
+      暂无研判事件——启动协同模拟后，AI 推送门禁只放行有信息量的变化
+    </div>
   </div>
 </template>
 
@@ -86,5 +86,12 @@ const alerts: AlertItem[] = [
   font-size: 12px;
   line-height: 1.6;
   color: var(--bcd-text-muted);
+}
+
+.bcd-alert-empty {
+  padding: 18px 0 6px;
+  color: var(--bcd-text-muted);
+  font-size: 12px;
+  letter-spacing: 1px;
 }
 </style>

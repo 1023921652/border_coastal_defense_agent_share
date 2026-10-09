@@ -101,7 +101,7 @@ async def test_subagent_checkpointer_disabled_returns_none():
     with patch(
         "app.agent.checkpointer.settings.subagent_checkpointer_enabled", False
     ):
-        for name in ["intel_query", "rag_search", "weather", "emergency_response"]:
+        for name in ["rag_search", "weather"]:
             result = await get_subagent_checkpointer(name)
             assert result is None, f"{name} should be None when flag off"
 
@@ -117,16 +117,16 @@ async def test_subagent_checkpointer_enabled_returns_saver():
     ) as mock_cls, patch(
         "app.agent.checkpointer.settings.subagent_checkpointer_enabled", True
     ):
-        result = await get_subagent_checkpointer("intel_query")
+        result = await get_subagent_checkpointer("rag_search")
 
     assert result is mock_saver
     kwargs = mock_cls.call_args.kwargs
-    assert kwargs["checkpoint_prefix"] == "subagent:intel_query"
+    assert kwargs["checkpoint_prefix"] == "subagent:rag_search"
 
 
 @pytest.mark.asyncio
 async def test_each_subagent_has_distinct_namespace():
-    """4 个子代理调用 → 4 个不同 namespace 的 saver 实例（隔离）。"""
+    """2 个子代理调用 → 2 个不同 namespace 的 saver 实例（隔离）。"""
     mock_saver = MagicMock()
     mock_saver.asetup = AsyncMock()
     with patch(
@@ -135,15 +135,13 @@ async def test_each_subagent_has_distinct_namespace():
     ) as mock_cls, patch(
         "app.agent.checkpointer.settings.subagent_checkpointer_enabled", True
     ):
-        for name in ["intel_query", "rag_search", "weather", "emergency_response"]:
+        for name in ["rag_search", "weather"]:
             await get_subagent_checkpointer(name)
 
     namespaces = [c.kwargs["checkpoint_prefix"] for c in mock_cls.call_args_list]
-    assert len(set(namespaces)) == 4
-    assert "subagent:intel_query" in namespaces
+    assert len(set(namespaces)) == 2
     assert "subagent:rag_search" in namespaces
     assert "subagent:weather" in namespaces
-    assert "subagent:emergency_response" in namespaces
 
 
 # ============================================================
@@ -177,7 +175,7 @@ async def test_different_namespaces_build_different_savers():
     )
     with patcher_obj:
         s1 = await get_redis_checkpointer("main_agent")
-        s2 = await get_redis_checkpointer("subagent:intel_query")
+        s2 = await get_redis_checkpointer("subagent:rag_search")
 
     assert s1 is not s2
     assert len(savers) == 2
@@ -224,7 +222,7 @@ async def test_subagent_flag_true_constructor_fail_returns_none():
         "langgraph.checkpoint.redis.aio.AsyncRedisSaver",
         side_effect=ConnectionError("redis down"),
     ):
-        result = await get_subagent_checkpointer("intel_query")
+        result = await get_subagent_checkpointer("rag_search")
     assert result is None
 
 
@@ -255,14 +253,14 @@ async def test_reset_all_checkpointers_clears_cache():
 # ============================================================
 
 @pytest.mark.asyncio
-async def test_intel_agent_builds_stateless_when_flag_off(monkeypatch):
-    """flag=False → intel_query agent 的 checkpointer=None。"""
-    from app.agent.subagent.intel_query.agent import (
-        get_intel_agent,
-        reset_intel_agent,
+async def test_rag_agent_builds_stateless_when_flag_off(monkeypatch):
+    """flag=False → rag_search agent 的 checkpointer=None。"""
+    from app.agent.subagent.rag_search.agent import (
+        get_rag_agent,
+        reset_rag_agent,
     )
 
-    reset_intel_agent()
+    reset_rag_agent()
     monkeypatch.setattr(
         "app.agent.checkpointer.settings.subagent_checkpointer_enabled", False
     )
@@ -274,24 +272,24 @@ async def test_intel_agent_builds_stateless_when_flag_off(monkeypatch):
         return MagicMock()
 
     with patch(
-        "app.agent.subagent.intel_query.agent.create_agent",
+        "app.agent.subagent.rag_search.agent.create_agent",
         side_effect=fake_create,
     ):
-        await get_intel_agent()
+        await get_rag_agent()
 
     assert captured["checkpointer"] is None
-    reset_intel_agent()
+    reset_rag_agent()
 
 
 @pytest.mark.asyncio
-async def test_intel_agent_builds_with_saver_when_flag_on(monkeypatch):
-    """flag=True → intel_query agent 的 checkpointer 不为 None。"""
-    from app.agent.subagent.intel_query.agent import (
-        get_intel_agent,
-        reset_intel_agent,
+async def test_rag_agent_builds_with_saver_when_flag_on(monkeypatch):
+    """flag=True → rag_search agent 的 checkpointer 不为 None。"""
+    from app.agent.subagent.rag_search.agent import (
+        get_rag_agent,
+        reset_rag_agent,
     )
 
-    reset_intel_agent()
+    reset_rag_agent()
     monkeypatch.setattr(
         "app.agent.checkpointer.settings.subagent_checkpointer_enabled", True
     )
@@ -309,24 +307,24 @@ async def test_intel_agent_builds_with_saver_when_flag_on(monkeypatch):
         return MagicMock()
 
     with patch(
-        "app.agent.subagent.intel_query.agent.create_agent",
+        "app.agent.subagent.rag_search.agent.create_agent",
         side_effect=fake_create,
     ):
-        await get_intel_agent()
+        await get_rag_agent()
 
     assert captured["checkpointer"] is fake_saver
-    reset_intel_agent()
+    reset_rag_agent()
 
 
 @pytest.mark.asyncio
-async def test_emergency_agent_builds_stateless_when_flag_off(monkeypatch):
-    """flag=False → emergency_response agent 的 checkpointer=None。"""
-    from app.agent.subagent.emergency_response.agent import (
-        get_emergency_agent,
-        reset_emergency_agent,
+async def test_weather_agent_builds_stateless_when_flag_off(monkeypatch):
+    """flag=False → weather agent 的 checkpointer=None。"""
+    from app.agent.subagent.weather.agent import (
+        get_weather_agent,
+        reset_weather_agent,
     )
 
-    reset_emergency_agent()
+    reset_weather_agent()
     monkeypatch.setattr(
         "app.agent.checkpointer.settings.subagent_checkpointer_enabled", False
     )
@@ -338,13 +336,13 @@ async def test_emergency_agent_builds_stateless_when_flag_off(monkeypatch):
         return MagicMock()
 
     with patch(
-        "app.agent.subagent.emergency_response.agent.create_agent",
+        "app.agent.subagent.weather.agent.create_agent",
         side_effect=fake_create,
     ):
-        await get_emergency_agent()
+        await get_weather_agent()
 
     assert captured["checkpointer"] is None
-    reset_emergency_agent()
+    reset_weather_agent()
 
 
 @pytest.mark.asyncio

@@ -271,30 +271,6 @@ async def afetch_weather_alerts(lon: float, lat: float) -> dict:
     )
 
 
-async def afetch_weather_by_zone(zone_code: str) -> dict:
-    """按防区编码查实时天气（核心场景）。
-
-    流程：
-    1. afetch_zone_by_code(zone_code)（复用 _shared/repository，带 tenant 过滤）
-    2. zone.center_lon / center_lat 取坐标
-    3. afetch_weather_now(lon, lat) 拿实时天气
-    4. 返回 {"zone": zone_dict, "weather": weather_dict}（@tool 格式化用）
-
-    异常：
-    - zone 不存在 → NotFoundError（与业务 tool 一致行为）
-    - contextvar 缺失 → TenantContextMissingError（系统级 bug，透传）
-    - 天气上游错误 → QWeatherError 子类（@tool 层降级为字符串）
-    """
-    # 局部 import 避免循环（repository 不依赖 weather，但保持局部 import 解耦）
-    from app.agent.tool._shared.repository import afetch_zone_by_code
-
-    zone = await afetch_zone_by_code(zone_code)  # 不存在抛 NotFoundError
-    weather = await afetch_weather_now(
-        float(zone.center_lon), float(zone.center_lat)
-    )
-    return {"zone": zone, "weather": weather}
-
-
 async def afetch_qweather_health() -> bool:
     """探活：调北京坐标 /v7/weather/now。不缓存、不重试。
 

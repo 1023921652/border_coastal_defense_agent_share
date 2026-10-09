@@ -154,7 +154,25 @@
       "Bash(sed -n '265,280p;362,372p;402,412p' app/tests/test_mineru_service.py)",
       "Bash(PYTHONIOENCODING=utf-8 timeout 90 uv run pytest app/tests/test_mineru_schema_version.py --collect-only -q)",
       "Bash(PYTHONIOENCODING=utf-8 timeout 120 uv run pytest app/tests/test_mineru_schema_version.py -q)",
-      "Bash(PYTHONIOENCODING=utf-8 timeout 240 uv run pytest app/tests/test_mineru_service.py -q)"
+      "Bash(PYTHONIOENCODING=utf-8 timeout 240 uv run pytest app/tests/test_mineru_service.py -q)",
+      "Bash(timeout 60 bash -c 'PYTHONIOENCODING=utf-8 uv run python -m app.migrations.rebuild_mineru_collections 2>&1 | grep -v -E \"^\\(Exception ignored|Traceback|  File |RuntimeError|    \\)\" | head -8')",
+      "Bash(xargs sed *)",
+      "Bash(git checkout *)",
+      "Bash(git rm *)",
+      "Bash(echo \"=== grep exit=$? \\(1=零残留\\)\")",
+      "Bash(taskkill //PID 29456 //F)",
+      "Bash(taskkill //PID 34256 //F)",
+      "Bash(wmic process *)",
+      "Bash(where mineru-api *)",
+      "Bash(where mineru *)",
+      "Read(//c/Users/th/AppData/Local/Temp/claude/E-----border-coastal-defense-agent/ca6a9b11-c9ab-4c07-ae95-5dfeaa01a893/tasks/**)",
+      "Bash(cmd //c start \"\" \"C:\\\\Users\\\\th\\\\AppData\\\\Local\\\\Programs\\\\DockerDesktop\\\\Docker Desktop.exe\")",
+      "Bash(docker start *)",
+      "Bash(sed -n '660,740p' app/chat/service.py)",
+      "Bash(sed -n '1,120p' app/agent/tracks/window.py)",
+      "Bash(tasklist //FI \"IMAGENAME eq python.exe\" //FO CSV)",
+      "Bash(sed -n '495,560p' app/core/lifespan.py)",
+      "Bash(sed -n '625,660p' app/core/lifespan.py)"
     ]
   }
 }

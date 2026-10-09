@@ -70,7 +70,7 @@ class MockLLM:
 
 
 def _mock_auth_ctx() -> AuthContext:
-    """构造 mock AuthContext（tenant_id=1, user_id=1, 含所有 read scope + defense:assess）。"""
+    """构造 mock AuthContext（tenant_id=1, user_id=1, 含基础 read scope）。"""
     return AuthContext(
         user_id=1,
         tenant_id=1,
@@ -78,7 +78,7 @@ def _mock_auth_ctx() -> AuthContext:
         scopes=[
             "enterprise:read", "user:read", "role:read", "member:read",
             "invitation:read", "invitation:create", "permission:read",
-            "audit:read", "defense:read", "defense:assess",
+            "audit:read",
             "zone:read", "target:read", "device:read", "assessment:read",
         ],
         jti="test-jti",

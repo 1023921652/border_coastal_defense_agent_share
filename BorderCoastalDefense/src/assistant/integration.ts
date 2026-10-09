@@ -88,3 +88,9 @@ export function useAssistantIntegration(): AssistantIntegration {
     },
   }
 }
+
+/** 供态势链（tracks 发布器 / situation WS）只读访问 token——
+ *  生命周期仍归 silentAuth 独占，消费方每秒现取，禁止缓存字符串。 */
+export function getSilentAuth(): ReturnType<typeof createSilentAuth> {
+  return silentAuth
+}

@@ -23,10 +23,10 @@ async def test_register_login_cycle(owner_client):
     assert me["enterprise_id"] == eid
     role_names = [r["name"] for r in me["roles"]]
     assert "owner" in role_names
-    # owner 拿到全部 scope（含 invitation:* + defense:assess 等新增项）
+    # owner 拿到全部 scope（defense 写权限已随业务下线移除）
     assert "enterprise:delete" in me["scopes"]
     assert "user:read" in me["scopes"]
-    # 历史断言 21；新增 defense 6 项后变 27，用 >= 兼容未来扩展
+    # 历史断言 21，用 >= 兼容未来扩展
     assert len(me["scopes"]) >= 21
 
 

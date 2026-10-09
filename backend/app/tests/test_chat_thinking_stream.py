@@ -127,7 +127,7 @@ def _mock_auth_ctx() -> AuthContext:
         roles=["owner"],
         scopes=[
             "enterprise:read", "user:read", "role:read", "member:read",
-            "defense:read", "defense:assess",
+            "zone:read", "target:read",
         ],
         jti="test-jti",
         exp=9999999999,
@@ -214,10 +214,10 @@ def test_thinking_streamed_for_tool_step(monkeypatch):
 
     agent = EventListAgent([
         # step 1: 中间 step（含 tool_calls）→ thinking 推 "思考" 不搬家
-        stream_ev("我要调用情报查询工具", tool_call_chunks=[{"id": "t1"}]),
-        end_ev(tool_calls=[{"id": "t1", "name": "route_to_intel_query"}]),
-        tool_start_ev("route_to_intel_query"),
-        tool_end_ev("route_to_intel_query"),
+        stream_ev("我要调用文档检索工具", tool_call_chunks=[{"id": "t1"}]),
+        end_ev(tool_calls=[{"id": "t1", "name": "route_to_rag_search"}]),
+        tool_start_ev("route_to_rag_search"),
+        tool_end_ev("route_to_rag_search"),
         # step 2: 最终回复（无 tool_calls）→ thinking 搬到 content
         stream_ev("最终回复"),
         end_ev(tool_calls=None),
@@ -348,8 +348,8 @@ def test_inner_agent_thinking_ignored(monkeypatch):
 
     agent = EventListAgent([
         # inner agent 的 thinking（应被 is_main 过滤）
-        stream_ev("inner thinking", agent_name="intel_query_agent"),
-        end_ev(tool_calls=None, agent_name="intel_query_agent"),
+        stream_ev("inner thinking", agent_name="rag_search_agent"),
+        end_ev(tool_calls=None, agent_name="rag_search_agent"),
         # main agent 的最终回复
         stream_ev("main final", agent_name="main_agent"),
         end_ev(tool_calls=None, agent_name="main_agent"),

@@ -31,7 +31,7 @@ async def get_redis_checkpointer(
     Args:
         namespace: Redis key 前缀。
                    主 agent 用 "main_agent"；
-                   子代理用 "subagent:<name>"（如 "subagent:intel_query"）。
+                   子代理用 "subagent:<name>"（如 "subagent:rag_search"）。
 
     Returns:
         AsyncRedisSaver 单例；构造失败返回 None（agent 退化为无状态）。
@@ -97,7 +97,7 @@ async def get_subagent_checkpointer(
     """子代理专用：根据 settings.subagent_checkpointer_enabled 决定是否启用。
 
     Args:
-        name: 子代理短名（intel_query / rag_search / weather / emergency_response）
+        name: 子代理短名（rag_search / weather）
 
     Returns:
         启用且构造成功 → AsyncRedisSaver（namespace=f"subagent:{name}"）

@@ -6,8 +6,8 @@
 - MySQL 连接 SET time_zone='+08:00'，让 NOW() / func.now() 与应用层一致
 - 读取时由 attach_bj_tz() 显式 attach +08:00 → aware Beijing，输出 ISO 带 tz
 
-替换散落在 auth/service.py / repository.py / threat_assessment/service.py /
-defense/seed.py / seed_tracks.py / verify.py 的 6 份 _utcnow_naive() 副本。
+替换历史上散落在 auth/service.py 等模块的 6 份 _utcnow_naive() 副本
+（defense 相关副本已随业务下线移除）。
 """
 from __future__ import annotations
 

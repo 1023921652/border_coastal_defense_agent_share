@@ -446,15 +446,8 @@ async def test_main_agent_mounts_tool_error_outermost(monkeypatch):
 
 
 _SUBAGENTS = [
-    ("app.agent.subagent.intel_query.agent", "get_intel_agent", "reset_intel_agent"),
     ("app.agent.subagent.rag_search.agent", "get_rag_agent", "reset_rag_agent"),
     ("app.agent.subagent.weather.agent", "get_weather_agent", "reset_weather_agent"),
-    ("app.agent.subagent.situation.agent", "get_situation_agent", "reset_situation_agent"),
-    (
-        "app.agent.subagent.emergency_response.agent",
-        "get_emergency_agent",
-        "reset_emergency_agent",
-    ),
 ]
 
 
@@ -462,7 +455,7 @@ _SUBAGENTS = [
 async def test_subagents_mount_tool_error_outermost(
     monkeypatch, modpath, getter_name, reset_name
 ):
-    """5 个 LLM subagent：middleware == [ToolError, ModelCallLimit, Orphan,
+    """2 个 LLM subagent：middleware == [ToolError, ModelCallLimit, Orphan,
     ModelRetry]（类型 + 顺序，len==4）。"""
     mod = importlib.import_module(modpath)
     reset = getattr(mod, reset_name)

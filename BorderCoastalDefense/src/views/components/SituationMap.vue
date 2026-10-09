@@ -1,41 +1,78 @@
 <script setup lang="ts">
-// 态势图占位：CSS 网格海面 + conic-gradient 雷达扫描 + 静态目标点
-// （演示级；生产可替换为 GIS 组件，容器接口不变）
-const targets = [
-  { x: 28, y: 34, label: 'V-101', tone: 'cyan' },   // 海域目标
-  { x: 62, y: 22, label: 'A-204', tone: 'warn' },   // 空域目标（告警）
-  { x: 78, y: 58, label: 'V-115', tone: 'cyan' },
-  { x: 45, y: 70, label: 'B-077', tone: 'ok' },     // 边域正常
-  { x: 55, y: 46, label: 'V-132', tone: 'danger' }, // 高威胁
-] as const
+// 辖区态势图：CSS 网格海面 + conic-gradient 雷达扫描 + 研判目标点位
+// （situation store 的 position 经纬度线性映射到画布百分比；无 GIS 依赖）
+import { computed } from 'vue'
+import { useSituationStore, type ThreatLevel } from '../../store/situation'
+
+const { state } = useSituationStore()
+
+// 剧本坐标系（与 tracks.ts 模拟器同域）：经度 121.52~121.72 / 纬度 31.10~31.30
+const LON_MIN = 121.52
+const LON_MAX = 121.72
+const LAT_MIN = 31.1
+const LAT_MAX = 31.3
+
+interface MapTarget {
+  id: string
+  x: number
+  y: number
+  tone: 'cyan' | 'ok' | 'warn' | 'danger'
+  score: number
+}
+
+const TONE_BY_LEVEL: Record<ThreatLevel, MapTarget['tone']> = {
+  low: 'cyan', medium: 'ok', high: 'warn', critical: 'danger',
+}
+
+const targets = computed<MapTarget[]>(() =>
+  Object.values(state.latestByTarget)
+    .filter((t) => t.position)
+    .map((t) => {
+      const p = t.position!
+      const x = 5 + ((p.lon - LON_MIN) / (LON_MAX - LON_MIN)) * 90
+      const y = 95 - ((p.lat - LAT_MIN) / (LAT_MAX - LAT_MIN)) * 90
+      return {
+        id: t.target_id,
+        x: Math.min(96, Math.max(4, x)),
+        y: Math.min(94, Math.max(6, y)),
+        tone: t.degraded ? 'ok' : TONE_BY_LEVEL[t.threat_level],
+        score: t.threat_score,
+      }
+    }),
+)
 </script>
 
 <template>
   <div class="bcd-map-card">
     <div class="bcd-map-title">
       <span class="bcd-map-title-main">辖区态势图</span>
-      <span class="bcd-map-title-sub">演示占位 · 实时接入规划中</span>
+      <span class="bcd-map-title-sub">AI 研判点位 · {{ targets.length }} 目标</span>
     </div>
 
-    <div class="bcd-map" role="img" aria-label="辖区态势示意（雷达扫描与目标点位占位）">
+    <div class="bcd-map" role="img" aria-label="辖区态势（雷达扫描与研判目标点位）">
       <!-- 经纬网格 -->
       <div class="bcd-grid" aria-hidden="true" />
 
       <!-- 雷达扫描（prefers-reduced-motion 下停转，见 style 尾部） -->
       <div class="bcd-radar" aria-hidden="true" />
 
-      <!-- 目标点 -->
+      <!-- 核心禁区示意（与模拟器 geo_violation 剧本对应） -->
+      <div class="bcd-zone" aria-hidden="true" />
+
+      <!-- 研判目标点 -->
       <div
         v-for="t in targets"
-        :key="t.label"
+        :key="t.id"
         class="bcd-target"
         :data-tone="t.tone"
         :style="{ left: `${t.x}%`, top: `${t.y}%` }"
-        :title="`${t.label}${t.tone === 'danger' ? '（高威胁）' : t.tone === 'warn' ? '（告警）' : ''}`"
+        :title="`${t.id} · 威胁 ${t.score}`"
       >
         <i class="bcd-target-dot" />
-        <span class="bcd-target-label">{{ t.label }}</span>
+        <span class="bcd-target-label">{{ t.id }}</span>
       </div>
+
+      <div v-if="!targets.length" class="bcd-map-empty">等待研判数据…</div>
     </div>
   </div>
 </template>
@@ -111,6 +148,18 @@ const targets = [
   to { transform: rotate(360deg); }
 }
 
+/* 核心禁区示意（虚线红圈，剧本 T-17 冲入区） */
+.bcd-zone {
+  position: absolute;
+  left: 18%;
+  top: 22%;
+  width: 26%;
+  height: 34%;
+  border: 1px dashed rgba(255, 92, 92, 0.45);
+  border-radius: 10px;
+  background: rgba(255, 92, 92, 0.05);
+}
+
 .bcd-target {
   position: absolute;
   transform: translate(-50%, -50%);
@@ -150,6 +199,17 @@ const targets = [
   background: rgba(8, 18, 38, 0.8);
   padding: 1px 5px;
   border-radius: 3px;
+}
+
+.bcd-map-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--bcd-text-muted);
+  font-size: 12px;
+  letter-spacing: 2px;
 }
 
 @media (prefers-reduced-motion: reduce) {

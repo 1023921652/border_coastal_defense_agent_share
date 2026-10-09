@@ -1,9 +1,9 @@
 """weather 子代理单元测试。
 
-结构同 intel_query / rag_search，差异点：
+结构同 test_subagent_rag_search.py，差异点：
 - 异常类名（WeatherError / NoWeatherRequestError / WeatherInvokeTimeoutError / WeatherResultParseError）
 - 超时阈值（20s，测试用 sleep 25s 触发）
-- 参数名（request + kind 而非 query + context_hint）
+- 参数名（request + kind 而非 question + doc_filter）
 """
 from __future__ import annotations
 

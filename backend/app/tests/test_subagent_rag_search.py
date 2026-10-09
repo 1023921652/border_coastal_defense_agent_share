@@ -1,9 +1,9 @@
 """rag_search 子代理单元测试。
 
-结构同 test_subagent_intel_query.py，差异点：
+结构同 test_subagent_weather.py，差异点：
 - 异常类名（RagSearchError / NoQuestionError / RagInvokeTimeoutError / RagResultParseError）
 - 超时阈值（60s，测试用 sleep 65s 触发）
-- 参数名（question + doc_filter 而非 query + context_hint）
+- 参数名（question + doc_filter 而非 request + kind）
 """
 from __future__ import annotations
 

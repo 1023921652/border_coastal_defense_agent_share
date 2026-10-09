@@ -32,7 +32,7 @@ from app.notifications.schemas import NotificationCreate
 
 logger = logging.getLogger(__name__)
 
-OpsComponent = Literal["mysql", "milvus", "mineru", "redis", "server"]
+OpsComponent = Literal["mysql", "milvus", "mineru", "redis", "server", "operator"]
 
 _SEVERITY: dict[str, str] = {
     "mysql": "critical",

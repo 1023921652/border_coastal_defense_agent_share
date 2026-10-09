@@ -62,7 +62,7 @@ class TenantContextMissingError(DataAccessError):
 class InsufficientScopeError(ToolSharedError):
     """当前请求缺少必要 scope。
 
-    在 @tool 内（如 route_to_threat_assessment）显式校验 scope 失败时抛；
+    在 @tool 内显式校验 scope 失败时抛；
     子代理 service 不抛（不在 HTTP 上下文），改为返字符串给 LLM + audit log。
     """
 
@@ -158,3 +158,43 @@ class QWeatherTimeoutError(QWeatherError):
     code = "QW_TIMEOUT"
     user_msg = "天气服务超时"
     status = 504
+
+
+# ==========================================
+# 算子服务（operator :8005）异常体系
+# ==========================================
+# 算子是独立 HTTP 服务（意图识别 / 威胁评估 / 态势综合 / 方案生成）。
+# 海防研判子图的算子节点捕获 OperatorError → 单目标降级 {status: failed}，不阻断整图；
+# @tool 层（op_* 四工具）捕获后返回 ⚠️ 字符串。
+
+
+class OperatorError(ToolSharedError):
+    """算子调用错误基类。"""
+
+    error_code = "OP_ERROR"
+    user_msg = "算子调用失败"
+
+
+class OperatorTimeoutError(OperatorError):
+    """网络超时 / 重试耗尽。"""
+
+    error_code = "OP_TIMEOUT"
+    user_msg = "算子服务超时"
+
+
+class OperatorHTTPError(OperatorError):
+    """算子返回非 2xx（含 502 LLM 失败透传）。"""
+
+    error_code = "OP_HTTP"
+    user_msg = "算子服务响应异常"
+
+    def __init__(self, detail=None, *, cause=None, status_code: int = 0):
+        super().__init__(detail, cause=cause)
+        self.status_code = status_code
+
+
+class OperatorParseError(OperatorError):
+    """算子响应 JSON 解析 / 结构不符。"""
+
+    error_code = "OP_PARSE"
+    user_msg = "算子响应解析失败"

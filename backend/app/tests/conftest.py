@@ -55,7 +55,6 @@ async def _create_tables():
         from app.db.mysql.base import Base
         from app.db.mysql.session import engine
         from app.auth import models  # noqa: F401 注册元数据
-        from app.agent.defense import models as _d  # noqa: F401
         from app.chat import models as _c  # noqa: F401
         from app.chat.history import models as _ch  # noqa: F401 注册 chat_messages 等
         from app.agent.rag.mineru_rag import models as _mr  # noqa: F401 v2 分类管理
@@ -69,11 +68,15 @@ async def _create_tables():
 
 
 @pytest_asyncio.fixture(autouse=True)
-async def _reset_db():
+async def _reset_db(request):
     """每个测试前同步清表 + 重置限流计数器 + 清 Redis auth 锁。
 
     MySQL / Redis 不可达时静默跳过：非 RBAC 测试不受影响。
+    带 `no_db_reset` 标记的纯内存单测跳过清表（TRUNCATE 全表约 17s/次）。
     """
+    if request.node.get_closest_marker("no_db_reset"):
+        yield
+        return
     try:
         _truncate_all()
     except Exception:
