@@ -159,7 +159,7 @@ def _target_events(cur: TargetSnapshot, prev: Optional[dict]) -> list[tuple[str,
 
     # 意图持久性逐帧记账（skip 轮也记，保证 5 窗语义）
     intent_hist = _record_intent(tid, cur.intent)
-
+    # 目标首次出现
     if prev is None:
         # 首见目标：无基线不作突变判定，红线标签例外——越界就是事件
         red = cur_tags & _ZONE_RED_TAGS
@@ -202,6 +202,7 @@ def _target_events(cur: TargetSnapshot, prev: Optional[dict]) -> list[tuple[str,
     # ② 意图突变（对比基线意图 + 持久性 + 置信度门）
     prev_intent = prev.get("intent", "未知")
     if cur.intent != prev_intent and cur.confidence >= CONFIDENCE_GATE:
+        # 当前逻辑意图识别输出的结果只能是一个字段
         if _persist_ok(intent_hist, cur.intent):
             prio = "P0" if cur.intent in _HIGH_RISK_INTENTS else "P1"
             events.append((prio, f"{tid} 意图突变：{prev_intent}→{cur.intent}"))
@@ -266,7 +267,7 @@ def evaluate(matrix: dict[str, TargetSnapshot]) -> GateDecision:
         return _push("P2", f"心跳保底（{settings.situation_p2_heartbeat_sec:.0f}s 无推送）")
 
     logger.info(
-        "[gate] skip：P0=%d P1=%d（P1 被限频或无事件）",
+        "[gate] skip：P0=%d P1=%d（P1 被限频、无事件、P2 未达到心跳）",
         len(p0_events), len(p1_events),
     )
     return GateDecision(False)

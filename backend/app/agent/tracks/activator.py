@@ -81,7 +81,8 @@ async def maybe_activate(inc_count: int) -> None:
     if not settings.tracks_auto_activation_enabled:
         return
     if _activate_lock.locked():
-        logger.info("[activator] 跳拍：上一轮研判未完成（drop-stale 取最新快照）")
+        logger.info("[activator] 跳拍：上一轮研判未完成（增加新航迹点，丢弃过时航迹）")
         return
+    # 积压的旧节拍直接扔掉，每轮研判永远基于最新态势快照，不追旧账。
     async with _activate_lock:
         await _run_maritime_round(inc_count)

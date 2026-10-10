@@ -30,10 +30,10 @@ _BJ_TZ = timezone(timedelta(hours=8))
 def ts_to_epoch(ts: str) -> Optional[float]:
     """ISO8601 → epoch 秒；解析失败返回 None（调用方丢弃该点）。"""
     try:
-        dt = datetime.fromisoformat(ts)
+        dt = datetime.fromisoformat(ts) # "2026-10-10T14:30:00+08:00" → datetime
     except (ValueError, TypeError):
         return None
-    if dt.tzinfo is None:
+    if dt.tzinfo is None:               # 字符串没带时区 → 按北京时区(UTC+8)兜底
         dt = dt.replace(tzinfo=_BJ_TZ)
     return dt.timestamp()
 
@@ -44,6 +44,7 @@ class TrackWindowRegistry:
         window_sec: Optional[int] = None,
         max_points_per_target: int = 600,
     ):
+        # 当访问 self._windows[some_key] 且 some_key 不存在时，会自动执行 deque()，生成一个空队列，并把这个键和空队列插入字典。
         self._windows: dict[str, deque[tuple[float, dict]]] = defaultdict(deque)
         self._lock = asyncio.Lock()
         self._window_sec = window_sec or settings.tracks_window_sec

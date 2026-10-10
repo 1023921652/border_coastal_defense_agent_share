@@ -150,7 +150,7 @@ def _build_matrix(state: MaritimeState) -> dict:
 
 async def gate_node(state: MaritimeState) -> dict:
     from app.agent.subagent.maritime.gate import evaluate
-
+    # 构建矩阵
     matrix = _build_matrix(state)
     decision = evaluate(matrix)
     if decision.passed:

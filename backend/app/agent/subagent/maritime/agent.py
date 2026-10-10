@@ -136,6 +136,7 @@ def _analyst_config() -> dict:
 
 def _matrix_lines(matrix: dict) -> str:
     lines = []
+    # sorted是从小到大排序
     for tid, m in sorted(matrix.items(), key=lambda kv: -kv[1].get("threat_score", 0))[:_MATRIX_MAX_LINES]:
         status = "" if m.get("status") == "ok" else "（研判降级）"
         tags = ",".join(m.get("anomaly_tags") or []) or "-"

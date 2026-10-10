@@ -109,9 +109,6 @@ async def _handle_message(data, activate: bool) -> None:
 
     n = await track_registry.append_batch(points)
     if n and activate:
-        # 关键：不在收包循环里 await 主控一轮（30-60s）——否则 pubsub 积压
-        # 按轮消化（每轮只处理一条旧消息），Registry 落后实时态势一整轮。
-        # create_task 发射 + activator busy-lock 跳拍，循环保持 1Hz 排空。
         from app.agent.tracks.activator import maybe_activate
         t = asyncio.create_task(maybe_activate(n))
         _activation_tasks.add(t)
@@ -130,7 +127,7 @@ async def _subscribe_loop() -> None:
         "[tracks-subscriber] 已订阅 %s（mode=%s）",
         settings.tracks_channel, "active" if active else "passive",
     )
-
+    # time.monotonic() 拿到的是单调时钟的当前读数，返回一个 float，单位是秒。
     last_msg_ts = time.monotonic()
     last_lock_refresh = time.monotonic()
     try:
