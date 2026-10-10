@@ -55,9 +55,9 @@ _LEVEL_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}
 
 # 高危意图（意图突变命中时按此分 P0/P1）
 _HIGH_RISK_INTENTS = {"抵近敏感目标", "逃逸对抗", "关AIS静默", "群组协同"}
-# 红线标签（空间红线条件）
+# 红线标签（    空间    红线条件）
 _ZONE_RED_TAGS = {"geo_violation"}      # 核心禁区越界 → P0
-_ZONE_WARN_TAGS = {"cpa_alarm"}         # 会遇告警 → P1
+_ZONE_WARN_TAGS = {"cpa_alarm"}         # 会遇告警 → P1   后期可以作为警戒区
 # 运动突变标签（条件④）
 _MOTION_TAGS = {"speed_surge", "sharp_turn", "track_resumed"}
 
@@ -87,6 +87,10 @@ class _GateState:
     """模块级门禁缓存（进程生命周期；重启丢失由首轮 P2 规则兜底）。"""
 
     def __init__(self) -> None:
+        # - 突变判定的对比基准：等级跳变①、意图突变②、标签上升沿③④、名单突变⑤全部与它比较
+        #   - 关键语义（docstring L6-8）：对比的是「上次推送时的快照」而非上一帧——skip 轮不更新它，只有推送轮（P0/P1/P2）经
+        #   _snapshot_baseline（L120）整体快照。若每帧都更新，意图/等级第二帧就「相同」，持久性和降级稳定判定永远无法达成
+        #   - failed 目标冻结旧基线（降级期结论不可信，恢复后与降级前对比）
         self.baseline: dict[str, dict] = {}        # 上次推送时快照 {tid: {level, score, intent, confidence, flag, tags}}
         self.last_push_ts: float = 0.0
         self.intent_history: dict[str, deque] = {}  # {tid: deque(最近 PERSIST_WINDOW 次意图)}——逐帧记录（skip 轮也记）
@@ -108,10 +112,12 @@ def reset_gate_state() -> None:
 
 def _persist_ok(history: deque, value: str) -> bool:
     """持久性检验：最近 PERSIST_WINDOW 次中 value 出现 ≥ PERSIST_MIN 次。"""
+    # 返回该值在list中出现的次数
     return list(history).count(value) >= PERSIST_MIN
 
 
 def _record_intent(tid: str, intent: str) -> deque:
+    # 有值返回现有的
     dq = _gate.intent_history.setdefault(tid, deque(maxlen=PERSIST_WINDOW))
     dq.append(intent)
     return dq
@@ -138,7 +144,7 @@ def _snapshot_baseline(matrix: dict[str, TargetSnapshot]) -> None:
             new[tid] = _gate.baseline[tid]
     _gate.baseline = new
 
-
+# _target_events 是单目标判定核心，规则可归纳为「两道守卫 → 首见特例 → 五大条件」，外加逐帧记账。
 def _target_events(cur: TargetSnapshot, prev: Optional[dict]) -> list[tuple[str, str]]:
     """单目标五条件判定 → [(priority, reason), ...]。prev 是基线（上次推送快照）。"""
     events: list[tuple[str, str]] = []
@@ -166,6 +172,7 @@ def _target_events(cur: TargetSnapshot, prev: Optional[dict]) -> list[tuple[str,
 
     prev_rank = _LEVEL_RANK.get(prev.get("threat_level", "low"), 0)
     prev_tags: frozenset = prev.get("tags") or frozenset()
+    # 集合的差集运算，表示：在 cur_tags 中，但不在 prev_tags 中的元素。
     new_tags = cur_tags - prev_tags    # 标签上升沿（相对基线新增）
 
     # ① 等级跳变（施密特迟滞，对比基线）
@@ -189,6 +196,7 @@ def _target_events(cur: TargetSnapshot, prev: Optional[dict]) -> list[tuple[str,
             ))
             _gate.downgrade_since.pop(tid, None)
     else:
+        #
         _gate.downgrade_since.pop(tid, None)
 
     # ② 意图突变（对比基线意图 + 持久性 + 置信度门）
@@ -199,6 +207,7 @@ def _target_events(cur: TargetSnapshot, prev: Optional[dict]) -> list[tuple[str,
             events.append((prio, f"{tid} 意图突变：{prev_intent}→{cur.intent}"))
 
     # ③④ 空间红线 / 运动突变（标签上升沿；已是红线 P0 时不再叠加运动 P1）
+    # new_tags  标签上升沿（相对基线新增的）
     red_new = new_tags & _ZONE_RED_TAGS
     warn_new = new_tags & _ZONE_WARN_TAGS
     motion_new = new_tags & _MOTION_TAGS
