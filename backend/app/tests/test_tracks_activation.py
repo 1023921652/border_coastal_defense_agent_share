@@ -1,12 +1,17 @@
-"""tracks 激活链单测：activator busy-lock 跳拍 / 开关 / agent 未就绪降级 /
-摘要构造 / 异常全捕 + subscriber 坏包丢弃 / passive 不激活。
-纯内存单测（mock nonstream_chat，不触 MySQL/Redis）。"""
+"""tracks 激活链单测：activator busy-lock 跳拍 / 开关 / 直调研判图 /
+MaritimeError 分类处理 / 异常全捕 + subscriber 坏包丢弃 / passive 不激活。
+纯内存单测（mock ainvoke_maritime，不触 MySQL/Redis/LLM）。"""
 from __future__ import annotations
 
 import asyncio
 
 import pytest
 
+from app.agent.subagent.maritime import service as maritime_svc
+from app.agent.subagent.maritime.exceptions import (
+    MaritimeNoDataError,
+    MaritimeTimeoutError,
+)
 from app.agent.tracks import activator as act_mod
 from app.agent.tracks import subscriber as sub_mod
 from app.agent.tracks.schemas import TrackPoint
@@ -41,13 +46,13 @@ def _pts(tid="T-9", n=1):
     ]
 
 
-# ============ activator：busy-lock / 开关 / 降级 ============
+# ============ activator：busy-lock / 开关 / 直调研判图 ============
 
 
 class TestActivator:
     async def test_busy_lock_skips(self, monkeypatch):
         called = []
-        monkeypatch.setattr(act_mod, "_run_supervisor_round", called.append)
+        monkeypatch.setattr(act_mod, "_run_maritime_round", called.append)
         # 模拟上一轮未完成：先占锁
         async with act_mod._activate_lock:
             await act_mod.maybe_activate(3)
@@ -55,35 +60,54 @@ class TestActivator:
 
     async def test_disabled_flag_skips(self, monkeypatch):
         called = []
-        monkeypatch.setattr(act_mod, "_run_supervisor_round", called.append)
+        monkeypatch.setattr(act_mod, "_run_maritime_round", called.append)
         monkeypatch.setattr(act_mod.settings, "tracks_auto_activation_enabled", False)
         await act_mod.maybe_activate(3)
         assert called == []
 
-    async def test_run_round_agent_not_ready_no_raise(self):
-        # agent 未注入（None）→ WARN 跳过，不抛
-        await act_mod._run_supervisor_round(3)
+    async def test_run_round_invokes_maritime_graph(self, monkeypatch):
+        """直调 ainvoke_maritime（不经主控 LLM / nonstream_chat）。"""
+        seen = []
+
+        async def fake_ainvoke():
+            seen.append(True)
+            return {"matrix": {"T-1": {"threat_score": 40}}, "gate_passed": True,
+                    "priority": "P2", "gate_reason": "心跳", "card": {},
+                    "analysis_md": "x", "elapsed": 0.1}
+
+        # _run_maritime_round 函数内 import，mock service 模块属性即生效
+        monkeypatch.setattr(maritime_svc, "ainvoke_maritime", fake_ainvoke)
+        await act_mod._run_maritime_round(3)
+        assert seen == [True]
+
+    async def test_run_round_maritime_error_swallowed(self, monkeypatch):
+        """MaritimeError（超时/无数据）不抛——下秒节拍自然重试。"""
+
+        async def boom():
+            raise MaritimeTimeoutError("超墙钟")
+
+        monkeypatch.setattr(maritime_svc, "ainvoke_maritime", boom)
+        await act_mod._run_maritime_round(3)   # 不抛即过
+
+        async def no_data():
+            raise MaritimeNoDataError("窗口空")
+
+        monkeypatch.setattr(maritime_svc, "ainvoke_maritime", no_data)
+        await act_mod._run_maritime_round(3)   # 无数据是常态，同样不抛
 
     async def test_run_round_exception_swallowed(self, monkeypatch):
-        act_mod.set_auto_agent(object())   # 假 agent：走到 nonstream_chat 才炸
+        async def boom():
+            raise RuntimeError("图炸了")
 
-        async def boom(*a, **kw):
-            raise RuntimeError("主控 LLM 挂了")
+        monkeypatch.setattr(maritime_svc, "ainvoke_maritime", boom)
+        await act_mod._run_maritime_round(3)   # 全捕 WARN，不抛
 
-        # nonstream_chat 是函数内 import，mock 模块属性即生效
-        import app.chat.service as chat_svc
-        monkeypatch.setattr(chat_svc, "nonstream_chat", boom)
-        await act_mod._run_supervisor_round(3)   # 全捕 WARN，不抛
-
-    async def test_snapshot_summary_lines(self):
-        await track_registry.append_batch(_pts("T-17", 2))
-        s = await act_mod._snapshot_summary(2)
-        assert s.startswith("[态势事件 ")
-        assert "T-17" in s and "route_to_maritime" in s
-        assert "本轮增量 2" in s
-
-    async def test_snapshot_summary_empty_window(self):
-        assert await act_mod._snapshot_summary(1) is None
+    async def test_get_set_auto_agent(self):
+        marker = object()
+        act_mod.set_auto_agent(marker)
+        assert act_mod.get_auto_agent() is marker
+        act_mod.set_auto_agent(None)
+        assert act_mod.get_auto_agent() is None
 
 
 # ============ subscriber：坏包 / 入队 / passive 不激活 ============

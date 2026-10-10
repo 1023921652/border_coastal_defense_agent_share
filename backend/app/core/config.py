@@ -428,8 +428,13 @@ class Settings(BaseSettings):
     situation_p2_heartbeat_sec: float = 30.0    # P2 静默心跳保底
 
     # ============ 海防研判子图（app/agent/subagent/maritime/）============
-    maritime_graph_timeout_sec: float = 120.0   # 整图墙钟（覆盖 N 目标 × 2 算子最坏路径）
+    # 整图墙钟（N 目标 × 2 算子 + 海防智能体 LLM + 主控回写的最坏路径）
+    maritime_graph_timeout_sec: float = 180.0
     maritime_operator_concurrency: int = 20      # Send 并行算子限流（防打爆 operator）
+    # ---- 海防智能体（图内 analyze 节点，LLM agent + 独立 checkpoint）----
+    maritime_analyst_timeout_sec: float = 45.0         # 智能体单轮墙钟（超时降级模板）
+    maritime_analyst_consult_timeout_sec: float = 60.0  # consult 对话墙钟（值班员在等）
+    maritime_analyst_memory_max_messages: int = 40      # thread 记忆滑窗上限（超限成对删最老轮对）
 
     @model_validator(mode="after")
     def _validate_prod_secrets(self) -> "Settings":

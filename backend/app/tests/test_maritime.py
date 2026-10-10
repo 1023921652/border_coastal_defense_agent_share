@@ -203,12 +203,17 @@ class TestMaritimeGraph:
         await track_registry.append_batch(pts)
         return track_registry
 
-    def _install_operator_mocks(self, monkeypatch, fail_targets=(), delay=0.05):
-        """mock 三算子 + publish + headline；返回观测记录。"""
-        from app.agent.subagent.maritime import agent as agent_mod
-        from app.agent.subagent.maritime import assembly as asm_mod
+    def _install_operator_mocks(self, monkeypatch, fail_targets=(), delay=0.05,
+                                analyst_result=None):
+        """mock 算子 + 海防智能体 + 回写 + publish；返回观测记录。
 
-        obs = {"concurrent": 0, "peak": 0, "threat_intents": []}
+        analyst_result=None 模拟智能体降级（走模板文案）。
+        """
+        from app.agent.subagent.maritime import assembly as asm_mod
+        from app.agent.subagent.maritime import graph as graph_mod
+
+        obs = {"concurrent": 0, "peak": 0, "threat_intents": [],
+               "analyst_calls": 0, "writebacks": []}
 
         async def fake_af_intent(target_id, track_window, context_hint=""):
             obs["concurrent"] += 1
@@ -232,22 +237,25 @@ class TestMaritimeGraph:
         async def fake_af_synthesis(targets):
             return {"global_index": 30, "summary": "测试简报", "focus_order": [t["target_id"] for t in targets]}
 
+        async def fake_ainvoke_analyst(matrix, synthesis, priority, reason):
+            obs["analyst_calls"] += 1
+            return analyst_result
+
+        async def fake_writeback(card, analysis_md):
+            obs["writebacks"].append((card.get("headline"), analysis_md))
+            return True
+
         published = []
 
         async def fake_publish(channel, payload):
             published.append((channel, payload))
 
-        class FakeLLM:
-            async def ainvoke(self, msgs):
-                class R:
-                    content = "测试标题简报"
-                return R()
-
-        monkeypatch.setattr(agent_mod, "af_intent", fake_af_intent)
-        monkeypatch.setattr(agent_mod, "af_threat", fake_af_threat)
-        monkeypatch.setattr(asm_mod, "af_synthesis", fake_af_synthesis)
+        monkeypatch.setattr(graph_mod, "af_intent", fake_af_intent)
+        monkeypatch.setattr(graph_mod, "af_threat", fake_af_threat)
+        monkeypatch.setattr(graph_mod, "af_synthesis", fake_af_synthesis)
+        monkeypatch.setattr(graph_mod, "ainvoke_analyst", fake_ainvoke_analyst)
+        monkeypatch.setattr(graph_mod, "writeback_to_supervisor", fake_writeback)
         monkeypatch.setattr(asm_mod, "str_redis_client", type("F", (), {"publish": staticmethod(fake_publish)}))
-        monkeypatch.setattr(asm_mod, "get_llm", lambda: FakeLLM())
         return obs, published
 
     async def test_send_parallel_and_barrier(self, monkeypatch):
@@ -295,3 +303,66 @@ class TestMaritimeGraph:
         await track_registry.clear()
         with pytest.raises(MaritimeNoDataError):
             await ainvoke_maritime()
+
+    # ============ analyze 节点：智能体三态 ============
+
+    async def test_analyst_success_polishes_card(self, monkeypatch):
+        """智能体成功 → card 文案层（headline/synthesis/reason）来自智能体输出。"""
+        reg = await self._seed_registry(n=2)
+        analyst_out = {
+            "headline": "智能体标题：T-0 威胁抬升",
+            "synthesis_text": "智能体综合文案",
+            "reason_polish": "智能体润色原因",
+            "analysis_md": "**智能体标题：T-0 威胁抬升**\n\n矩阵摘要…",
+        }
+        obs, published = self._install_operator_mocks(
+            monkeypatch, analyst_result=analyst_out
+        )
+        from app.agent.subagent.maritime.service import ainvoke_maritime
+        result = await ainvoke_maritime()
+        assert obs["analyst_calls"] == 1
+        card = result["card"]
+        assert card["headline"] == "智能体标题：T-0 威胁抬升"
+        assert card["synthesis"]["text"] == "智能体综合文案"
+        assert card["reason"] == "智能体润色原因"
+        assert result["analysis_md"] == analyst_out["analysis_md"]
+        # 数据字段仍是算子确定性结果（LLM 不碰数字）
+        assert card["synthesis"]["global_index"] == 30
+        assert card["targets"][0]["threat_score"] == 40
+        # 回写主控发生且拿的是智能体 analysis_md
+        assert obs["writebacks"] and obs["writebacks"][0] == (
+            card["headline"], analyst_out["analysis_md"]
+        )
+        await reg.clear()
+
+    async def test_analyst_degrades_to_template(self, monkeypatch):
+        """智能体降级（None）→ 模板 headline + 模板 analysis_md，card 仍推仍回写。"""
+        reg = await self._seed_registry(n=2)
+        obs, published = self._install_operator_mocks(monkeypatch, analyst_result=None)
+        from app.agent.subagent.maritime.service import ainvoke_maritime
+        result = await ainvoke_maritime()
+        card = result["card"]
+        # 模板 headline：威胁分最高的目标（mock 全 40 分 → dict 序首个 T-0）
+        assert card["headline"] == "T-0 威胁 40 分（medium）"
+        assert published, "降级轮 card 必推"
+        # 模板 analysis_md 仍回写主控（记忆不断档）
+        assert obs["writebacks"]
+        wb_headline, wb_md = obs["writebacks"][0]
+        assert wb_headline == card["headline"]
+        assert "全局指数 30/100" in wb_md and "目标研判矩阵" in wb_md
+        await reg.clear()
+
+    async def test_skip_round_skips_analyst_and_writeback(self, monkeypatch):
+        """gate skip → analyze 节点不执行：不付智能体 LLM 成本，也不回写。"""
+        reg = await self._seed_registry(n=2)
+        obs, published = self._install_operator_mocks(monkeypatch, delay=0.01)
+        from app.agent.subagent.maritime.service import ainvoke_maritime
+        r1 = await ainvoke_maritime()   # 首轮 P2 → analyst 1 次 + 回写 1 次
+        assert r1["gate_passed"] and obs["analyst_calls"] == 1
+        assert len(obs["writebacks"]) == 1
+        r2 = await ainvoke_maritime()   # 相同数据 → skip
+        assert not r2["gate_passed"]
+        assert obs["analyst_calls"] == 1, "skip 轮不应再调智能体"
+        assert len(obs["writebacks"]) == 1, "skip 轮不应再回写"
+        assert len(published) == 1
+        await reg.clear()

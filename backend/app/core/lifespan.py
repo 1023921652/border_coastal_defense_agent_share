@@ -514,10 +514,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         )
         subagent_tools = []
 
-    # 海防研判子图入口（独立 try：挂了不拖垮 rag/weather 子代理）
+    # 海防研判双工具（独立 try：挂了不拖垮 rag/weather 子代理）
     try:
-        from app.agent.subagent.maritime.tools import route_to_maritime
-        subagent_tools.append(route_to_maritime)
+        from app.agent.subagent.maritime.tools import (
+            route_to_maritime,
+            route_to_maritime_consult,
+        )
+        subagent_tools.extend([route_to_maritime, route_to_maritime_consult])
     except Exception:
         logger.exception(
             "maritime tools import failed; agent will start without them"

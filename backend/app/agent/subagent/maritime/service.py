@@ -7,7 +7,7 @@ import logging
 import time
 from typing import Optional
 
-from app.agent.subagent.maritime.agent import maritime_app
+from app.agent.subagent.maritime.graph import maritime_app
 from app.agent.subagent.maritime.exceptions import (
     MaritimeError,
     MaritimeNoDataError,
@@ -28,6 +28,7 @@ async def ainvoke_maritime() -> dict:
           "matrix": {target_id: {...研判快照}},
           "gate_passed": bool, "priority": str, "gate_reason": str,
           "card": dict | None,          # gate skip 时为 None
+          "analysis_md": str | None,    # 海防智能体分析 markdown（降级为模板版）
           "elapsed": float,
         }
     抛出：MaritimeNoDataError（窗口无目标）/ MaritimeTimeoutError / MaritimeUnknownError
@@ -48,6 +49,10 @@ async def ainvoke_maritime() -> dict:
                     "gate_passed": False,
                     "priority": "",
                     "gate_reason": "",
+                    "synthesis": {},
+                    "card_targets": [],
+                    "analyst": None,
+                    "analysis_md": None,
                     "card": None,
                 }
             ),
@@ -76,5 +81,6 @@ async def ainvoke_maritime() -> dict:
         "priority": final.get("priority", ""),
         "gate_reason": final.get("gate_reason", ""),
         "card": final.get("card"),
+        "analysis_md": final.get("analysis_md"),
         "elapsed": elapsed,
     }

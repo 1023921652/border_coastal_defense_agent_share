@@ -1,35 +1,105 @@
-"""态势综合算子（真实 LLM）：多目标研判矩阵 → 全局态势指数 + 战术简报。"""
+"""态势综合算子（确定性规则）：多目标研判矩阵 → 全局指数 + 战术简报。
+
+global_index 三路加权（与 LLM 时代 prompt 权重一致）：
+  0.5 × 最高威胁分 + 0.3 × min(20 × 高危目标数, 60) + 0.2 × 异常密度分
+异常密度分 = 各 ok 目标 min(4, len(tags) + 2×geo_violation) 均值 × 25，cap 100
+（geo_violation 计双倍——越界是最强异常信号）。降级目标全部排除。
+
+focus_order：ok 目标按（等级降序，black 在前，分数降序，target_id 稳定序）。
+summary 模板三态：高危 / 中危 / 平稳（+ 全降级兜底），值班员 3 秒读完。
+
+铁律：纯函数、无 IO、同输入同输出。
+"""
 
 from __future__ import annotations
 
-from app.format import format_matrix
-from app.llm import chat_json
 from app.schemas import SynthesisRequest, SynthesisResponse
 
-SYSTEM_PROMPT = """你是海上多目标态势综合算子，服务于边海防智能研判系统。
-输入是全部目标的研判矩阵，输出全局态势评估，供指控大屏与值班员快速掌握全局。
+_LEVEL_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}
+_LEVEL_CN = {"low": "低危", "medium": "中危", "high": "高危", "critical": "严重"}
+_FLAG_CN = {"black": "黑名单", "white": "白名单", "unknown": "未知"}
 
-## global_index 加权规则
-- 最高威胁目标的 threat_score（权重 50%）
-- 高危目标数量（threat_level=high/critical 个数，权重 30%）
-- 全域异常密度（anomaly_tags 总量与 geo_violation 占比，权重 20%）
+# 三路权重
+_W_TOP, _W_HIGH, _W_ANOMALY = 0.5, 0.3, 0.2
+_HIGH_CNT_UNIT, _HIGH_CNT_CAP = 20, 60
+_ANOMALY_PER_TARGET_CAP = 4
+_ANOMALY_SCALE = 25.0
 
-## 输出要求
-1. summary 为中文战术简报，不超过 80 字：直陈当前态势与最紧迫威胁，
-   值班员 3 秒读完；禁止敬语、客套、重复矩阵数字堆砌
-2. focus_order 覆盖矩阵中全部 status=ok 的目标（研判降级目标排除），
-   threat_level 高的在前；同级别 black 名单在前
-3. 全部目标均正常时 global_index 取低位（<30），summary 如实陈述「态势平稳」
 
-## 输出格式（严格 JSON，无任何其他文字）
-{"global_index": <0~100 整数>, "summary": "<中文简报>",
- "focus_order": ["<target_id>", ...]}"""
+def _anomaly_score(targets: list) -> float:
+    """异常密度分：单目标 min(4, len(tags)+2×geo) 均值 ×25，cap 100。"""
+    per = [
+        min(
+            _ANOMALY_PER_TARGET_CAP,
+            len(t.anomaly_tags) + 2 * (1 if "geo_violation" in t.anomaly_tags else 0),
+        )
+        for t in targets
+    ]
+    return min(100.0, sum(per) / len(per) * _ANOMALY_SCALE)
+
+
+def _focus_key(t) -> tuple:
+    return (
+        -_LEVEL_RANK.get(t.threat_level, 0),
+        0 if t.flag == "black" else 1,
+        -t.threat_score,
+        t.target_id,
+    )
+
+
+def _summary(
+    ok: list, top, high_cnt: int, global_index: int, degraded_cnt: int
+) -> str:
+    flag_cn = _FLAG_CN.get(top.flag, "未知")
+    level_cn = _LEVEL_CN.get(top.threat_level, "低危")
+    if high_cnt:
+        s = (
+            f"{top.target_id}（{flag_cn}）威胁 {top.threat_score} 分{level_cn}，{top.intent}；"
+            f"高危目标 {high_cnt} 个，全域指数 {global_index}"
+        )
+    elif top.threat_score >= 40:
+        s = (
+            f"{top.target_id}（{flag_cn}）威胁 {top.threat_score} 分{level_cn}，{top.intent}；"
+            f"无高危目标，全域指数 {global_index}"
+        )
+    else:
+        s = f"态势平稳：{len(ok)} 目标在控，最高 {top.target_id} {top.threat_score} 分，全域指数 {global_index}"
+    if degraded_cnt:
+        s += f"；{degraded_cnt} 个目标研判降级"
+    return s
+
+
+def synthesize_situation_sync(req: SynthesisRequest) -> SynthesisResponse:
+    ok = [t for t in req.targets if t.status == "ok"]
+    degraded_cnt = len(req.targets) - len(ok)
+    if not ok:
+        return SynthesisResponse(
+            global_index=0,
+            summary=f"全域研判降级：{degraded_cnt} 个目标算子不可达，等待恢复",
+            focus_order=[],
+        )
+
+    top_score = max(t.threat_score for t in ok)
+    high_cnt = sum(
+        1
+        for t in ok
+        if _LEVEL_RANK.get(t.threat_level, 0) >= _LEVEL_RANK["high"]
+    )
+    anomaly = _anomaly_score(ok)
+    global_index = round(
+        _W_TOP * top_score
+        + _W_HIGH * min(_HIGH_CNT_UNIT * high_cnt, _HIGH_CNT_CAP)
+        + _W_ANOMALY * anomaly
+    )
+
+    focus = sorted(ok, key=_focus_key)
+    top = focus[0]
+    return SynthesisResponse(
+        global_index=global_index,
+        summary=_summary(ok, top, high_cnt, global_index, degraded_cnt),
+        focus_order=[t.target_id for t in focus],
+    )
 
 
 async def synthesize_situation(req: SynthesisRequest) -> SynthesisResponse:
-    matrix = format_matrix(req.targets)
-    user = (
-        f"研判矩阵（共 {len(req.targets)} 目标）：\n{matrix}\n\n"
-        f"请输出全局态势评估，只输出约定格式的 JSON。"
-    )
-    return await chat_json(system=SYSTEM_PROMPT, user=user, schema=SynthesisResponse)
+    return synthesize_situation_sync(req)
