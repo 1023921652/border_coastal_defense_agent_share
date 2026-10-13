@@ -1,18 +1,26 @@
 """大屏研判卡片 WS 端点（/api/v3/situation/stream）。
 
-订阅 Redis situation:cards 频道，把装配智能体推送的研判卡片原样转发给
-所有大屏连接（P0/P1/P2 三通道由前端按 priority 渲染）。
+订阅 Redis situation:cards 频道，把装配智能体推送的研判卡片转发给所有
+大屏连接（P0/P1/P2 三通道由前端按 priority 渲染）；接收上行 coa_request
+激活方案生成智能体（双入口之一，另一入口为主控 route_to_coa）。
 
 与 voice WS 的差异（刻意的）：
 - **不做单会话互斥**：大屏允许多端同时在线（指挥席 + 参谋席），只做
   进程级 Semaphore 总并发上限
 - **无业务状态机**：单一 pubsub 源顺序消费，无需 queue+sender 串行化层
   （notifications SSE 同款直循环）
-- receive 只做断开探测：客户端任何上行消息（含 ping）读取后丢弃
+- receive 兼断开探测与业务上行：coa_request 业务化处理，其余消息丢弃
+
+上行协议（JSON 文本帧）：
+- {"type": "coa_request", "situation_id": "…"}  P0 卡片「处置方案」按钮确认下发
 
 下行协议（JSON 文本帧）：
 - {"type": "hello"}            建连确认（前端据此标记通道可用）
 - {"type": "card", "data": …}  研判卡片（契约见 maritime/assembly.py）
+- {"type": "coa_ack", "situation_id": …}        方案请求受理确认
+- {"type": "coa_result", "situation_id": …, "md": …, "card": {…}}
+                               方案卡（含关联态势卡摘要；error 帧为
+                               {"type":"coa_result","situation_id":…,"error":"…"}）
 - {"type": "ping"}             15s 服务端心跳（防反代 idle 断连）
 
 关闭码：4401 认证失败 / 4429 并发上限。
@@ -37,6 +45,9 @@ router = APIRouter(tags=["situation"])
 # 进程级并发闸（多 pod 场景各 pod 各自上限，不做跨 pod 精确计数）
 SITUATION_WS_SEMAPHORE = asyncio.Semaphore(settings.situation_ws_max_connections)
 
+# fire-and-forget 方案生成任务集（防 GC；结果经 pubsub coa_result 帧回流量）
+_COA_TASKS: set[asyncio.Task] = set()
+
 _CLOSE_AUTH_FAILED = 4401
 _CLOSE_QUOTA = 4429
 
@@ -44,19 +55,56 @@ _HEARTBEAT_SEC = 15.0
 _GET_MESSAGE_TIMEOUT_SEC = 2.0
 
 
-async def _recv_probe(websocket: WebSocket) -> None:
-    """断开探测：消费并丢弃上行；客户端断开时本 task 正常结束。
+def _on_coa_task_done(task: asyncio.Task) -> None:
+    _COA_TASKS.discard(task)
+    if not task.cancelled() and task.exception():
+        logger.error("[situation-ws] coa task crashed", exc_info=task.exception())
+
+
+async def _recv_loop(websocket: WebSocket, ctx: AuthContext) -> None:
+    """上行消费：断开探测（读上行，断开时本 task 正常结束）+ coa_request 业务化。
 
     必须并行于 pubsub 循环跑——否则 pubsub 静默期（30s 心跳间隔）内无人
     调 receive，僵尸连接会一直占 Semaphore。
     """
-    try:
-        while True:
-            await websocket.receive_text()
-    except (WebSocketDisconnect, RuntimeError):
-        pass
-    except Exception:  # noqa: BLE001 探测任务吞掉一切，主循环查 done() 退出
-        pass
+    while True:
+        try:
+            raw = await websocket.receive_text()
+        except (WebSocketDisconnect, RuntimeError):
+            return  # 客户端断开，主循环查 done() 退出
+        except Exception:  # noqa: BLE001 探测任务吞掉一切
+            return
+
+        # 业务帧尽力解析；解析失败当心跳丢弃（保持探测职责不变）
+        try:
+            msg = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if not (isinstance(msg, dict) and msg.get("type") == "coa_request"):
+            continue
+        sid = msg.get("situation_id")
+        if not isinstance(sid, str) or not sid.strip():
+            continue
+
+        sid = sid.strip()
+        logger.info("[situation-ws] coa_request sid=%s eid=%s uid=%s",
+                    sid, ctx.tenant_id, ctx.user_id)
+        try:
+            await websocket.send_text(
+                json.dumps({"type": "coa_ack", "situation_id": sid})
+            )
+        except Exception:  # noqa: BLE001 客户端可能已断开，任务就此结束
+            return
+
+        # 延迟 import 断环：api 层 → service → agent → tools（tools 顶部无 api 依赖，
+        # 但保持 api 模块头部轻加载的习惯，与 voice/notifications 装配一致）
+        from app.agent.subagent.coa_agent.service import generate_and_dispatch
+
+        task = asyncio.create_task(
+            generate_and_dispatch(sid, ctx.tenant_id), name=f"coa-{sid}"
+        )
+        _COA_TASKS.add(task)
+        task.add_done_callback(_on_coa_task_done)
 
 
 @router.websocket("/api/v3/situation/stream")
@@ -69,7 +117,14 @@ async def situation_stream_ws(
 
     async with SITUATION_WS_SEMAPHORE:
         await websocket.accept()
-        recv_task = asyncio.create_task(_recv_probe(websocket), name="situation-ws-recv")
+        #   服务器不会收到任何通知。断开这个事实，只有在你主动去「读」或「写」这个连接时，才会以异常的形式暴露出来。
+        #
+        #   - 去写（send_text）→ 抛异常，你知道它断了
+        #   - 去读（receive_text）→ 抛 WebSocketDisconnect，你知道它断了
+        #   - 既不读也不写 → 服务器永远蒙在鼓里，连接挂着，像没人接的电话
+        recv_task = asyncio.create_task(
+            _recv_loop(websocket, ctx), name="situation-ws-recv"
+        )
         pubsub = str_redis_client.pubsub()
         try:
             await pubsub.subscribe(settings.situation_channel)
@@ -80,6 +135,7 @@ async def situation_stream_ws(
 
             last_heartbeat = asyncio.get_event_loop().time()
             while True:
+                # 检测客户端是否断开连接
                 if recv_task.done():
                     break
                 try:
@@ -97,15 +153,22 @@ async def situation_stream_ws(
                     if isinstance(payload, bytes):
                         payload = payload.decode("utf-8", errors="replace")
                     try:
-                        card = json.loads(payload)
+                        envelope = json.loads(payload)
                     except (json.JSONDecodeError, TypeError):
                         logger.warning(
-                            "[situation-ws] 坏卡片丢弃：%r", str(payload)[:200]
+                            "[situation-ws] 坏消息丢弃：%r", str(payload)[:200]
                         )
                         continue
-                    await websocket.send_text(json.dumps(
-                        {"type": "card", "data": card}, ensure_ascii=False
-                    ))
+                    if isinstance(envelope, dict) and envelope.get("type") == "coa_result":
+                        # 方案帧已是完整 envelope（service 组装），原样透传
+                        await websocket.send_text(
+                            json.dumps(envelope, ensure_ascii=False)
+                        )
+                    else:
+                        # 旧版 card 无 type 字段 → 包装下发（向后兼容）
+                        await websocket.send_text(json.dumps(
+                            {"type": "card", "data": envelope}, ensure_ascii=False
+                        ))
                     continue
 
                 now = asyncio.get_event_loop().time()

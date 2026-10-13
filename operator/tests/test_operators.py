@@ -359,6 +359,101 @@ def test_coa_no_zone():
     assert not any(a.startswith("处置区域") for a in resp.actions)
 
 
+# ============ coa-card：态势级方案 ============
+
+
+def _card_req(**kw) -> "CoaCardRequest":
+    from app.schemas import CoaCardRequest, CoaCardTarget
+    base = dict(
+        situation_id="A3F5B7C9D0E1F2A3",
+        priority="P0",
+        headline="T-17 越核心禁区，威胁升至高危",
+        global_index=78,
+        targets=[
+            CoaCardTarget(target_id="T-17", flag="black", intent="抵近敏感目标",
+                          threat_score=82, threat_level="high"),
+            CoaCardTarget(target_id="T-09", flag="white", intent="常规巡逻",
+                          threat_score=20, threat_level="low"),
+        ],
+    )
+    base.update(kw)
+    return CoaCardRequest(**base)
+
+
+class TestCoaCard:
+    def test_p0_multi_target(self):
+        from app.operators.coa import build_coa_card
+        r = build_coa_card(_card_req())
+        # 全局首条拼态势概要（id + headline + 指数 + 档位）
+        assert r.overall[0].startswith("态势 A3F5B7C9D0E1F2A3：T-17")
+        assert "全域指数 78/100" in r.overall[0] and "P0" in r.overall[0]
+        # P0 → critical 档全局行动（含应急预案条目）
+        assert any("应急预案" in a for a in r.overall[1:])
+        assert any("ROE" in c for c in r.constraints)
+        # 分目标：每目标独立条目（black high 升 critical）
+        by_id = {p.target_id: p for p in r.per_target}
+        assert set(by_id) == {"T-17", "T-09"}
+        assert any("[T-17]" in a for a in by_id["T-17"].actions)
+        assert any("围控" in a for a in by_id["T-17"].actions)  # 升档后含 critical 行动
+        assert any("[T-09]" in a for a in by_id["T-09"].actions)
+        assert any("例行监视" in a for a in by_id["T-09"].actions)  # low 档
+        # 意图前置
+        assert by_id["T-17"].actions[0] == "意图研判：抵近敏感目标"
+
+    @pytest.mark.parametrize("priority,word", [
+        ("P0", "应急预案"), ("P1", "前出查证"), ("P2", "持续跟踪"),
+    ])
+    def test_priority_level_mapping(self, priority, word):
+        from app.operators.coa import build_coa_card
+        r = build_coa_card(_card_req(priority=priority))
+        assert any(word in a for a in r.overall[1:]), f"{priority} 应映射到对应档位"
+
+    def test_black_escalation_capped(self):
+        from app.operators.coa import build_coa_card
+        from app.schemas import CoaCardTarget
+        r = build_coa_card(_card_req(targets=[
+            CoaCardTarget(target_id="T-99", flag="black", threat_level="critical"),
+        ]))
+        assert any("围控" in a for a in r.per_target[0].actions)  # critical 封顶不越界
+
+    def test_no_intent_no_prefix(self):
+        from app.operators.coa import build_coa_card
+        from app.schemas import CoaCardTarget
+        r = build_coa_card(_card_req(targets=[
+            CoaCardTarget(target_id="T-01", threat_level="low"),
+        ]))
+        assert not r.per_target[0].actions[0].startswith("意图研判")
+
+    def test_strict_schema_rejects_unknown_field(self):
+        from pydantic import ValidationError
+        from app.schemas import CoaCardRequest
+        with pytest.raises(ValidationError):
+            CoaCardRequest(situation_id="X", priority="P0", targets=[
+                {"target_id": "T-1", "threat_level": "low", "oops": 1},
+            ])
+        with pytest.raises(ValidationError):
+            CoaCardRequest(situation_id="X", priority="P9", targets=[
+                {"target_id": "T-1", "threat_level": "low"},
+            ])
+        with pytest.raises(ValidationError):
+            CoaCardRequest(situation_id="X", priority="P0", targets=[])
+
+    def test_endpoint_roundtrip(self):
+        """HTTP 端点契约：路由注册 + response_model 序列化。"""
+        from fastapi.testclient import TestClient
+        from app.main import app
+        with TestClient(app) as client:
+            resp = client.post("/v1/operators/coa-card", json=_card_req().model_dump())
+            assert resp.status_code == 200
+            body = resp.json()
+            assert set(body) == {"overall", "per_target", "constraints"}
+            assert len(body["per_target"]) == 2
+            # 拼错字段 422
+            bad = _card_req().model_dump()
+            bad["prio"] = bad.pop("priority")
+            assert client.post("/v1/operators/coa-card", json=bad).status_code == 422
+
+
 # ============ schema 严格性（保留） ============
 
 

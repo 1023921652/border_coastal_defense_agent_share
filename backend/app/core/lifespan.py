@@ -387,6 +387,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         from app.agent.rag.mineru_rag import models as mineru_rag_models  # noqa: F401  v2 多租户 + 分类管理
         from app.notifications import models as notif_models  # noqa: F401  消息系统通知表
         from app.agent.llm.token_usage import models as token_usage_models  # noqa: F401  token 用量表
+        from app.situation import models as situation_models  # noqa: F401  态势卡片存储表（P0 方案链路）
 
         # 启动期校验 MySQL 时区设置（dev 警告 / prod 拒绝启动）
         try:
@@ -514,16 +515,22 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         )
         subagent_tools = []
 
-    # 海防研判双工具（独立 try：挂了不拖垮 rag/weather 子代理）
+    # 海防咨询工具（独立 try：挂了不拖垮 rag/weather 子代理）
     try:
-        from app.agent.subagent.maritime.tools import (
-            route_to_maritime,
-            route_to_maritime_consult,
-        )
-        subagent_tools.extend([route_to_maritime, route_to_maritime_consult])
+        from app.agent.subagent.maritime.tools import route_to_maritime_consult
+        subagent_tools.extend([route_to_maritime_consult])
     except Exception:
         logger.exception(
             "maritime tools import failed; agent will start without them"
+        )
+
+    # 处置方案生成工具（独立 try：凭态势 id 调方案智能体，挂了不拖垮前三者）
+    try:
+        from app.agent.subagent.coa_agent.tools import route_to_coa
+        subagent_tools.extend([route_to_coa])
+    except Exception:
+        logger.exception(
+            "coa_agent tools import failed; agent will start without it"
         )
 
     # op_coa 方案生成算子（规则模板，挂主控：供值班员询问与未来阶段四）
@@ -542,7 +549,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         async with tools_context() as mcp_tools:
             # v2.1 按路由模式装配主 agent 工具
             if settings.agent_routing_mode == "supervisor":
-                # supervisor 模式：主 agent 仅 time + 3 route_to_* + op_coa + 前端 UI 控制 + MCP
+                # supervisor 模式：主 agent 仅 time + 4 route_to_* + op_coa + 前端 UI 控制 + MCP
                 from app.agent.tool.time import get_current_time
                 main_tools = (
                     [get_current_time]

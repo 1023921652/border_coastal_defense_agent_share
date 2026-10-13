@@ -8,6 +8,7 @@
 降级链（任何一层失败 card 必推）：
 - 综合算子失败（assemble 节点处理）→ global_index 规则估算 + 模板 summary
 - 海防智能体失败/超时（agent_result=None）→ headline/synthesis 文案用模板
+- 落库失败 → WARN（situation_cards 是审计增强，不影响推卡）
 - publish 失败 → WARN 丢一轮（30s P2 心跳兜底刷新）
 """
 from __future__ import annotations
@@ -18,6 +19,7 @@ import logging
 from app.core.config import settings
 from app.core.time import now_bj_aware
 from app.db.redis.clients import str_redis_client
+from app.situation.repository import new_situation_id, save_card
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +119,7 @@ async def assemble_and_publish(
 
     degraded = [tid for tid, m in matrix.items() if m.get("status") != "ok"]
     card = {
+        "situation_id": new_situation_id(),
         "priority": priority,
         "reason": final_reason,
         "headline": headline,
@@ -130,6 +133,12 @@ async def assemble_and_publish(
     }
     if degraded:
         card["degraded_targets"] = degraded
+
+    # 落库失败不阻断推卡（态势记录是审计增强，主链路是前端展示）
+    try:
+        await save_card(card)
+    except Exception:  # noqa: BLE001
+        logger.warning("[maritime] 卡片落库失败 sid=%s", card["situation_id"], exc_info=True)
 
     try:
         await str_redis_client.publish(

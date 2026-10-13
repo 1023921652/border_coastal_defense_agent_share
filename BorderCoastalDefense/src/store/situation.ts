@@ -1,7 +1,7 @@
 // 态势研判卡片 store：模块级 reactive 单例（项目无 pinia，仿 integration.ts 惯例）
 //
 // 三通道语义（与 backend 推送门禁对齐）：
-// - P0（重大突变）→ activeAlarm 中央警报卡 + 进研判流水
+// - P0（重大突变）→ activeAlarm 中央警报卡（人工关闭，不自动消失）+ 进研判流水
 // - P1（一般变化）→ 进研判流水（右侧看板平滑更新，不弹窗）
 // - P2（30s 心跳）→ 只归并 latestByTarget（表格/地图静默刷新，值班员点击才展开）
 import { reactive, readonly } from 'vue'
@@ -25,6 +25,8 @@ export interface CardTarget {
 }
 
 export interface SituationCard {
+  /** 态势 id（16 位大写 hex）：处置方案下发/对话引用的业务键 */
+  situation_id: string
   priority: Priority
   reason: string
   headline: string
@@ -32,6 +34,37 @@ export interface SituationCard {
   targets: CardTarget[]
   synthesis: { global_index: number; text: string; focus_order: string[] }
   degraded_targets?: string[]
+}
+
+// ==== 方案帧契约（backend coa_agent/service.py 的 coa_result）====
+
+/** 方案卡中的关联态势目标摘要（CardTarget 五字段精简） */
+export interface CoaCardTarget {
+  target_id: string
+  flag: Flag
+  intent: string
+  threat_score: number
+  threat_level: ThreatLevel
+}
+
+/** coa_result 帧（md 成功 / error 失败；card 为后端从 MySQL 组装的关联态势摘要） */
+export interface CoaResult {
+  situation_id: string
+  md?: string
+  error?: string
+  card?: {
+    priority: Priority
+    headline: string
+    reason: string
+    generated_at: string
+    targets: CoaCardTarget[]
+  }
+}
+
+/** 各态势的方案按钮状态（P0 卡按钮文案/禁用依据） */
+export interface CoaStatus {
+  status: 'generating' | 'done' | 'error'
+  error?: string
 }
 
 export interface TargetSnapshot {
@@ -54,15 +87,18 @@ interface SituationState {
   cards: SituationCard[]
   /** 按目标归并的最新研判（P0/P1/P2 全部更新——P2 静默刷新的数据面） */
   latestByTarget: Record<string, TargetSnapshot>
-  /** 当前 P0 警报（10s 自动收起，新 P0 顶替旧的） */
+  /** 当前 P0 警报（人工关闭；新 P0 顶替旧的） */
   activeAlarm: SituationCard | null
+  /** 各态势的方案生成状态（按 situation_id） */
+  coaByUuid: Record<string, CoaStatus>
+  /** 当前展示的处置方案卡（新方案顶替旧的；null=不显示） */
+  activeCoa: CoaResult | null
   /** 累计收卡数 */
   totalCards: number
   /** 最近一张卡时间 */
   lastCardAt: string
 }
 
-const ALARM_AUTO_DISMISS_MS = 10_000
 const MAX_CARDS = 30
 
 const state = reactive<SituationState>({
@@ -70,11 +106,11 @@ const state = reactive<SituationState>({
   cards: [],
   latestByTarget: {},
   activeAlarm: null,
+  coaByUuid: {},
+  activeCoa: null,
   totalCards: 0,
   lastCardAt: '',
 })
-
-let alarmTimer: number | undefined
 
 function hhmmss(iso: string): string {
   // 后端 generated_at 是北京时区 ISO（+08:00），直接取时刻段即可
@@ -103,11 +139,6 @@ function applyCard(card: SituationCard): void {
 
   if (card.priority === 'P0') {
     state.activeAlarm = card
-    if (alarmTimer !== undefined) window.clearTimeout(alarmTimer)
-    alarmTimer = window.setTimeout(() => {
-      state.activeAlarm = null
-      alarmTimer = undefined
-    }, ALARM_AUTO_DISMISS_MS)
   }
 
   if (card.priority === 'P0' || card.priority === 'P1') {
@@ -118,10 +149,27 @@ function applyCard(card: SituationCard): void {
 
 function clearAlarm(): void {
   state.activeAlarm = null
-  if (alarmTimer !== undefined) {
-    window.clearTimeout(alarmTimer)
-    alarmTimer = undefined
+}
+
+function setCoaGenerating(situationId: string): void {
+  state.coaByUuid[situationId] = { status: 'generating' }
+}
+
+function setCoaResult(payload: CoaResult): void {
+  // 方案到达：同时更新按钮状态与当前展示卡（新方案顶替旧的）
+  state.activeCoa = payload
+  if (payload.error) {
+    state.coaByUuid[payload.situation_id] = {
+      status: 'error',
+      error: payload.error,
+    }
+  } else {
+    state.coaByUuid[payload.situation_id] = { status: 'done' }
   }
+}
+
+function clearCoa(): void {
+  state.activeCoa = null
 }
 
 function setWs(phase: SituationState['ws']): void {
@@ -133,6 +181,9 @@ export function useSituationStore() {
     state: readonly(state),
     applyCard,
     clearAlarm,
+    setCoaGenerating,
+    setCoaResult,
+    clearCoa,
     setWs,
   }
 }

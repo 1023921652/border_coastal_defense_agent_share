@@ -135,3 +135,73 @@ def test_quota_exceeded_rejected(client, monkeypatch):
             with client.websocket_connect("/api/v3/situation/stream?token=x"):
                 pass
         assert ei.value.code == 4429
+
+
+def test_coa_request_gets_ack_and_dispatches(client, monkeypatch):
+    """上行 coa_request → ack 帧 + service 核心被调度（fire-and-forget）。"""
+    from app.agent.subagent.coa_agent import service as coa_svc
+
+    calls = []
+    ready = asyncio.Event()
+
+    async def fake_dispatch(sid, eid):
+        calls.append((sid, eid))
+        ready.set()
+        return "## 处置方案\n- x"
+
+    monkeypatch.setattr(coa_svc, "generate_and_dispatch", fake_dispatch)
+    with client.websocket_connect("/api/v3/situation/stream?token=x") as ws:
+        assert ws.receive_json() == {"type": "hello"}
+        ws.send_json({"type": "coa_request", "situation_id": "A3F5B7C9D0E1F2A3"})
+        ack = ws.receive_json()
+        assert ack == {"type": "coa_ack", "situation_id": "A3F5B7C9D0E1F2A3"}
+        # 任务已被调度并带对租户（ctx.tenant_id=11）
+        client.portal.call(asyncio.wait_for, ready.wait(), 5)  # type: ignore[attr-defined]
+        assert calls == [("A3F5B7C9D0E1F2A3", 11)]
+
+
+def test_coa_result_envelope_passthrough(client):
+    """pubsub 注入 coa_result envelope → 客户端原样收到（不再包 card 壳）。"""
+    envelope = {
+        "type": "coa_result",
+        "situation_id": "A3F5B7C9D0E1F2A3",
+        "md": "## 处置方案\n- x",
+        "card": {"priority": "P0", "headline": "T-17 越核心禁区", "reason": "",
+                 "generated_at": "2026-10-13T15:00:00+08:00",
+                 "targets": [{"target_id": "T-17", "flag": "black", "intent": "x",
+                              "threat_score": 82, "threat_level": "high"}]},
+    }
+
+    async def _publish():
+        await situation_api.str_redis_client.publish(
+            settings.situation_channel, json.dumps(envelope, ensure_ascii=False)
+        )
+
+    with client.websocket_connect("/api/v3/situation/stream?token=x") as ws:
+        assert ws.receive_json() == {"type": "hello"}
+        client.portal.call(_publish)  # type: ignore[attr-defined]
+        frame = ws.receive_json()
+        assert frame == envelope  # 原样透传
+
+
+def test_coa_request_ignored_without_sid(client):
+    """缺 situation_id 的 coa_request 静默丢弃（探测职责不受影响）。"""
+    from app.agent.subagent.coa_agent import service as coa_svc
+
+    calls = []
+
+    async def fake_dispatch(sid, eid):
+        calls.append((sid, eid))
+        return "md"
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(coa_svc, "generate_and_dispatch", fake_dispatch)
+    try:
+        with client.websocket_connect("/api/v3/situation/stream?token=x") as ws:
+            assert ws.receive_json() == {"type": "hello"}
+            ws.send_json({"type": "coa_request", "situation_id": ""})
+            ws.send_text("garbage-not-json")
+            client.portal.call(asyncio.sleep, 0.3)  # type: ignore[attr-defined]
+            assert calls == []
+    finally:
+        monkeypatch.undo()

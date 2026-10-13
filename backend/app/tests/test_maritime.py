@@ -246,9 +246,13 @@ class TestMaritimeGraph:
             return True
 
         published = []
+        saved_cards = []
 
         async def fake_publish(channel, payload):
             published.append((channel, payload))
+
+        async def fake_save_card(card):
+            saved_cards.append(dict(card))
 
         monkeypatch.setattr(graph_mod, "af_intent", fake_af_intent)
         monkeypatch.setattr(graph_mod, "af_threat", fake_af_threat)
@@ -256,11 +260,12 @@ class TestMaritimeGraph:
         monkeypatch.setattr(graph_mod, "ainvoke_maritime_agent", fake_ainvoke_maritime_agent)
         monkeypatch.setattr(graph_mod, "writeback_to_supervisor", fake_writeback)
         monkeypatch.setattr(asm_mod, "str_redis_client", type("F", (), {"publish": staticmethod(fake_publish)}))
-        return obs, published
+        monkeypatch.setattr(asm_mod, "save_card", fake_save_card)
+        return obs, published, saved_cards
 
     async def test_send_parallel_and_barrier(self, monkeypatch):
         reg = await self._seed_registry(n=3)
-        obs, published = self._install_operator_mocks(monkeypatch)
+        obs, published, saved = self._install_operator_mocks(monkeypatch)
         from app.agent.subagent.maritime.service import ainvoke_maritime
         result = await ainvoke_maritime()
         # Send 并行发生（3 目标 × 50ms 串行应 >300ms，并行 <300ms）
@@ -273,6 +278,10 @@ class TestMaritimeGraph:
         assert result["gate_passed"] and result["priority"] == "P2"
         assert result["card"] is not None
         assert published and published[0][0]  # situation_channel
+        # 推卡携带态势 id（16 位大写 hex）且 publish/落库同一张卡
+        sid = result["card"]["situation_id"]
+        assert len(sid) == 16 and sid.isupper() and sid.isalnum()
+        assert saved and saved[0]["situation_id"] == sid
         await reg.clear()
 
     async def test_single_target_degradation(self, monkeypatch):
@@ -287,7 +296,7 @@ class TestMaritimeGraph:
 
     async def test_skip_after_first_round(self, monkeypatch):
         reg = await self._seed_registry(n=2)
-        obs, published = self._install_operator_mocks(monkeypatch, delay=0.01)
+        obs, published, _ = self._install_operator_mocks(monkeypatch, delay=0.01)
         from app.agent.subagent.maritime.service import ainvoke_maritime
         r1 = await ainvoke_maritime()   # 首轮 P2
         assert r1["gate_passed"]
@@ -315,7 +324,7 @@ class TestMaritimeGraph:
             "reason_polish": "智能体润色原因",
             "analysis_md": "**智能体标题：T-0 威胁抬升**\n\n矩阵摘要…",
         }
-        obs, published = self._install_operator_mocks(
+        obs, published, _ = self._install_operator_mocks(
             monkeypatch, agent_result=agent_out
         )
         from app.agent.subagent.maritime.service import ainvoke_maritime
@@ -336,7 +345,7 @@ class TestMaritimeGraph:
     async def test_agent_degrades_to_template(self, monkeypatch):
         """智能体降级（None）→ 模板 headline + 模板 analysis_md，card 仍推仍回写。"""
         reg = await self._seed_registry(n=2)
-        obs, published = self._install_operator_mocks(monkeypatch, agent_result=None)
+        obs, published, _ = self._install_operator_mocks(monkeypatch, agent_result=None)
         from app.agent.subagent.maritime.service import ainvoke_maritime
         result = await ainvoke_maritime()
         card = result["card"]
@@ -350,7 +359,7 @@ class TestMaritimeGraph:
     async def test_skip_round_skips_agent_and_writeback(self, monkeypatch):
         """gate skip → analyze_node 节点不执行：不付海防智能体 LLM 成本；回写保持禁用。"""
         reg = await self._seed_registry(n=2)
-        obs, published = self._install_operator_mocks(monkeypatch, delay=0.01)
+        obs, published, _ = self._install_operator_mocks(monkeypatch, delay=0.01)
         from app.agent.subagent.maritime.service import ainvoke_maritime
         r1 = await ainvoke_maritime()   # 首轮 P2 → 海防智能体 1 次
         assert r1["gate_passed"] and obs["agent_calls"] == 1

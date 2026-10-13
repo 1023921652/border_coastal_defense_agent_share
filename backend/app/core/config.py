@@ -436,6 +436,10 @@ class Settings(BaseSettings):
     maritime_agent_consult_timeout_sec: float = 60.0  # consult 对话墙钟（值班员在等）
     maritime_agent_memory_max_messages: int = 40      # thread 记忆滑窗上限（超限成对删最老轮对）
 
+    # ============ 方案生成智能体（app/agent/subagent/coa_agent/）============
+    coa_agent_timeout_sec: float = 60.0         # 单次方案生成墙钟（值班员在等）
+    coa_agent_memory_max_messages: int = 30     # thread 记忆滑窗上限（按完整轮删）
+
     @model_validator(mode="after")
     def _validate_prod_secrets(self) -> "Settings":
         """prod 环境强制校验 JWT secret 不是默认值，防忘改。"""

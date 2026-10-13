@@ -1,10 +1,11 @@
-"""算子服务入口：FastAPI app + 四算子端点（全部确定性规则，无外部依赖）。
+"""算子服务入口：FastAPI app + 算子端点（全部确定性规则，无外部依赖）。
 
 端点契约（全部 POST，schema 校验失败 422）：
 - POST /v1/operators/intent              意图识别（有序决策表）
 - POST /v1/operators/threat              威胁评估（五因子加权）
 - POST /v1/operators/situation-synthesis 态势综合（统计聚合 + 模板文案）
-- POST /v1/operators/coa                 方案生成（规则模板）
+- POST /v1/operators/coa                 方案生成（单目标规则模板）
+- POST /v1/operators/coa-card            方案生成（态势级：全局+分目标）
 """
 
 from __future__ import annotations
@@ -15,8 +16,16 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from app.config import settings
-from app.operators import assess_intent, assess_threat, build_coa, synthesize_situation
+from app.operators import (
+    assess_intent,
+    assess_threat,
+    build_coa,
+    build_coa_card,
+    synthesize_situation,
+)
 from app.schemas import (
+    CoaCardRequest,
+    CoaCardResponse,
     CoaRequest,
     CoaResponse,
     IntentRequest,
@@ -68,3 +77,8 @@ async def synthesis_endpoint(req: SynthesisRequest) -> SynthesisResponse:
 @app.post("/v1/operators/coa", response_model=CoaResponse)
 async def coa_endpoint(req: CoaRequest) -> CoaResponse:
     return build_coa(req)
+
+
+@app.post("/v1/operators/coa-card", response_model=CoaCardResponse)
+async def coa_card_endpoint(req: CoaCardRequest) -> CoaCardResponse:
+    return build_coa_card(req)

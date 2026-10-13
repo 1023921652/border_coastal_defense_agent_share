@@ -185,3 +185,12 @@ async def af_coa(target_id: str, threat_level: str, zone: str = "") -> dict:
         "/v1/operators/coa",
         {"target_id": target_id, "threat_level": threat_level, "zone": zone},
     )
+
+
+async def af_coa_card(card_brief: dict) -> dict:
+    """态势级方案生成算子 → {overall, per_target, constraints}。
+
+    card_brief 由方案智能体组装（situation_id / priority / headline /
+    targets 摘要 / global_index），契约对齐 operator CoaCardRequest。
+    """
+    return await _acall("/v1/operators/coa-card", card_brief)

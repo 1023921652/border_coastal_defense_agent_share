@@ -1,7 +1,8 @@
 <script setup lang="ts">
-// 主页装配：布局壳 + 智能助手启动接线 + 降级横幅 + AI 协同作战控制条与 P0 警报
-import { computed, onMounted, onUnmounted } from 'vue'
-import { ElNotification } from 'element-plus'
+// 主页装配：布局壳 + 智能助手启动接线 + 降级横幅 + AI 协同作战控制条
+// + P0 警报卡（人工关闭 + 处置方案下发）+ 处置方案卡（含关联态势回显）
+import { computed, h, onMounted, onUnmounted } from 'vue'
+import { ElMessage, ElMessageBox, ElNotification } from 'element-plus'
 import AppHeader from './components/AppHeader.vue'
 import SideNav from './components/SideNav.vue'
 import StatCards from './components/StatCards.vue'
@@ -22,7 +23,7 @@ const sim = useSimulatorState()
 let wsHandle: SituationStreamHandle | null = null
 let lastAlarmKey = ''
 
-// P0 到达 → 中央红闪卡（store 10s 自动收起）+ 右上通知（去重：同卡只弹一次）
+// P0 到达 → 中央红闪卡（人工关闭，不自动消失）+ 右上通知（去重：同卡只弹一次）
 const alarm = computed(() => situation.state.activeAlarm)
 function onAlarmChange(): void {
   const card = alarm.value
@@ -49,6 +50,7 @@ onMounted(() => {
     () => silentAuth.currentToken?.access_token ?? null,
     (card) => situation.applyCard(card),
     (phase) => situation.setWs(phase),
+    (payload) => situation.setCoaResult(payload),
   )
 })
 
@@ -85,6 +87,93 @@ function reloadPage(): void {
 }
 
 const alarmTargets = computed(() => alarm.value?.targets ?? [])
+
+// ===== 处置方案链路（P0 卡按钮 → 确认对话框 → WS 上行 → coa_result 方案卡）=====
+
+const coa = computed(() => situation.state.activeCoa)
+const coaStatus = computed(() => {
+  const card = alarm.value
+  return card ? (situation.state.coaByUuid[card.situation_id] ?? null) : null
+})
+
+/** 方案按钮文案/禁用（generating/done 禁用，error 可重试） */
+const coaButton = computed(() => {
+  if (!coaStatus.value) return { label: '处置方案', disabled: false }
+  if (coaStatus.value.status === 'generating') return { label: '方案生成中…', disabled: true }
+  if (coaStatus.value.status === 'done') return { label: '方案已生成', disabled: true }
+  return { label: '重新生成方案', disabled: false }
+})
+
+/** 处置建议（动态：源自当前 P0 卡研判数据） */
+const coaAdviceLines = computed(() => {
+  const card = alarm.value
+  if (!card) return [] as string[]
+  const lines: string[] = []
+  lines.push(
+    `综合研判：${card.synthesis?.text ?? '暂无综合结论'}（全域指数 ${card.synthesis?.global_index ?? 0}）`,
+  )
+  const high = (card.targets ?? []).filter(
+    (t) => t.threat_level === 'high' || t.threat_level === 'critical',
+  )
+  if (high.length > 0) {
+    lines.push(
+      `高危目标 ${high.length} 个，建议优先处置：${high
+        .map((t) => `${t.target_id}（威胁 ${t.threat_score}/${t.threat_level}）`)
+        .join('、')}`,
+    )
+  } else {
+    lines.push('当前无高危目标，方案将按总体态势生成')
+  }
+  if (card.degraded_targets?.length) {
+    lines.push(`注意：${card.degraded_targets.join('、')} 研判降级，涉及目标的方案条目可靠性受限`)
+  }
+  return lines
+})
+
+/** 处置约束（静态军事规范文案；归档条按态势动态补 id） */
+const COA_CONSTRAINT_LINES = [
+  '方案生成后须值班指挥员确认方可下达执行',
+  '涉及强制手段须按交战规则（ROE）另行申请授权',
+]
+
+async function confirmCoa(): Promise<void> {
+  const card = alarm.value
+  if (!card) return
+  const constraints = [...COA_CONSTRAINT_LINES, `本方案将自动归档并与态势 ${card.situation_id} 关联`]
+  const message = h('div', { class: 'bcd-coa-confirm' }, [
+    h('p', { class: 'bcd-coa-confirm-title' }, '处置建议'),
+    ...coaAdviceLines.value.map((l) => h('p', { class: 'bcd-coa-confirm-line' }, l)),
+    h('p', { class: 'bcd-coa-confirm-title bcd-coa-confirm-gap' }, '处置约束'),
+    ...constraints.map((l) => h('p', { class: 'bcd-coa-confirm-line' }, l)),
+  ])
+  try {
+    await ElMessageBox.confirm(message, `处置方案下发 · 态势 ${card.situation_id}`, {
+      confirmButtonText: '确认下发',
+      cancelButtonText: '取消',
+      type: 'warning',
+    })
+  } catch {
+    return // 取消下发
+  }
+  const sent = wsHandle?.sendCoaRequest(card.situation_id) ?? false
+  if (!sent) {
+    ElMessage.warning('态势通道未连接，请稍后重试')
+    return
+  }
+  situation.setCoaGenerating(card.situation_id)
+}
+
+/** 方案正文行（md 标题行识别加粗；不使用 v-html——LLM 输出不注入 DOM） */
+const coaMdLines = computed(() => {
+  const md = coa.value?.md ?? ''
+  return md
+    .split('\n')
+    .map((raw) => {
+      const m = /^#{1,4}\s*(.*)$/.exec(raw.trim())
+      return { text: m ? m[1] : raw, heading: Boolean(m) }
+    })
+    .filter((l) => l.text !== '')
+})
 </script>
 
 <template>
@@ -174,32 +263,87 @@ const alarmTargets = computed(() => alarm.value?.targets ?? [])
       </el-main>
     </el-container>
 
-    <!-- P0 中央警报卡（页面级 z-index ≤100；红闪由 keyframes，reduced-motion 停） -->
-    <transition name="bcd-alarm">
-      <div
-        v-if="alarm"
-        class="bcd-alarm"
-        role="alert"
-        @click="situation.clearAlarm()"
-        @vue:mounted="onAlarmChange"
-        @vue:updated="onAlarmChange"
-      >
-        <div class="bcd-alarm-head">
-          <span class="bcd-alarm-badge">P0</span>
-          <span class="bcd-alarm-title">{{ alarm.headline }}</span>
-          <span class="bcd-alarm-hint">点击消除 · 10s 自动收起</span>
-        </div>
-        <div class="bcd-alarm-reason">{{ alarm.reason }}</div>
-        <div class="bcd-alarm-targets">
-          <div v-for="t in alarmTargets" :key="t.target_id" class="bcd-alarm-target">
-            <b>{{ t.target_id }}</b>
-            <span>{{ t.flag === 'black' ? '黑名单' : t.flag === 'white' ? '白名单' : '未定性' }}</span>
-            <span>{{ t.intent }}</span>
-            <span class="bcd-alarm-score">威胁 {{ t.threat_score }}（{{ t.threat_level }}）</span>
+    <!-- 中央警报/方案堆叠层：P0 警报卡 + 处置方案卡 同屏共显（页面级 z-index ≤100） -->
+    <div class="bcd-alarm-stack">
+      <!-- P0 警报卡（人工关闭；红闪由 keyframes，reduced-motion 停） -->
+      <transition name="bcd-alarm">
+        <div
+          v-if="alarm"
+          class="bcd-alarm"
+          role="alert"
+          @vue:mounted="onAlarmChange"
+          @vue:updated="onAlarmChange"
+        >
+          <div class="bcd-alarm-head">
+            <span class="bcd-alarm-badge">P0</span>
+            <span class="bcd-alarm-title">{{ alarm.headline }}</span>
+            <span class="bcd-alarm-hint">态势 {{ alarm.situation_id }} · 人工关闭</span>
+          </div>
+          <div class="bcd-alarm-reason">{{ alarm.reason }}</div>
+          <div class="bcd-alarm-targets">
+            <div v-for="t in alarmTargets" :key="t.target_id" class="bcd-alarm-target">
+              <b>{{ t.target_id }}</b>
+              <span>{{ t.flag === 'black' ? '黑名单' : t.flag === 'white' ? '白名单' : '未定性' }}</span>
+              <span>{{ t.intent }}</span>
+              <span class="bcd-alarm-score">威胁 {{ t.threat_score }}（{{ t.threat_level }}）</span>
+            </div>
+          </div>
+          <div class="bcd-alarm-actions">
+            <el-button
+              size="small"
+              type="danger"
+              effect="dark"
+              :disabled="coaButton.disabled"
+              @click="confirmCoa"
+            >
+              {{ coaButton.label }}
+            </el-button>
+            <el-button size="small" @click="situation.clearAlarm()">关闭</el-button>
           </div>
         </div>
-      </div>
-    </transition>
+      </transition>
+
+      <!-- 处置方案卡（蓝=处置、红=警报；静态信息卡无闪烁动画） -->
+      <transition name="bcd-alarm">
+        <div v-if="coa" class="bcd-coa" role="region">
+          <div class="bcd-coa-head">
+            <span class="bcd-coa-badge">COA</span>
+            <span class="bcd-coa-title">处置方案 · 态势 {{ coa.situation_id }}</span>
+            <button class="bcd-coa-close" type="button" @click="situation.clearCoa()">✕</button>
+          </div>
+
+          <!-- 关联态势区：数据由后端从 MySQL 组装（本地 P0 卡可能已关闭/顶替） -->
+          <div v-if="coa.card" class="bcd-coa-card">
+            <div class="bcd-coa-card-head">
+              <span class="bcd-coa-card-badge" :class="`bcd-pri-${coa.card.priority}`">
+                {{ coa.card.priority }}
+              </span>
+              <span class="bcd-coa-card-title">{{ coa.card.headline }}</span>
+            </div>
+            <div class="bcd-coa-card-meta">
+              关联态势 · 生成于 {{ coa.card.generated_at?.replace('T', ' ').slice(0, 19) }}
+            </div>
+            <div
+              v-for="t in coa.card.targets"
+              :key="t.target_id"
+              class="bcd-alarm-target"
+            >
+              <b>{{ t.target_id }}</b>
+              <span>{{ t.flag === 'black' ? '黑名单' : t.flag === 'white' ? '白名单' : '未定性' }}</span>
+              <span>{{ t.intent }}</span>
+              <span class="bcd-alarm-score">威胁 {{ t.threat_score }}（{{ t.threat_level }}）</span>
+            </div>
+          </div>
+
+          <div v-if="coa.error" class="bcd-coa-error">{{ coa.error }}</div>
+          <div v-else class="bcd-coa-md">
+            <p v-for="(line, i) in coaMdLines" :key="i" :class="{ 'bcd-coa-md-h': line.heading }">
+              {{ line.text }}
+            </p>
+          </div>
+        </div>
+      </transition>
+    </div>
   </el-container>
 </template>
 
@@ -281,20 +425,28 @@ const alarmTargets = computed(() => alarm.value?.targets ?? [])
   color: var(--bcd-danger);
 }
 
-/* ===== P0 中央警报卡 ===== */
-.bcd-alarm {
+/* ===== 中央警报/方案堆叠层（容器负责定位，卡片负责皮肤） ===== */
+.bcd-alarm-stack {
   position: fixed;
   left: 50%;
   top: 18vh;
   transform: translateX(-50%);
   width: min(560px, 86vw);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
   z-index: 90; /* 页面级层，不碰 SDK 99998+ */
+  pointer-events: none; /* 容器不吃事件，子卡恢复交互 */
+}
+
+/* ===== P0 中央警报卡 ===== */
+.bcd-alarm {
+  pointer-events: auto;
   background: rgba(52, 12, 16, 0.96);
   border: 1px solid var(--bcd-danger);
   border-radius: 10px;
   padding: 16px 20px;
   box-shadow: 0 0 40px rgba(255, 92, 92, 0.35);
-  cursor: pointer;
   animation: bcd-alarm-flash 1.2s ease-in-out infinite;
 }
 
@@ -317,6 +469,7 @@ const alarmTargets = computed(() => alarm.value?.targets ?? [])
   border-radius: 4px;
   padding: 2px 8px;
   letter-spacing: 1px;
+  flex-shrink: 0;
 }
 
 .bcd-alarm-title {
@@ -330,6 +483,7 @@ const alarmTargets = computed(() => alarm.value?.targets ?? [])
   margin-left: auto;
   font-size: 10px;
   color: var(--bcd-text-muted);
+  flex-shrink: 0;
 }
 
 .bcd-alarm-reason {
@@ -363,6 +517,136 @@ const alarmTargets = computed(() => alarm.value?.targets ?? [])
   color: var(--bcd-warn);
 }
 
+.bcd-alarm-actions {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(255, 92, 92, 0.25);
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+}
+
+/* ===== 处置方案卡（蓝=处置，与红=警报区分；静态信息卡无闪烁） ===== */
+.bcd-coa {
+  pointer-events: auto;
+  background: rgba(10, 25, 45, 0.96);
+  border: 1px solid var(--bcd-accent);
+  border-radius: 10px;
+  padding: 14px 20px;
+  box-shadow: 0 0 32px rgba(64, 158, 255, 0.25);
+  max-height: 52vh;
+  overflow-y: auto;
+}
+
+.bcd-coa-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.bcd-coa-badge {
+  background: var(--bcd-accent);
+  color: #fff;
+  font-weight: 700;
+  font-size: 12px;
+  border-radius: 4px;
+  padding: 2px 8px;
+  letter-spacing: 1px;
+  flex-shrink: 0;
+}
+
+.bcd-coa-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--bcd-accent);
+  letter-spacing: 1px;
+}
+
+.bcd-coa-close {
+  margin-left: auto;
+  background: none;
+  border: none;
+  color: var(--bcd-text-muted);
+  font-size: 14px;
+  cursor: pointer;
+  padding: 2px 6px;
+}
+
+.bcd-coa-close:hover {
+  color: var(--bcd-text);
+}
+
+.bcd-coa-card {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--bcd-border);
+  border-radius: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.bcd-coa-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.bcd-coa-card-badge {
+  font-weight: 700;
+  font-size: 11px;
+  border-radius: 3px;
+  padding: 1px 6px;
+  color: #fff;
+}
+
+.bcd-pri-P0 {
+  background: var(--bcd-danger);
+}
+
+.bcd-pri-P1 {
+  background: var(--bcd-warn);
+}
+
+.bcd-pri-P2 {
+  background: var(--bcd-text-muted);
+}
+
+.bcd-coa-card-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--bcd-text);
+}
+
+.bcd-coa-card-meta {
+  font-size: 10px;
+  color: var(--bcd-text-muted);
+}
+
+.bcd-coa-error {
+  margin-top: 10px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--bcd-danger);
+}
+
+.bcd-coa-md {
+  margin-top: 10px;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--bcd-text);
+}
+
+.bcd-coa-md-h {
+  font-weight: 700;
+  color: var(--bcd-accent);
+  margin-top: 8px;
+}
+
+.bcd-coa-md p:first-child {
+  margin-top: 0;
+}
+
 /* 入场/离场过渡 */
 .bcd-alarm-enter-active,
 .bcd-alarm-leave-active {
@@ -372,7 +656,7 @@ const alarmTargets = computed(() => alarm.value?.targets ?? [])
 .bcd-alarm-enter-from,
 .bcd-alarm-leave-to {
   opacity: 0;
-  transform: translateX(-50%) translateY(-12px);
+  transform: translateY(-12px);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -397,5 +681,35 @@ const alarmTargets = computed(() => alarm.value?.targets ?? [])
   .bcd-row {
     grid-template-columns: 1fr;
   }
+}
+</style>
+
+<style>
+/* 确认对话框内容（ElMessageBox 挂 body，非 scoped 才能命中） */
+.bcd-coa-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.bcd-coa-confirm-title {
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 2px;
+  margin: 0 0 2px;
+  color: #303133;
+}
+
+.bcd-coa-confirm-gap {
+  margin-top: 10px;
+}
+
+.bcd-coa-confirm-line {
+  font-size: 12px;
+  line-height: 1.7;
+  margin: 0;
+  color: #606266;
+  padding-left: 10px;
+  border-left: 2px solid #dcdfe6;
 }
 </style>

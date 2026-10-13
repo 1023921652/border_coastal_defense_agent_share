@@ -1,12 +1,21 @@
 """方案生成算子（规则模板，无 LLM）：按威胁等级查表返回处置建议。
 
-阶段四「方案生成智能体」上线前的占位实现；契约已冻结（actions + constraints），
-后续换 LLM 实现时 backend 调用方零改动。
+两个入口共用 _COA_TABLE 四档模板：
+- build_coa       单目标版（/v1/operators/coa，契约冻结）
+- build_coa_card  态势级版（/v1/operators/coa-card，P0 处置方案链路）：
+                  全局行动按 priority 取档 + 每目标独立查表
 """
 
 from __future__ import annotations
 
-from app.schemas import CoaRequest, CoaResponse
+from app.schemas import (
+    CoaCardRequest,
+    CoaCardResponse,
+    CoaCardTarget,
+    CoaCardTargetCoa,
+    CoaRequest,
+    CoaResponse,
+)
 
 _COA_TABLE: dict[str, CoaResponse] = {
     "low": CoaResponse(
@@ -49,10 +58,64 @@ _COA_TABLE: dict[str, CoaResponse] = {
 }
 
 
+def _target_actions(target_id: str, threat_level: str) -> CoaResponse:
+    """单目标查表（build_coa / build_coa_card 共用）；返回带目标前缀的个性化条目。"""
+    template = _COA_TABLE[threat_level]
+    return CoaResponse(
+        actions=[f"[{target_id}] {a}" for a in template.actions],
+        constraints=template.constraints,
+    )
+
+
 def build_coa(req: CoaRequest) -> CoaResponse:
-    template = _COA_TABLE[req.threat_level]
-    # 模板按目标个性化：目标 ID 与区域名拼进行动文案（浅拷贝，不污染表）
-    actions = [f"[{req.target_id}] {a}" for a in template.actions]
+    resp = _target_actions(req.target_id, req.threat_level)
     if req.zone:
-        actions.insert(0, f"处置区域：{req.zone}")
-    return CoaResponse(actions=actions, constraints=template.constraints)
+        resp.actions.insert(0, f"处置区域：{req.zone}")
+    return resp
+
+
+# priority → 全局行动档位（P0 按 critical 档响应，余类推）
+_PRIORITY_TO_LEVEL: dict[str, str] = {"P0": "critical", "P1": "high", "P2": "medium"}
+
+
+def build_coa_card(req: CoaCardRequest) -> CoaCardResponse:
+    """态势级方案：全局行动 + 分目标处置 + 全局约束（确定性规则，无 LLM）。
+
+    全局首条拼态势概要（headline + 全域指数），供值班指挥员快速定位上下文；
+    单目标复用 _COA_TABLE 档位（black 名单目标升一档，floor/cap 夹紧）。
+    """
+    level = _PRIORITY_TO_LEVEL[req.priority]
+    overall = list(_COA_TABLE[level].actions)
+    head = f"态势 {req.situation_id}"
+    if req.headline:
+        head += f"：{req.headline}"
+    overall.insert(0, f"{head}（全域指数 {req.global_index}/100，档位 {req.priority}）")
+
+    per_target: list[CoaCardTargetCoa] = []
+    for t in req.targets:
+        t_level = _escalate_for_black(t)
+        resp = _target_actions(t.target_id, t_level)
+        if t.intent:
+            resp.actions.insert(0, f"意图研判：{t.intent}")
+        per_target.append(CoaCardTargetCoa(
+            target_id=t.target_id,
+            actions=resp.actions,
+            constraints=resp.constraints,
+        ))
+
+    return CoaCardResponse(
+        overall=overall,
+        per_target=per_target,
+        constraints=list(_COA_TABLE[level].constraints),
+    )
+
+
+_LEVEL_ORDER = ["low", "medium", "high", "critical"]
+
+
+def _escalate_for_black(t: CoaCardTarget) -> str:
+    """黑名单目标处置档位升一档（low→medium→high→critical，critical 封顶）。"""
+    base = t.threat_level if t.threat_level in _LEVEL_ORDER else "low"
+    if t.flag != "black":
+        return base
+    return _LEVEL_ORDER[min(_LEVEL_ORDER.index(base) + 1, len(_LEVEL_ORDER) - 1)]

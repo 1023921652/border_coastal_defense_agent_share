@@ -173,7 +173,11 @@
       "Bash(tasklist //FI \"IMAGENAME eq python.exe\" //FO CSV)",
       "Bash(sed -n '495,560p' app/core/lifespan.py)",
       "Bash(sed -n '625,660p' app/core/lifespan.py)",
-      "Bash(iconv -f GBK -t UTF-8)"
+      "Bash(iconv -f GBK -t UTF-8)",
+      "Bash(env)",
+      "Bash(tasklist //FI \"PID eq 14748\" //FO LIST)",
+      "Bash(PYTHONPATH=. uv run python C:/Users/th/AppData/Local/Temp/claude/e2e_coa_check.py)",
+      "Bash(PYTHONIOENCODING=utf-8 PYTHONPATH=. uv run python C:/Users/th/AppData/Local/Temp/claude/e2e_coa_check.py)"
     ]
   }
 }

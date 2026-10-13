@@ -133,3 +133,38 @@ class CoaRequest(StrictModel):
 class CoaResponse(StrictModel):
     actions: list[str] = Field(default_factory=list)
     constraints: list[str] = Field(default_factory=list)
+
+
+# ============ 态势级方案生成 /v1/operators/coa-card ============
+
+
+class CoaCardTarget(StrictModel):
+    """研判卡片单目标摘要（backend 从态势记录 card_json 精简后传入）。"""
+
+    target_id: str
+    flag: str = "unknown"
+    intent: str = ""
+    threat_score: int = Field(default=0, ge=0, le=100)
+    threat_level: ThreatLevel
+
+
+class CoaCardRequest(StrictModel):
+    situation_id: str = Field(min_length=1, description="态势 id（关联 MySQL 记录）")
+    priority: Literal["P0", "P1", "P2"]
+    headline: str = ""
+    targets: list[CoaCardTarget] = Field(min_length=1, max_length=100)
+    global_index: int = Field(default=0, ge=0, le=100)
+
+
+class CoaCardTargetCoa(StrictModel):
+    """单目标处置条目（actions/constraints 已按目标个性化）。"""
+
+    target_id: str
+    actions: list[str] = Field(default_factory=list)
+    constraints: list[str] = Field(default_factory=list)
+
+
+class CoaCardResponse(StrictModel):
+    overall: list[str] = Field(default_factory=list, description="全局行动（按态势档位取模板）")
+    per_target: list[CoaCardTargetCoa] = Field(default_factory=list)
+    constraints: list[str] = Field(default_factory=list, description="全局约束")

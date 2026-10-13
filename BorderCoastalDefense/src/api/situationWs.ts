@@ -6,12 +6,17 @@
 //
 // 保活：服务端 15s 下行 {"type":"ping"}；前端 30s 上行 ping（部分代理对
 // 上行空闲断连更敏感），服务端 receive 循环读取后丢弃。
-import type { SituationCard } from '../store/situation'
+//
+// 业务上行：sendCoaRequest(situationId)——P0 卡「处置方案」按钮确认下发后
+// 激活后端方案生成智能体（结果经 coa_result 帧回流 onCoaResult）。
+import type { CoaResult, SituationCard } from '../store/situation'
 
 export type WsPhase = 'connecting' | 'open' | 'reconnecting'
 
 export interface SituationStreamHandle {
   close(): void
+  /** 上行方案生成请求；WS 未连接返 false（caller 提示重试） */
+  sendCoaRequest(situationId: string): boolean
 }
 
 const RECONNECT_DELAY_MS = 5_000
@@ -22,6 +27,7 @@ export function connectSituationStream(
   getToken: () => string | null,
   onCard: (card: SituationCard) => void,
   onPhase: (phase: WsPhase) => void,
+  onCoaResult: (payload: CoaResult) => void,
 ): SituationStreamHandle {
   let closed = false
   let ws: WebSocket | null = null
@@ -70,14 +76,18 @@ export function connectSituationStream(
     }
 
     ws.onmessage = (ev) => {
-      let msg: { type?: string; data?: SituationCard }
+      let msg: { type?: string; data?: SituationCard } & Partial<CoaResult>
       try {
         msg = JSON.parse(String(ev.data))
       } catch {
         return
       }
       if (msg?.type === 'card' && msg.data) onCard(msg.data)
-      // hello / ping 忽略
+      else if (msg?.type === 'coa_result' && msg.situation_id) {
+        // 后端透传的完整方案帧（md 成功 / error 失败，card 为关联态势摘要）
+        onCoaResult(msg as CoaResult)
+      }
+      // hello / coa_ack / ping 忽略
     }
 
     ws.onclose = () => {
@@ -104,6 +114,11 @@ export function connectSituationStream(
         ws.close()
         ws = null
       }
+    },
+    sendCoaRequest(situationId: string): boolean {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return false
+      ws.send(JSON.stringify({ type: 'coa_request', situation_id: situationId }))
+      return true
     },
   }
 }
