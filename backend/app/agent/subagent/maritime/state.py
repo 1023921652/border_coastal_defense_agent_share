@@ -33,9 +33,9 @@ class MaritimeState(TypedDict):
     gate_reason    命中原因（人话，进卡片 reason 字段）
     synthesis      assemble 填充：综合算子输出（失败为规则降级版）
     card_targets   assemble 填充：卡片 targets 数组（研判结论 + 最新位置）
-    analyst        analyze 填充：海防智能体输出（失败/降级为 None）
-    analysis_md    analyze 填充：分析 markdown（降级为模板拼装版，仍回写主控）
-    card           analyze 装配产物研判卡片（gate 未放行为 None）
+    agent_result   analyze_node 填充：海防智能体输出（失败/降级为 None）
+    analysis_md    analyze_node 填充：分析 markdown（降级为模板拼装版，仍回写主控）
+    card           analyze_node 装配产物研判卡片（gate 未放行为 None）
     """
 
     targets: list[dict]
@@ -47,6 +47,6 @@ class MaritimeState(TypedDict):
     gate_reason: str
     synthesis: dict
     card_targets: list
-    analyst: dict | None
+    agent_result: dict | None
     analysis_md: str | None
     card: dict | None

@@ -47,9 +47,9 @@ class FakeAgent:
 
 @pytest.fixture(autouse=True)
 def _reset():
-    ana.reset_maritime_analyst()
+    ana.reset_maritime_agent()
     yield
-    ana.reset_maritime_analyst()
+    ana.reset_maritime_agent()
 
 
 # ============ JSON 解析防御 ============
@@ -57,27 +57,27 @@ def _reset():
 
 class TestParseJson:
     def test_plain_json(self):
-        r = ana._parse_analyst_json(_GOOD_JSON)
+        r = ana._parse_agent_json(_GOOD_JSON)
         assert r is not None and r["headline"].startswith("T-17")
 
     def test_fenced_json(self):
-        r = ana._parse_analyst_json(f"```json\n{_GOOD_JSON}\n```")
+        r = ana._parse_agent_json(f"```json\n{_GOOD_JSON}\n```")
         assert r is not None
 
     def test_json_with_prefix_noise(self):
-        r = ana._parse_analyst_json(f"分析如下：{_GOOD_JSON} 以上。")
+        r = ana._parse_agent_json(f"分析如下：{_GOOD_JSON} 以上。")
         assert r is not None  # 正则回退提取 {...}
 
     def test_garbage_returns_none(self):
-        assert ana._parse_analyst_json("不是 JSON") is None
-        assert ana._parse_analyst_json("") is None
-        assert ana._parse_analyst_json('[1,2]') is None
+        assert ana._parse_agent_json("不是 JSON") is None
+        assert ana._parse_agent_json("") is None
+        assert ana._parse_agent_json('[1,2]') is None
 
     def test_missing_headline_returns_none(self):
-        assert ana._parse_analyst_json('{"synthesis_text": "x"}') is None
+        assert ana._parse_agent_json('{"synthesis_text": "x"}') is None
 
 
-# ============ ainvoke_analyst：成功 / 降级 ============
+# ============ ainvoke_maritime_agent：成功 / 降级 ============
 
 
 class TestAinvoke:
@@ -85,28 +85,28 @@ class TestAinvoke:
         agent = FakeAgent()
         async def fake_get():
             return agent
-        monkeypatch.setattr(ana, "get_maritime_analyst", fake_get)
-        r = await ana.ainvoke_analyst(_MATRIX, _SYNTHESIS, "P0", "威胁升级")
+        monkeypatch.setattr(ana, "get_maritime_agent", fake_get)
+        r = await ana.ainvoke_maritime_agent(_MATRIX, _SYNTHESIS, "P0", "威胁升级")
         assert r is not None
         assert r["headline"].startswith("T-17")
         assert "analysis_md" in r and "T-17" in r["analysis_md"]
         # config 带 thread + tenant 三元组（后台 task contextvar 为空的补偿）
         cfg = agent.config_seen["configurable"]
-        assert cfg["thread_id"] == ana.ANALYST_THREAD_ID
+        assert cfg["thread_id"] == ana.MARITIME_AGENT_THREAD_ID
         assert cfg["tenant_id"] > 0 and cfg["user_id"] > 0
 
     async def test_build_failure_degrades_to_none(self, monkeypatch):
         async def boom():
             raise RuntimeError("构建失败")
-        monkeypatch.setattr(ana, "get_maritime_analyst", boom)
-        assert await ana.ainvoke_analyst(_MATRIX, _SYNTHESIS, "P2", "心跳") is None
+        monkeypatch.setattr(ana, "get_maritime_agent", boom)
+        assert await ana.ainvoke_maritime_agent(_MATRIX, _SYNTHESIS, "P2", "心跳") is None
 
     async def test_bad_output_degrades_to_none(self, monkeypatch):
         agent = FakeAgent(reply_text="随便聊聊")
         async def fake_get():
             return agent
-        monkeypatch.setattr(ana, "get_maritime_analyst", fake_get)
-        assert await ana.ainvoke_analyst(_MATRIX, _SYNTHESIS, "P2", "心跳") is None
+        monkeypatch.setattr(ana, "get_maritime_agent", fake_get)
+        assert await ana.ainvoke_maritime_agent(_MATRIX, _SYNTHESIS, "P2", "心跳") is None
 
 
 # ============ 记忆滑窗 ============
@@ -127,7 +127,7 @@ class TestPrune:
         agent = FakeAgent(state_messages=msgs)
         async def fake_get():
             return agent
-        monkeypatch.setattr(ana, "get_maritime_analyst", fake_get)
+        monkeypatch.setattr(ana, "get_maritime_agent", fake_get)
         await ana._prune_memory(agent)
         assert len(agent.updates) == 1
         values, as_node = agent.updates[0]
@@ -161,10 +161,10 @@ class TestConsult:
         agent = FakeAgent(reply_text="T-17 近三轮威胁 40→65→82，持续抵近钻井平台。")
         async def fake_get():
             return agent
-        monkeypatch.setattr(ana, "get_maritime_analyst", fake_get)
-        text = await ana.consult_analyst("T-17 最近什么情况")
+        monkeypatch.setattr(ana, "get_maritime_agent", fake_get)
+        text = await ana.consult_maritime_agent("T-17 最近什么情况")
         assert "T-17" in text
-        assert agent.config_seen["configurable"]["thread_id"] == ana.ANALYST_THREAD_ID
+        assert agent.config_seen["configurable"]["thread_id"] == ana.MARITIME_AGENT_THREAD_ID
 
     async def test_failure_raises_maritime_error(self, monkeypatch):
         class TimeoutAgent(FakeAgent):
@@ -172,9 +172,9 @@ class TestConsult:
                 raise TimeoutError("LLM 超时")
         async def fake_get():
             return TimeoutAgent()
-        monkeypatch.setattr(ana, "get_maritime_analyst", fake_get)
+        monkeypatch.setattr(ana, "get_maritime_agent", fake_get)
         with pytest.raises(MaritimeError):
-            await ana.consult_analyst("T-17 最近什么情况")
+            await ana.consult_maritime_agent("T-17 最近什么情况")
 
 
 # ============ 节点名探测 ============

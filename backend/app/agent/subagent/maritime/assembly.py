@@ -3,11 +3,11 @@
 对应架构图「多模态态势装配智能体」。职责拆分（配合图节点 assemble → analyze）：
 - build_card_targets：研判矩阵 + 最新位置 → 卡片 targets 数组（兼综合算子输入）
 - fallback_synthesis / fallback_headline：两层降级模板
-- assemble_and_publish：海防智能体输出（analyst）+ 算子数据 → 最终卡片 → publish
+- assemble_and_publish：海防智能体输出（agent_result）+ 算子数据 → 最终卡片 → publish
 
 降级链（任何一层失败 card 必推）：
 - 综合算子失败（assemble 节点处理）→ global_index 规则估算 + 模板 summary
-- 海防智能体失败/超时（analyst=None）→ headline/synthesis 文案用模板
+- 海防智能体失败/超时（agent_result=None）→ headline/synthesis 文案用模板
 - publish 失败 → WARN 丢一轮（30s P2 心跳兜底刷新）
 """
 from __future__ import annotations
@@ -82,7 +82,7 @@ def _matrix_lines(matrix: dict) -> str:
 
 
 def _fallback_analysis_md(headline: str, matrix: dict, synthesis: dict) -> str:
-    """analyst 降级时的分析 markdown（模板拼装，仍回写主控——记忆不断档）。"""
+    """海防智能体降级时的分析 markdown（模板拼装，仍回写主控——记忆不断档）。"""
     return "\n".join([
         f"**{headline}**",
         "",
@@ -103,17 +103,17 @@ async def assemble_and_publish(
     synthesis: dict,
     priority: str,
     reason: str,
-    analyst: dict | None,
+    agent_result: dict | None,
 ) -> tuple[dict, str]:
     """构建最终研判卡片并 publish 到 situation:cards。
 
-    文案层优先取海防智能体输出（analyst），失败/缺失走模板降级；
+    文案层优先取海防智能体输出（agent_result），失败/缺失走模板降级；
     数据字段（score/level/position）一律来自算子确定性结果。
     返回 (card, analysis_md)——publish 失败也返回（P2 心跳兜底）。
     """
-    headline = (analyst or {}).get("headline") or fallback_headline(matrix)
-    synth_text = (analyst or {}).get("synthesis_text") or synthesis.get("summary", "")
-    final_reason = (analyst or {}).get("reason_polish") or reason
+    headline = (agent_result or {}).get("headline") or fallback_headline(matrix)
+    synth_text = (agent_result or {}).get("synthesis_text") or synthesis.get("summary", "")
+    final_reason = (agent_result or {}).get("reason_polish") or reason
 
     degraded = [tid for tid, m in matrix.items() if m.get("status") != "ok"]
     card = {
@@ -139,7 +139,7 @@ async def assemble_and_publish(
     except Exception:  # noqa: BLE001
         logger.warning("[maritime] 卡片 publish 失败（P2 心跳兜底）", exc_info=True)
 
-    analysis_md = (analyst or {}).get("analysis_md") or _fallback_analysis_md(
+    analysis_md = (agent_result or {}).get("analysis_md") or _fallback_analysis_md(
         headline, matrix, synthesis
     )
     return card, analysis_md

@@ -1,4 +1,4 @@
-"""海防智能体（maritime analyst）——图内 analyze 节点的 LLM agent。
+"""海防智能体（maritime agent）——图内 analyze_node 节点的 LLM agent。
 
 与主控同方式创建（create_agent），但作为海防研判 StateGraph 的一个节点执行：
 - 独立 checkpointer（subagent:maritime namespace，thread=maritime-auto），
@@ -7,12 +7,12 @@
 - 只负责 card 的**分析文案层**（headline / synthesis_text / reason_polish）；
   score/level/position 等数据字段由算子确定性生成，prompt 铁律禁止编造
 
-记忆滑窗：thread 消息数超 maritime_analyst_memory_max_messages 时，
+记忆滑窗：thread 消息数超 maritime_agent_memory_max_messages 时，
 aupdate_state + RemoveMessage 成对删最老 Human/AI 轮对（失败仅 WARN，
 记忆多留几条无害）。consult 咨询与自动研判共用同一 thread——共享记忆。
 
-降级铁律：ainvoke_analyst 任何异常 → 返回 None（不抛），调用方走模板降级，
-card 必推。consult_analyst 失败抛 MaritimeError 由 @tool 层转 ⚠️。
+降级铁律：ainvoke_maritime_agent 任何异常 → 返回 None（不抛），调用方走模板降级，
+card 必推。consult_maritime_agent 失败抛 MaritimeError 由 @tool 层转 ⚠️。
 """
 from __future__ import annotations
 
@@ -41,12 +41,12 @@ from app.core.time import now_bj_aware
 logger = logging.getLogger(__name__)
 
 # thread_id 无冒号（chat history 文件持久化拿它当文件名，Windows 非法）
-ANALYST_THREAD_ID = "maritime-auto"
+MARITIME_AGENT_THREAD_ID = "maritime-auto"
 
 # 矩阵摘要最多列出的目标数（防 N 大撑爆 prompt / 回写消息）
 _MATRIX_MAX_LINES = 8
 
-ANALYST_SYSTEM_PROMPT = """你是边海防指控平台的海防研判智能体（态势分析员），常驻值守，逐轮接收多目标研判矩阵。
+MARITIME_AGENT_SYSTEM_PROMPT = """你是边海防指控平台的海防智能体（态势分析员），常驻值守，逐轮接收多目标研判矩阵。
 
 职责：结合历史研判记录（你的对话记忆），对当轮态势做最终分析，产出本轮研判卡片的文案层。
 
@@ -64,20 +64,20 @@ ANALYST_SYSTEM_PROMPT = """你是边海防指控平台的海防研判智能体�
 
 
 # 进程级单例 + 双检锁（照抄 rag_search/agent.py 范式）
-_analyst = None
+_agent = None
 _build_lock = asyncio.Lock()
 
 
-async def get_maritime_analyst():
-    global _analyst
-    if _analyst is not None:
-        return _analyst
+async def get_maritime_agent():
+    global _agent
+    if _agent is not None:
+        return _agent
     async with _build_lock:
-        if _analyst is not None:
-            return _analyst
+        if _agent is not None:
+            return _agent
         try:
             checkpointer = await get_subagent_checkpointer("maritime")
-            _analyst = create_agent(
+            _agent = create_agent(
                 model=get_llm(),
                 tools=[],  # 当前无工具；未来海防业务工具在此扩展
                 middleware=[
@@ -87,23 +87,23 @@ async def get_maritime_analyst():
                     ModelRetryMiddleware(),
                 ],
                 checkpointer=checkpointer,
-                name="maritime_analyst",
-                system_prompt=ANALYST_SYSTEM_PROMPT,
+                name="maritime_agent",
+                system_prompt=MARITIME_AGENT_SYSTEM_PROMPT,
             )
         except Exception:
-            logger.exception("[maritime-analyst] 智能体构建失败（本轮降级，下次重建）")
+            logger.exception("[maritime-agent] 智能体构建失败（本轮降级，下次重建）")
             raise
         logger.info(
-            "[maritime-analyst] built (tools=0, checkpointer=%s)",
+            "[maritime-agent] built (tools=0, checkpointer=%s)",
             "enabled" if checkpointer is not None else "none",
         )
-    return _analyst
+    return _agent
 
 
-def reset_maritime_analyst() -> None:
+def reset_maritime_agent() -> None:
     """测试用：重置单例。"""
-    global _analyst
-    _analyst = None
+    global _agent
+    _agent = None
 
 
 def _model_node_name(agent: Any) -> str:
@@ -120,12 +120,12 @@ def _model_node_name(agent: Any) -> str:
     return "model"
 
 
-def _analyst_config() -> dict:
+def _agent_config() -> dict:
     """后台 task 无 HTTP 入口，contextvar 为空——tenant 三元组显式进 config，
     由 propagate_tenant_context_from_config 重建。"""
     return {
         "configurable": {
-            "thread_id": ANALYST_THREAD_ID,
+            "thread_id": MARITIME_AGENT_THREAD_ID,
             "tenant_id": settings.tracks_system_tenant_id,
             "user_id": settings.tracks_system_user_id,
             "scopes": [],
@@ -168,7 +168,7 @@ def _build_analysis_md(parsed: dict, matrix: dict, synthesis: dict) -> str:
     return "\n".join(lines)
 
 
-def _parse_analyst_json(text: str) -> dict | None:
+def _parse_agent_json(text: str) -> dict | None:
     """LLM 输出 → {headline, synthesis_text, reason_polish}；解析失败返 None（降级）。
     防御：剥 markdown 围栏 → json.loads → 正则提取首个 {...}。headline 缺失视为失败。"""
     if not text:
@@ -210,10 +210,10 @@ async def _prune_memory(agent) -> None:
     失败仅 WARN（记忆多留几条无害）；成对删保证轮对完整（当前 tools=[]
     无孤儿 tool_call 风险，未来挂工具后须扩为连 ToolMessage 一起删）。"""
     try:
-        config = _analyst_config()
+        config = _agent_config()
         snap = await agent.aget_state(config)
         msgs = list(snap.values.get("messages") or [])
-        limit = settings.maritime_analyst_memory_max_messages
+        limit = settings.maritime_agent_memory_max_messages
         if len(msgs) <= limit:
             return
         removes: list[RemoveMessage] = []
@@ -232,12 +232,12 @@ async def _prune_memory(agent) -> None:
             await agent.aupdate_state(
                 config, {"messages": removes}, as_node=_model_node_name(agent)
             )
-            logger.info("[maritime-analyst] 记忆滑窗：删除 %d 条旧消息", len(removes))
+            logger.info("[maritime-agent] 记忆滑窗：删除 %d 条旧消息", len(removes))
     except Exception:
-        logger.warning("[maritime-analyst] 记忆滑窗裁剪失败（忽略）", exc_info=True)
+        logger.warning("[maritime-agent] 记忆滑窗裁剪失败（忽略）", exc_info=True)
 
 
-async def ainvoke_analyst(
+async def ainvoke_maritime_agent(
     matrix: dict, synthesis: dict, priority: str, reason: str
 ) -> dict | None:
     """当轮分析：矩阵 + 综合算子结果 → {headline, synthesis_text, reason_polish, analysis_md}。
@@ -253,35 +253,34 @@ async def ainvoke_analyst(
         "请输出本轮分析 JSON。"
     )
     try:
-        agent = await get_maritime_analyst()
-        config = _analyst_config()
+        agent = await get_maritime_agent()
+        config = _agent_config()
         async with propagate_tenant_context_from_config(config):
             final = await asyncio.wait_for(
                 agent.ainvoke(
                     {"messages": [HumanMessage(content=user)]}, config=config
                 ),
-                timeout=settings.maritime_analyst_timeout_sec,
+                timeout=settings.maritime_agent_timeout_sec,
             )
     except Exception:
-        logger.warning("[maritime-analyst] 分析降级（模板兜底）", exc_info=True)
+        logger.warning("[maritime-agent] 分析降级（模板兜底）", exc_info=True)
         return None
 
-    parsed = _parse_analyst_json(_last_ai_text(final))
+    parsed = _parse_agent_json(_last_ai_text(final))
     if parsed is None:
-        logger.warning("[maritime-analyst] 输出非 JSON，降级（模板兜底）")
+        logger.warning("[maritime-agent] 输出非 JSON，降级（模板兜底）")
         return None
     parsed["analysis_md"] = _build_analysis_md(parsed, matrix, synthesis)
-    await _prune_memory(agent)
     return parsed
 
 
-async def consult_analyst(question: str) -> str:
+async def consult_maritime_agent(question: str) -> str:
     """值班员咨询：同 thread（maritime-auto）凭历史研判记忆作答，不重跑算子。
 
     失败抛 MaritimeError（@tool 层转 ⚠️）。成功后同样走记忆滑窗。
     """
-    agent = await get_maritime_analyst()
-    config = _analyst_config()
+    agent = await get_maritime_agent()
+    config = _agent_config()
     user = (
         f"值班员咨询：{question}\n"
         "请凭你的历史研判记忆作答（本轮无新鲜算子数据）；记忆不足的部分直说，"
@@ -293,7 +292,7 @@ async def consult_analyst(question: str) -> str:
                 agent.ainvoke(
                     {"messages": [HumanMessage(content=user)]}, config=config
                 ),
-                timeout=settings.maritime_analyst_consult_timeout_sec,
+                timeout=settings.maritime_agent_consult_timeout_sec,
             )
     except Exception as e:
         raise MaritimeError(f"consult failed: {type(e).__name__}: {e}") from e

@@ -10,7 +10,7 @@ import logging
 
 from langchain_core.tools import tool
 
-from app.agent.subagent.maritime.agent import consult_analyst
+from app.agent.subagent.maritime.agent import consult_maritime_agent
 from app.agent.subagent.maritime.exceptions import MaritimeError
 from app.agent.subagent.maritime.service import ainvoke_maritime
 
@@ -83,7 +83,7 @@ async def route_to_maritime_consult(question: str) -> str:
     """
     logger.info("route_to_maritime_consult called: %s", question[:80])
     try:
-        answer = await consult_analyst(question)
+        answer = await consult_maritime_agent(question)
     except MaritimeError as e:
         logger.warning("consult failed: code=%s detail=%s", e.error_code, e.detail)
         return f"⚠️ 海防咨询失败 [{e.error_code}]：{e.user_msg}（{e.detail or '无详情'}）"

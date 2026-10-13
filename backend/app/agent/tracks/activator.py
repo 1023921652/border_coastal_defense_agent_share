@@ -6,9 +6,10 @@
 当前态势而非追旧账。
 
 激活链路（直调，不经主控 LLM）：航迹增量 → 本模块 → ainvoke_maritime()
-→ maritime StateGraph（算子 → gate → assemble → analyze[海防智能体] → 推卡）
+→ maritime StateGraph（算子 → gate → assemble → analyze_node[海防智能体] → 推卡）
 → bridge 把研判结论回写主控 supervisor-auto thread（零 LLM 成本的记忆增强，
-值班员随后问「刚才 T-17 什么情况」主控凭记忆作答）。主控侧双工具
+值班员随后问「刚才 T-17 什么情况」主控凭记忆作答；graph.py 内 writeback
+调用当前注释禁用）。主控侧双工具
 （route_to_maritime / route_to_maritime_consult）只服务值班员主动询问，
 与本自动链路互不影响。
 

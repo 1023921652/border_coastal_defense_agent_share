@@ -1,7 +1,7 @@
 """海防研判 StateGraph——确定性编排图（LLM 智能都在算子与海防智能体里，流程固定）。
 
 ```
-START → prepare → [Send×N] intent → join → [Send×N] threat → gate → assemble → analyze → END
+START → prepare → [Send×N] intent → join → [Send×N] threat → gate → assemble → analyze_node → END
                                                                 └→ END（skip，静默）
 ```
 
@@ -13,7 +13,7 @@ START → prepare → [Send×N] intent → join → [Send×N] threat → gate �
   reducer 合并进共享 state（并行写安全）
 - 算子节点 wrapper：单目标失败 → {status: failed} 降级，不阻断整图
   （其余目标照常出矩阵，卡片标注「研判降级」）；Semaphore 限流防打爆 operator
-- assemble（态势生成）：综合算子 + 卡片 targets 构建；analyze（海防智能体）：
+- assemble（态势生成）：综合算子 + 卡片 targets 构建；analyze_node（海防智能体）：
   LLM agent 结合历史态势输出最终文案 → 装配卡片 → publish → 回写主控记忆。
   gate skip 直接 END——不付智能体 LLM 成本
 - 图不配 checkpointer：每轮全量解算，无会话语义（海防智能体自带独立
@@ -28,7 +28,7 @@ import logging
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Send
 
-from app.agent.subagent.maritime.agent import ainvoke_analyst
+from app.agent.subagent.maritime.agent import ainvoke_maritime_agent
 from app.agent.subagent.maritime.assembly import (
     assemble_and_publish,
     build_card_targets,
@@ -171,7 +171,7 @@ def _route_after_gate(state: MaritimeState) -> str:
 
 
 async def assemble_node(state: MaritimeState) -> dict:
-    """综合算子（真实 LLM，失败规则降级）+ 卡片 targets 数组构建。"""
+    """综合算子（确定性规则，失败规则降级）+ 卡片 targets 数组构建。"""
     matrix = state.get("matrix") or {}
     targets_meta = {t["target_id"]: t for t in state["targets"]}
     card_targets = build_card_targets(matrix, targets_meta)
@@ -183,30 +183,30 @@ async def assemble_node(state: MaritimeState) -> dict:
     return {"synthesis": synthesis, "card_targets": card_targets}
 
 
-# ============ analyze：海防智能体（最终卡片 + 推送 + 回写主控） ============
+# ============ analyze_node：海防智能体（最终卡片 + 推送 + 回写主控） ============
 
 
 async def analyze_node(state: MaritimeState) -> dict:
     """海防智能体结合历史态势输出最终文案 → 装配卡片 → publish → 回写主控记忆。
 
-    智能体失败 → analyst=None 走模板降级（card 必推）；回写失败仅 WARN。
+    智能体失败 → agent_result=None 走模板降级（card 必推）；回写失败仅 WARN。
     """
     matrix = state.get("matrix") or {}
     synthesis = state.get("synthesis") or {}
     priority = state.get("priority", "P2")
     reason = state.get("gate_reason", "")
 
-    analyst = await ainvoke_analyst(matrix, synthesis, priority, reason)
+    agent_result = await ainvoke_maritime_agent(matrix, synthesis, priority, reason)
     card, analysis_md = await assemble_and_publish(
         matrix=matrix,
         card_targets=state.get("card_targets") or [],
         synthesis=synthesis,
         priority=priority,
         reason=reason,
-        analyst=analyst,
+        agent_result=agent_result,
     )
     # await writeback_to_supervisor(card, analysis_md)
-    return {"analyst": analyst, "analysis_md": analysis_md, "card": card}
+    return {"agent_result": agent_result, "analysis_md": analysis_md, "card": card}
 
 
 # ============ 图构建 ============
@@ -220,7 +220,7 @@ def build_maritime_graph():
     g.add_node("threat", threat_node)
     g.add_node("gate", gate_node)
     g.add_node("assemble", assemble_node)
-    g.add_node("analyze", analyze_node)
+    g.add_node("analyze_node", analyze_node)
 
     g.add_edge(START, "prepare")
     g.add_conditional_edges("prepare", _fanout_intent, ["intent"])
@@ -228,8 +228,8 @@ def build_maritime_graph():
     g.add_conditional_edges("join", _fanout_threat, ["threat"])
     g.add_edge("threat", "gate")
     g.add_conditional_edges("gate", _route_after_gate, ["assemble", END])
-    g.add_edge("assemble", "analyze")
-    g.add_edge("analyze", END)
+    g.add_edge("assemble", "analyze_node")
+    g.add_edge("analyze_node", END)
     return g.compile()
 
 

@@ -51,7 +51,7 @@ async def ainvoke_maritime() -> dict:
                     "gate_reason": "",
                     "synthesis": {},
                     "card_targets": [],
-                    "analyst": None,
+                    "agent_result": None,
                     "analysis_md": None,
                     "card": None,
                 }
