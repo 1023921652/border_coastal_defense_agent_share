@@ -177,7 +177,8 @@
       "Bash(env)",
       "Bash(tasklist //FI \"PID eq 14748\" //FO LIST)",
       "Bash(PYTHONPATH=. uv run python C:/Users/th/AppData/Local/Temp/claude/e2e_coa_check.py)",
-      "Bash(PYTHONIOENCODING=utf-8 PYTHONPATH=. uv run python C:/Users/th/AppData/Local/Temp/claude/e2e_coa_check.py)"
+      "Bash(PYTHONIOENCODING=utf-8 PYTHONPATH=. uv run python C:/Users/th/AppData/Local/Temp/claude/e2e_coa_check.py)",
+      "Bash(PYTHONPATH=. uv run python \"C:\\\\Users\\\\th\\\\AppData\\\\Local\\\\Temp\\\\claude\\\\e2e_coa_check.py\")"
     ]
   }
 }

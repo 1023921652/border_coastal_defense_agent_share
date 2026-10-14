@@ -65,9 +65,14 @@ def _card_summary(card: dict) -> dict:
     }
 
 
-def _situation_md(card: dict) -> str:
-    """card_json → 注入智能体的态势摘要 markdown（末尾附算子输入 JSON，
-    LLM 原样传递，编造面最小）。"""
+def _situation_md(card: dict, suggestion: str = "", constraints: str = "") -> str:
+    """card_json + 值班员指令/约束 → 注入智能体的态势摘要 markdown。
+
+    suggestion / constraints 非空时依次在算子输入 JSON 之前追加「值班员处置
+    指令」「值班员处置约束」段（LLM 生成时采纳/遵守）；均不进 _card_brief
+    （operator CoaCardRequest extra=forbid 契约零变化）。末尾附算子输入
+    JSON，LLM 原样传递，编造面最小。
+    """
     brief = _card_brief(card)
     synth = card.get("synthesis") or {}
     lines = [
@@ -83,6 +88,18 @@ def _situation_md(card: dict) -> str:
         )
     if card.get("degraded_targets"):
         lines.append(f"注意：{','.join(card['degraded_targets'])} 研判降级，相关条目可靠性受限")
+    if suggestion:
+        lines += [
+            "",
+            "值班员处置指令（生成方案时须采纳体现；与规则算子约束冲突时以约束为准）：",
+            suggestion,
+        ]
+    if constraints:
+        lines += [
+            "",
+            "值班员处置约束（生成方案时必须严格遵守；与规则算子约束冲突时以更严格者为准）：",
+            constraints,
+        ]
     lines += [
         "",
         "处置方案算子输入（原样传给 generate_coa 的 card_brief 参数）：",
@@ -97,26 +114,34 @@ async def _publish(envelope: dict) -> None:
     )
 
 
-async def generate_and_dispatch(situation_id: str, enterprise_id: int) -> str:
+async def generate_and_dispatch(
+    situation_id: str, suggestion: str = "", constraints: str = ""
+) -> str:
     """凭态势 id 生成处置方案：查库 → 智能体 → 回填 → publish coa_result 帧。
 
+    suggestion 为值班员人工处置指令、constraints 为人工处置约束（大屏确认
+    对话框 / 值班员口头指令），均可留空——建议空则按态势数据直接生成。两者
+    随方案 md 采纳后自然入档（coa_md 回填），不单独立库列。
+    态势卡是系统级数据（后台研判链产出，租户恒 tracks_system_tenant_id，
+    见 app/situation/repository.py 模块说明）——本函数与调用方租户无关。
     永不抛；返回方案 markdown（成功）或 ⚠️ 文案（失败/生成中）。
     """
     async with _in_flight_lock:
         if situation_id in _in_flight:
+            # 去重键只按 sid：同一态势生成中不比较指令差异，防连点双 LLM
             return f"态势 {situation_id} 的处置方案正在生成中，请稍候。"
         _in_flight.add(situation_id)
     try:
-        return await _generate(situation_id, enterprise_id)
+        return await _generate(situation_id, suggestion, constraints)
     finally:
         async with _in_flight_lock:
             _in_flight.discard(situation_id)
 
 
-async def _generate(situation_id: str, enterprise_id: int) -> str:
-    # 1. 查态势记录（不存在/跨租户/DB 故障统一走 error 帧）
+async def _generate(situation_id: str, suggestion: str, constraints: str) -> str:
+    # 1. 查态势记录（不存在/DB 故障统一走 error 帧）
     try:
-        card = await get_card_by_uuid(situation_id, enterprise_id)
+        card = await get_card_by_uuid(situation_id)
     except Exception as e:  # noqa: BLE001 —— 核心永不抛
         logger.exception("[coa] 态势记录查询失败 sid=%s", situation_id)
         await _try_publish_error(situation_id, "态势记录查询失败，请稍后重试")
@@ -126,9 +151,9 @@ async def _generate(situation_id: str, enterprise_id: int) -> str:
         await _try_publish_error(situation_id, msg)
         return f"⚠️ {msg}"
 
-    # 2. 方案智能体（LLM + 规则算子）
+    # 2. 方案智能体（LLM + 规则算子；值班员指令/约束注入态势摘要）
     try:
-        md = await invoke_coa_agent(_situation_md(card))
+        md = await invoke_coa_agent(_situation_md(card, suggestion, constraints))
     except CoaAgentError as e:
         logger.warning("[coa] 方案生成失败 sid=%s: %s", situation_id, e.detail)
         await _try_publish_error(situation_id, "处置方案生成失败，请稍后重试或联系运维")
@@ -136,7 +161,7 @@ async def _generate(situation_id: str, enterprise_id: int) -> str:
 
     # 3. 回填 MySQL（方案与态势的关联 = 同行 coa_md，后写赢；失败仅 WARN）
     try:
-        if not await update_coa(situation_id, enterprise_id, md):
+        if not await update_coa(situation_id, md):
             logger.warning("[coa] 方案回填未命中行 sid=%s（记录可能已被清理）", situation_id)
     except Exception:  # noqa: BLE001
         logger.warning("[coa] 方案回填失败 sid=%s（不影响下发）", situation_id, exc_info=True)

@@ -12,7 +12,10 @@
 - receive 兼断开探测与业务上行：coa_request 业务化处理，其余消息丢弃
 
 上行协议（JSON 文本帧）：
-- {"type": "coa_request", "situation_id": "…"}  P0 卡片「处置方案」按钮确认下发
+- {"type": "coa_request", "situation_id": "…", "suggestion": "…", "constraints": "…"}
+  P0 卡片「处置方案」按钮确认下发；suggestion 为值班员人工填入的处置指令、
+  constraints 为人工处置约束（均可选留空——建议空则按态势数据直接生成；
+  非 str 丢弃置空，suggestion 超 500 字 / constraints 超 300 字防御性截断）
 
 下行协议（JSON 文本帧）：
 - {"type": "hello"}            建连确认（前端据此标记通道可用）
@@ -53,6 +56,9 @@ _CLOSE_QUOTA = 4429
 
 _HEARTBEAT_SEC = 15.0
 _GET_MESSAGE_TIMEOUT_SEC = 2.0
+# 值班员处置指令/约束上限（与前端 textarea maxlength 对齐；服务端兜底防滥用）
+_SUGGESTION_MAX_CHARS = 500
+_CONSTRAINTS_MAX_CHARS = 300
 
 
 def _on_coa_task_done(task: asyncio.Task) -> None:
@@ -87,8 +93,20 @@ async def _recv_loop(websocket: WebSocket, ctx: AuthContext) -> None:
             continue
 
         sid = sid.strip()
-        logger.info("[situation-ws] coa_request sid=%s eid=%s uid=%s",
-                    sid, ctx.tenant_id, ctx.user_id)
+        # 值班员人工指令/约束：非 str 丢弃置空；不信任客户端 maxlength，防御性截断
+        suggestion = msg.get("suggestion")
+        if not isinstance(suggestion, str):
+            suggestion = ""
+        suggestion = suggestion.strip()[:_SUGGESTION_MAX_CHARS]
+        constraints = msg.get("constraints")
+        if not isinstance(constraints, str):
+            constraints = ""
+        constraints = constraints.strip()[:_CONSTRAINTS_MAX_CHARS]
+        logger.info(
+            "[situation-ws] coa_request sid=%s eid=%s uid=%s "
+            "suggestion=%d字 constraints=%d字",
+            sid, ctx.tenant_id, ctx.user_id, len(suggestion), len(constraints),
+        )
         try:
             await websocket.send_text(
                 json.dumps({"type": "coa_ack", "situation_id": sid})
@@ -101,7 +119,7 @@ async def _recv_loop(websocket: WebSocket, ctx: AuthContext) -> None:
         from app.agent.subagent.coa_agent.service import generate_and_dispatch
 
         task = asyncio.create_task(
-            generate_and_dispatch(sid, ctx.tenant_id), name=f"coa-{sid}"
+            generate_and_dispatch(sid, suggestion, constraints), name=f"coa-{sid}"
         )
         _COA_TASKS.add(task)
         task.add_done_callback(_on_coa_task_done)

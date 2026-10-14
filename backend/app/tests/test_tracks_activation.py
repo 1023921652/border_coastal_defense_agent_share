@@ -1,5 +1,6 @@
 """tracks 激活链单测：activator busy-lock 跳拍 / 开关 / 直调研判图 /
-MaritimeError 分类处理 / 异常全捕 + subscriber 坏包丢弃 / passive 不激活。
+MaritimeError 分类处理 / 异常全捕 + subscriber 坏包丢弃 / passive 不激活
+/ 锁维护四态（active 续期降级、passive 接管、Redis 异常维持现状）。
 纯内存单测（mock ainvoke_maritime，不触 MySQL/Redis/LLM）。"""
 from __future__ import annotations
 
@@ -148,3 +149,55 @@ class TestSubscriber:
         for _ in range(3):
             await asyncio.sleep(0)
         assert called == [1]
+
+
+# ============ subscriber 锁维护：active 续期/降级 / passive 接管 ============
+
+
+class TestSubscriberLockMaintain:
+    """_maintain_worker_lock 四态（mock eval，不触 Redis）。
+
+    背景 bug：active 只在订阅循环建立时判定一次，passive 永不重抢锁
+    （1Hz 持续消息下看门狗永不触发）→ Windows 强杀 worker 残留锁后
+    新进程永远 passive，研判链死、重启才恢复。
+    """
+
+    @staticmethod
+    def _mock_eval(monkeypatch, result):
+        calls = []
+
+        async def fake_eval(script, numkeys, key, worker_id, ttl):
+            calls.append((key, worker_id, ttl))
+            return result
+
+        monkeypatch.setattr(sub_mod.str_redis_client, "eval", fake_eval)
+        return calls
+
+    async def test_active_kept_when_lock_owned(self, monkeypatch):
+        calls = self._mock_eval(monkeypatch, 1)
+        assert await sub_mod._maintain_worker_lock(True) is True
+        assert len(calls) == 1
+
+    async def test_active_demoted_when_lock_lost(self, monkeypatch):
+        """锁易主（eval 返 nil）→ 立即降级 passive（防双 active 双跑）。"""
+        self._mock_eval(monkeypatch, None)
+        assert await sub_mod._maintain_worker_lock(True) is False
+
+    async def test_passive_promoted_on_acquire(self, monkeypatch):
+        """passive 抢到锁 → 升级 active（崩溃接管路径）。"""
+        self._mock_eval(monkeypatch, "OK")
+        assert await sub_mod._maintain_worker_lock(False) is True
+
+    async def test_passive_kept_when_lock_held_elsewhere(self, monkeypatch):
+        self._mock_eval(monkeypatch, None)
+        assert await sub_mod._maintain_worker_lock(False) is False
+
+    async def test_redis_error_keeps_state(self, monkeypatch):
+        """Redis 异常 → 维持现状（抖动不误降级 active / 不误升级 passive）。"""
+
+        async def boom(*a, **kw):
+            raise RuntimeError("redis down")
+
+        monkeypatch.setattr(sub_mod.str_redis_client, "eval", boom)
+        assert await sub_mod._maintain_worker_lock(True) is True
+        assert await sub_mod._maintain_worker_lock(False) is False

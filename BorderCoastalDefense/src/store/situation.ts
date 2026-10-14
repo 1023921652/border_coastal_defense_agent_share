@@ -1,8 +1,8 @@
 // 态势研判卡片 store：模块级 reactive 单例（项目无 pinia，仿 integration.ts 惯例）
 //
 // 三通道语义（与 backend 推送门禁对齐）：
-// - P0（重大突变）→ activeAlarm 中央警报卡（人工关闭，不自动消失）+ 进研判流水
-// - P1（一般变化）→ 进研判流水（右侧看板平滑更新，不弹窗）
+// - P0（重大突变）→ activeAlarm 中央警报卡（红色，人工关闭，不自动消失）+ 进研判流水
+// - P1（一般变化）→ activeP1 黄色提示卡（与 P0 同规格大卡，人工关闭，不自动消失）+ 进研判流水
 // - P2（30s 心跳）→ 只归并 latestByTarget（表格/地图静默刷新，值班员点击才展开）
 import { reactive, readonly } from 'vue'
 
@@ -25,7 +25,7 @@ export interface CardTarget {
 }
 
 export interface SituationCard {
-  /** 态势 id（16 位大写 hex）：处置方案下发/对话引用的业务键 */
+  /** 态势 id（1~999 纯数字）：处置方案下发/对话引用的业务键 */
   situation_id: string
   priority: Priority
   reason: string
@@ -61,10 +61,14 @@ export interface CoaResult {
   }
 }
 
-/** 各态势的方案按钮状态（P0 卡按钮文案/禁用依据） */
+/** 各态势的方案按钮状态（P0 卡/流水条目按钮文案与数据依据；done 时缓存方案供「显示处置方案」回看） */
 export interface CoaStatus {
   status: 'generating' | 'done' | 'error'
   error?: string
+  /** done 时的方案正文（本次会话内存态——刷新后流水清空，语义一致） */
+  md?: string
+  /** done 时的关联态势摘要（方案卡回显） */
+  card?: CoaResult['card']
 }
 
 export interface TargetSnapshot {
@@ -87,12 +91,16 @@ interface SituationState {
   cards: SituationCard[]
   /** 按目标归并的最新研判（P0/P1/P2 全部更新——P2 静默刷新的数据面） */
   latestByTarget: Record<string, TargetSnapshot>
-  /** 当前 P0 警报（人工关闭；新 P0 顶替旧的） */
+  /** 当前 P0 警报（红色，人工关闭；新 P0 顶替旧的） */
   activeAlarm: SituationCard | null
+  /** 当前 P1 提示（黄色，人工关闭；新 P1 顶替旧的） */
+  activeP1: SituationCard | null
   /** 各态势的方案生成状态（按 situation_id） */
   coaByUuid: Record<string, CoaStatus>
   /** 当前展示的处置方案卡（新方案顶替旧的；null=不显示） */
   activeCoa: CoaResult | null
+  /** 流水回看的态势卡（快照引用，新点击顶替旧的；null=不显示） */
+  inspectCard: SituationCard | null
   /** 累计收卡数 */
   totalCards: number
   /** 最近一张卡时间 */
@@ -106,8 +114,10 @@ const state = reactive<SituationState>({
   cards: [],
   latestByTarget: {},
   activeAlarm: null,
+  activeP1: null,
   coaByUuid: {},
   activeCoa: null,
+  inspectCard: null,
   totalCards: 0,
   lastCardAt: '',
 })
@@ -141,6 +151,11 @@ function applyCard(card: SituationCard): void {
     state.activeAlarm = card
   }
 
+  if (card.priority === 'P1') {
+    // 新 P1 顶替旧的（人工关闭，无自动隐藏 timer）
+    state.activeP1 = card
+  }
+
   if (card.priority === 'P0' || card.priority === 'P1') {
     state.cards.unshift(card)
     if (state.cards.length > MAX_CARDS) state.cards.length = MAX_CARDS
@@ -151,12 +166,17 @@ function clearAlarm(): void {
   state.activeAlarm = null
 }
 
+function clearP1(): void {
+  state.activeP1 = null
+}
+
 function setCoaGenerating(situationId: string): void {
   state.coaByUuid[situationId] = { status: 'generating' }
 }
 
 function setCoaResult(payload: CoaResult): void {
-  // 方案到达：同时更新按钮状态与当前展示卡（新方案顶替旧的）
+  // 方案到达：同时更新按钮状态与当前展示卡（新方案顶替旧的）；
+  // done 时缓存 md+card——流水条目「显示处置方案」的回看数据源
   state.activeCoa = payload
   if (payload.error) {
     state.coaByUuid[payload.situation_id] = {
@@ -164,12 +184,37 @@ function setCoaResult(payload: CoaResult): void {
       error: payload.error,
     }
   } else {
-    state.coaByUuid[payload.situation_id] = { status: 'done' }
+    state.coaByUuid[payload.situation_id] = {
+      status: 'done',
+      md: payload.md,
+      card: payload.card,
+    }
+  }
+}
+
+/** 凭缓存的方案数据回看（流水条目「显示处置方案」）；未生成过则忽略 */
+function showCoa(situationId: string): void {
+  const cached = state.coaByUuid[situationId]
+  if (cached?.status === 'done') {
+    state.activeCoa = {
+      situation_id: situationId,
+      md: cached.md,
+      card: cached.card,
+    }
   }
 }
 
 function clearCoa(): void {
   state.activeCoa = null
+}
+
+/** 流水条目回看：弹出该态势完整卡（独立于 activeAlarm/activeP1 实时通道） */
+function inspect(card: SituationCard): void {
+  state.inspectCard = card
+}
+
+function clearInspect(): void {
+  state.inspectCard = null
 }
 
 function setWs(phase: SituationState['ws']): void {
@@ -181,9 +226,13 @@ export function useSituationStore() {
     state: readonly(state),
     applyCard,
     clearAlarm,
+    clearP1,
     setCoaGenerating,
     setCoaResult,
+    showCoa,
     clearCoa,
+    inspect,
+    clearInspect,
     setWs,
   }
 }

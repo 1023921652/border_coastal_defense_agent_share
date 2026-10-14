@@ -118,8 +118,18 @@ async def assemble_and_publish(
     final_reason = (agent_result or {}).get("reason_polish") or reason
 
     degraded = [tid for tid, m in matrix.items() if m.get("status") != "ok"]
+
+    # 态势 id：1~999 纯数字取号（需查库）。取号失败降级随机号——此刻库必挂，
+    # save_card 必然同样失败，号仅用于帧展示（前端不受影响），WARN 即过
+    try:
+        sid = await new_situation_id()
+    except Exception:  # noqa: BLE001
+        import random
+        sid = str(random.randint(1, 999))
+        logger.warning("[maritime] 态势取号失败，降级随机号 sid=%s", sid, exc_info=True)
+
     card = {
-        "situation_id": new_situation_id(),
+        "situation_id": sid,
         "priority": priority,
         "reason": final_reason,
         "headline": headline,

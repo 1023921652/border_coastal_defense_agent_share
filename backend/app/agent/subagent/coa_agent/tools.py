@@ -67,27 +67,33 @@ async def generate_coa(card_brief: str) -> str:
 
 
 @tool
-async def route_to_coa(situation_id: str) -> str:
+async def route_to_coa(
+    situation_id: str, suggestion: str = "", constraints: str = ""
+) -> str:
     """处置方案生成：凭态势 id 调方案生成智能体，对指定研判态势生成处置方案。
 
-    适用场景：值班员要求对某态势生成处置方案——「给态势 A3F5... 生成方案」
-    「态势 A3F5... 怎么处置」。态势 id 见 P0 卡片头部或对话历史中的
-    [海防研判] 记录。
+    适用场景：值班员要求对某态势生成处置方案——「给态势 37 生成方案」
+    「态势 42 怎么处置」。态势 id 为 1~999 纯数字，见 P0/P1 卡片头部、
+    研判流水条目或对话历史中的 [海防研判] 记录。
 
     Args:
-        situation_id: 态势 id 原样传递（16 位大写十六进制，如 A3F5B7C9D0E1F2A3）。
+        situation_id: 态势 id 原样传递（1~999 纯数字，如 37）。
+        suggestion: 值班员口头处置指令（可选，如「派艇前出查证，保持 500 米安全距离」）；
+            生成方案时须采纳体现。值班员未给出具体指令则不传。
+        constraints: 值班员口头处置约束（可选，如「夜间不开探照灯」）；生成方案时
+            必须严格遵守。值班员未给出约束则不传。
 
     返回：处置方案 markdown（同时指控大屏会弹出方案卡），或 ⚠️ 失败说明。
     """
     # 延迟 import 断三角环（见模块 docstring）
     from app.agent.subagent.coa_agent.service import generate_and_dispatch
-    from app.core.tenant import get_current_tenant_id
-    from app.core.config import settings
 
-    eid = get_current_tenant_id() or settings.tracks_system_tenant_id
-    logger.info("route_to_coa called: sid=%s eid=%s", situation_id, eid)
+    logger.info(
+        "route_to_coa called: sid=%s suggestion=%d字 constraints=%d字",
+        situation_id, len(suggestion), len(constraints),
+    )
     try:
-        result = await generate_and_dispatch(situation_id, eid)
+        result = await generate_and_dispatch(situation_id, suggestion, constraints)
     except CoaAgentError as e:
         logger.warning("coa failed: code=%s detail=%s", e.error_code, e.detail)
         return f"⚠️ 处置方案生成失败 [{e.error_code}]：{e.user_msg}（{e.detail or '无详情'}）"

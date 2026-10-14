@@ -138,33 +138,73 @@ def test_quota_exceeded_rejected(client, monkeypatch):
 
 
 def test_coa_request_gets_ack_and_dispatches(client, monkeypatch):
-    """上行 coa_request → ack 帧 + service 核心被调度（fire-and-forget）。"""
+    """上行 coa_request（带 suggestion/constraints）→ ack 帧 + service 收到指令。"""
     from app.agent.subagent.coa_agent import service as coa_svc
 
     calls = []
     ready = asyncio.Event()
 
-    async def fake_dispatch(sid, eid):
-        calls.append((sid, eid))
+    async def fake_dispatch(sid, suggestion="", constraints=""):
+        calls.append((sid, suggestion, constraints))
         ready.set()
         return "## 处置方案\n- x"
 
     monkeypatch.setattr(coa_svc, "generate_and_dispatch", fake_dispatch)
     with client.websocket_connect("/api/v3/situation/stream?token=x") as ws:
         assert ws.receive_json() == {"type": "hello"}
-        ws.send_json({"type": "coa_request", "situation_id": "A3F5B7C9D0E1F2A3"})
+        ws.send_json({
+            "type": "coa_request", "situation_id": "37",
+            "suggestion": "派艇前出查证，保持 500 米安全距离",
+            "constraints": "夜间不开探照灯",
+        })
         ack = ws.receive_json()
-        assert ack == {"type": "coa_ack", "situation_id": "A3F5B7C9D0E1F2A3"}
-        # 任务已被调度并带对租户（ctx.tenant_id=11）
+        assert ack == {"type": "coa_ack", "situation_id": "37"}
+        # 任务已被调度（态势卡是系统级数据，service 与值班员租户无关）
         client.portal.call(asyncio.wait_for, ready.wait(), 5)  # type: ignore[attr-defined]
-        assert calls == [("A3F5B7C9D0E1F2A3", 11)]
+        assert calls == [("37", "派艇前出查证，保持 500 米安全距离", "夜间不开探照灯")]
+
+
+def test_coa_request_suggestion_sanitized(client, monkeypatch):
+    """suggestion/constraints 异常输入防御：非 str 置空、超长截断、strip——仍调度。"""
+    from app.agent.subagent.coa_agent import service as coa_svc
+
+    calls = []
+    done = asyncio.Event()
+
+    async def fake_dispatch(sid, suggestion="", constraints=""):
+        calls.append((sid, suggestion, constraints))
+        if len(calls) == 4:
+            done.set()
+        return "md"
+
+    monkeypatch.setattr(coa_svc, "generate_and_dispatch", fake_dispatch)
+    with client.websocket_connect("/api/v3/situation/stream?token=x") as ws:
+        assert ws.receive_json() == {"type": "hello"}
+        long_sug = "前" * 600
+        long_cons = "灯" * 400
+        ws.send_json({"type": "coa_request", "situation_id": "37",
+                      "suggestion": {"bad": "type"},
+                      "constraints": {"bad": "type"}})      # 非 str → 置空
+        ws.send_json({"type": "coa_request", "situation_id": "38",
+                      "suggestion": long_sug,
+                      "constraints": long_cons})            # 超长 → 截断 500/300
+        ws.send_json({"type": "coa_request", "situation_id": "39",
+                      "suggestion": "   ", "constraints": " "})  # 纯空白 → 空
+        ws.send_json({"type": "coa_request", "situation_id": "40"})  # 缺字段 → 空串
+        client.portal.call(asyncio.wait_for, done.wait(), 5)  # type: ignore[attr-defined]
+        assert calls == [
+            ("37", "", ""),
+            ("38", "前" * 500, "灯" * 300),
+            ("39", "", ""),
+            ("40", "", ""),
+        ]
 
 
 def test_coa_result_envelope_passthrough(client):
     """pubsub 注入 coa_result envelope → 客户端原样收到（不再包 card 壳）。"""
     envelope = {
         "type": "coa_result",
-        "situation_id": "A3F5B7C9D0E1F2A3",
+        "situation_id": "37",
         "md": "## 处置方案\n- x",
         "card": {"priority": "P0", "headline": "T-17 越核心禁区", "reason": "",
                  "generated_at": "2026-10-13T15:00:00+08:00",
@@ -190,8 +230,8 @@ def test_coa_request_ignored_without_sid(client):
 
     calls = []
 
-    async def fake_dispatch(sid, eid):
-        calls.append((sid, eid))
+    async def fake_dispatch(sid, suggestion="", constraints=""):
+        calls.append((sid, suggestion, constraints))
         return "md"
 
     monkeypatch = pytest.MonkeyPatch()

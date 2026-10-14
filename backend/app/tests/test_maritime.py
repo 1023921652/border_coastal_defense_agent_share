@@ -247,12 +247,17 @@ class TestMaritimeGraph:
 
         published = []
         saved_cards = []
+        sid_counter = iter(str(i) for i in range(1, 1000))
 
         async def fake_publish(channel, payload):
             published.append((channel, payload))
 
         async def fake_save_card(card):
             saved_cards.append(dict(card))
+
+        async def fake_new_sid():
+            # 内存取号（真实实现查 MySQL，纯内存单测须隔离）
+            return next(sid_counter)
 
         monkeypatch.setattr(graph_mod, "af_intent", fake_af_intent)
         monkeypatch.setattr(graph_mod, "af_threat", fake_af_threat)
@@ -261,6 +266,7 @@ class TestMaritimeGraph:
         monkeypatch.setattr(graph_mod, "writeback_to_supervisor", fake_writeback)
         monkeypatch.setattr(asm_mod, "str_redis_client", type("F", (), {"publish": staticmethod(fake_publish)}))
         monkeypatch.setattr(asm_mod, "save_card", fake_save_card)
+        monkeypatch.setattr(asm_mod, "new_situation_id", fake_new_sid)
         return obs, published, saved_cards
 
     async def test_send_parallel_and_barrier(self, monkeypatch):
@@ -278,9 +284,9 @@ class TestMaritimeGraph:
         assert result["gate_passed"] and result["priority"] == "P2"
         assert result["card"] is not None
         assert published and published[0][0]  # situation_channel
-        # 推卡携带态势 id（16 位大写 hex）且 publish/落库同一张卡
+        # 推卡携带态势 id（1~999 纯数字）且 publish/落库同一张卡
         sid = result["card"]["situation_id"]
-        assert len(sid) == 16 and sid.isupper() and sid.isalnum()
+        assert sid.isdigit() and 1 <= int(sid) <= 999
         assert saved and saved[0]["situation_id"] == sid
         await reg.clear()
 

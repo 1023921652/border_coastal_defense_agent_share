@@ -1,12 +1,13 @@
 """SituationCard ORM（单表，situation_cards）。
 
 设计要点：
-- situation_id 16 位大写 hex（new_situation_id() 生成）为业务关联键：
-  前端按钮 / 主控对话 / 方案回填全部凭它定位，unique 索引兜底
+- situation_id 1~999 纯数字（new_situation_id() 循环取号）为业务关联键：
+  前端按钮 / 主控对话 / 方案回填全部凭它定位，unique 索引兜底；号池满 999
+  wrap 复用最旧槽位（save_card upsert 顶替，见 repository）
 - card_json 全量卡片（JSON 列）：方案卡需回显关联态势内容，前端本地
   P0 卡可能已被关闭/顶替，回显数据必须由后端从库组装
 - coa_md / coa_generated_at 可空：方案与态势的关联 = 同行回填（后写赢），
-  未生成过方案的两列为 NULL
+  未生成过方案的两列为 NULL；槽位被新态势顶替时一并置空
 - 主查询路径：(enterprise_id, created_at) 按时间倒序；筛选路径
   (enterprise_id, priority)
 
@@ -35,8 +36,8 @@ from app.db.mysql.base import Base
 class SituationCardRecord(Base):
     """研判卡片记录（多租户隔离）。
 
-    生命周期：推卡时 INSERT → （可选）方案生成后回填 coa_md；
-    无状态机、无软删除——历史态势是审计资产，TTL 由 DBA 层面管理。
+    生命周期：推卡时 upsert（号池 wrap 复用槽位时整行顶替）→ （可选）
+    方案生成后回填 coa_md；无状态机、无软删除——库内恒保留最近 999 条。
     """
 
     __tablename__ = "situation_cards"
@@ -52,7 +53,7 @@ class SituationCardRecord(Base):
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     enterprise_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
-    # 业务关联键（16 位大写 hex，如 A3F5B7C9D0E1F2A3）
+    # 业务关联键（1~999 纯数字，如 37）
     situation_id: Mapped[str] = mapped_column(
         String(16), nullable=False, unique=True, comment="态势 id，前端/主控/方案关联键",
     )

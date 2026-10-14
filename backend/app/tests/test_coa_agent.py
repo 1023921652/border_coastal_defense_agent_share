@@ -20,8 +20,7 @@ from app.agent.subagent.coa_agent.prompts import COA_AGENT_SYSTEM_PROMPT
 
 pytestmark = pytest.mark.no_db_reset
 
-SID = "A3F5B7C9D0E1F2A3"
-EID = 11
+SID = "37"
 COA_MD = "## 全局行动\n- 启动应急预案\n\n## 分目标处置\n### T-17\n- [T-17] 前出查证\n\n## 处置约束\n- 严格执行交战规则（ROE）"
 
 CARD = {
@@ -76,6 +75,9 @@ class TestPrompt:
         # 三段结构 + 篇幅
         assert "## 全局行动" in p and "## 分目标处置" in p and "## 处置约束" in p
         assert "300 字" in p
+        # 值班员指令采纳 + 约束遵守（人工意图闭环）
+        assert "值班员处置指令" in p and "采纳体现" in p
+        assert "值班员处置约束" in p and "严格遵守" in p
         # ROE 提示保留
         assert "ROE" in p
 
@@ -173,6 +175,37 @@ class TestEnvelopeBuilders:
         # 算子输入 JSON 原样内嵌（LLM 复制传递，编造面最小）
         assert json.dumps(brief, ensure_ascii=False) in md
         assert SID in md and "研判降级" in md  # degraded 提示
+        assert "值班员处置指令" not in md  # 无指令时无该段
+
+    def test_situation_md_with_suggestion(self):
+        sug = "派艇前出查证，保持 500 米安全距离"
+        md = svc._situation_md(CARD, sug)
+        # 指令段存在且原文注入（LLM 采纳依据）；算子 JSON 仍在（顺序：指令在前）
+        assert "值班员处置指令" in md and sug in md
+        assert json.dumps(svc._card_brief(CARD), ensure_ascii=False) in md
+        assert md.index("值班员处置指令") < md.index("处置方案算子输入")
+        # 指令不进 brief（operator CoaCardRequest extra=forbid 契约零变化）
+        assert "suggestion" not in svc._card_brief(CARD)
+        assert "派艇" not in json.dumps(svc._card_brief(CARD), ensure_ascii=False)
+
+    def test_situation_md_with_suggestion_and_constraints(self):
+        """指令段→约束段→算子 JSON 顺序；约束原文注入且不进 brief。"""
+        sug, cons = "派艇前出查证", "夜间不开探照灯"
+        md = svc._situation_md(CARD, sug, cons)
+        assert "值班员处置约束" in md and cons in md
+        assert (
+            md.index("值班员处置指令")
+            < md.index("值班员处置约束")
+            < md.index("处置方案算子输入")
+        )
+        brief_json = json.dumps(svc._card_brief(CARD), ensure_ascii=False)
+        assert "探照灯" not in brief_json  # 约束不进算子输入
+
+    def test_situation_md_constraints_only(self):
+        """仅约束无指令：只有约束段（建议段不出现）。"""
+        md = svc._situation_md(CARD, "", "夜间不开探照灯")
+        assert "值班员处置约束" in md and "夜间不开探照灯" in md
+        assert "值班员处置指令" not in md
 
 
 # ============ generate_and_dispatch：五态 + 并发去重 ============
@@ -189,13 +222,13 @@ def _install_service_mocks(monkeypatch, *, card="unset", invoke="ok", fail_publi
 
     the_card = CARD if card == "unset" else card
 
-    async def fake_get(sid, eid):
+    async def fake_get(sid):
         if isinstance(the_card, Exception):
             raise the_card
         return the_card
 
-    async def fake_update(sid, eid, md):
-        updates.append((sid, eid, md))
+    async def fake_update(sid, md):
+        updates.append((sid, md))
         return True
 
     async def fake_publish(channel, payload):
@@ -223,7 +256,7 @@ def _install_service_mocks(monkeypatch, *, card="unset", invoke="ok", fail_publi
 class TestGenerateAndDispatch:
     async def test_not_found_publishes_error_frame(self, monkeypatch):
         published, updates = _install_service_mocks(monkeypatch, card=None)
-        r = await svc.generate_and_dispatch(SID, EID)
+        r = await svc.generate_and_dispatch(SID)
         assert r.startswith("⚠️") and "不存在" in r
         assert len(published) == 1
         frame = published[0][1]
@@ -233,10 +266,10 @@ class TestGenerateAndDispatch:
 
     async def test_success_publishes_frame_with_card_summary(self, monkeypatch):
         published, updates = _install_service_mocks(monkeypatch)
-        r = await svc.generate_and_dispatch(SID, EID)
+        r = await svc.generate_and_dispatch(SID)
         assert r == COA_MD
         # 回填（方案与态势关联）
-        assert updates == [(SID, EID, COA_MD)]
+        assert updates == [(SID, COA_MD)]
         # 帧：md + 关联态势卡摘要（后端组装）
         frame = published[0][1]
         assert frame["type"] == "coa_result" and frame["situation_id"] == SID
@@ -246,22 +279,52 @@ class TestGenerateAndDispatch:
             "target_id", "flag", "intent", "threat_score", "threat_level",
         }
 
+    async def test_suggestion_injected_into_agent_prompt(self, monkeypatch):
+        """值班员指令/约束经 _situation_md 注入智能体态势摘要（invoke 入参含双段）。"""
+        received = []
+
+        async def capture_invoke(md):
+            received.append(md)
+            return COA_MD
+
+        _install_service_mocks(monkeypatch, invoke=capture_invoke)
+        sug, cons = "派艇前出查证，保持 500 米安全距离", "夜间不开探照灯"
+        r = await svc.generate_and_dispatch(SID, sug, cons)
+        assert r == COA_MD
+        assert len(received) == 1
+        assert "值班员处置指令" in received[0] and sug in received[0]
+        assert "值班员处置约束" in received[0] and cons in received[0]
+
+    async def test_empty_suggestion_generates_plainly(self, monkeypatch):
+        """留空兼容：不注入指令/约束段，按态势数据直接生成。"""
+        received = []
+
+        async def capture_invoke(md):
+            received.append(md)
+            return COA_MD
+
+        _install_service_mocks(monkeypatch, invoke=capture_invoke)
+        r = await svc.generate_and_dispatch(SID, "", "")
+        assert r == COA_MD
+        assert "值班员处置指令" not in received[0]
+        assert "值班员处置约束" not in received[0]
+
     async def test_llm_failure_publishes_error_frame(self, monkeypatch):
         published, _ = _install_service_mocks(monkeypatch, invoke=RuntimeError("LLM 超时"))
-        r = await svc.generate_and_dispatch(SID, EID)
+        r = await svc.generate_and_dispatch(SID)
         assert r.startswith("⚠️") and "方案生成失败" in r
         frame = published[0][1]
         assert frame["type"] == "coa_result" and frame.get("error")
 
     async def test_publish_failure_returns_md_anyway(self, monkeypatch):
         published, updates = _install_service_mocks(monkeypatch, fail_publish=True)
-        r = await svc.generate_and_dispatch(SID, EID)  # 不抛
+        r = await svc.generate_and_dispatch(SID)  # 不抛
         assert r == COA_MD
-        assert updates == [(SID, EID, COA_MD)]  # 回填先于 publish，不受影响
+        assert updates == [(SID, COA_MD)]  # 回填先于 publish，不受影响
 
     async def test_db_failure_degrades(self, monkeypatch):
         published, _ = _install_service_mocks(monkeypatch, card=RuntimeError("mysql down"))
-        r = await svc.generate_and_dispatch(SID, EID)
+        r = await svc.generate_and_dispatch(SID)
         assert r.startswith("⚠️") and published[0][1].get("error")
 
     async def test_concurrent_second_request_returns_inflight(self, monkeypatch):
@@ -273,10 +336,10 @@ class TestGenerateAndDispatch:
             return COA_MD
 
         published, _ = _install_service_mocks(monkeypatch, invoke=slow_invoke)
-        t1 = asyncio.create_task(svc.generate_and_dispatch(SID, EID))
+        t1 = asyncio.create_task(svc.generate_and_dispatch(SID))
         await asyncio.wait_for(started.wait(), timeout=2)
         # 生成中重复请求 → 直返「生成中」，不重复调算子/LLM
-        r2 = await svc.generate_and_dispatch(SID, EID)
+        r2 = await svc.generate_and_dispatch(SID)
         assert "生成中" in r2 and r2.startswith("⚠️") is False
         release.set()
         r1 = await asyncio.wait_for(t1, timeout=2)
@@ -289,7 +352,7 @@ class TestGenerateAndDispatch:
 
 class TestRouteToCoa:
     async def test_success_wraps_result(self, monkeypatch):
-        async def fake_dispatch(sid, eid):
+        async def fake_dispatch(sid, suggestion="", constraints=""):
             assert sid == SID
             return COA_MD
 
@@ -297,8 +360,24 @@ class TestRouteToCoa:
         out = await tools_mod.route_to_coa.ainvoke({"situation_id": SID})
         assert out.startswith(f"[处置方案已生成 · 态势 {SID}]") and COA_MD in out
 
+    async def test_suggestion_and_constraints_passed_through(self, monkeypatch):
+        """值班员口头指令/约束经 suggestion/constraints 参数透传到 service。"""
+        calls = []
+
+        async def fake_dispatch(sid, suggestion="", constraints=""):
+            calls.append((sid, suggestion, constraints))
+            return COA_MD
+
+        monkeypatch.setattr(svc, "generate_and_dispatch", fake_dispatch)
+        sug, cons = "派艇前出查证，保持 500 米安全距离", "夜间不开探照灯"
+        out = await tools_mod.route_to_coa.ainvoke(
+            {"situation_id": SID, "suggestion": sug, "constraints": cons}
+        )
+        assert calls == [(SID, sug, cons)]
+        assert out.startswith(f"[处置方案已生成 · 态势 {SID}]")
+
     async def test_warning_passthrough(self, monkeypatch):
-        async def fake_dispatch(sid, eid):
+        async def fake_dispatch(sid, suggestion="", constraints=""):
             return f"⚠️ 态势 {sid} 不存在或已过期"
 
         monkeypatch.setattr(svc, "generate_and_dispatch", fake_dispatch)
@@ -306,9 +385,72 @@ class TestRouteToCoa:
         assert out.startswith("⚠️") and "[处置方案已生成" not in out
 
     async def test_service_crash_returns_warning(self, monkeypatch):
-        async def boom(sid, eid):
+        async def boom(sid, suggestion="", constraints=""):
             raise RuntimeError("意外崩溃")
 
         monkeypatch.setattr(svc, "generate_and_dispatch", boom)
         out = await tools_mod.route_to_coa.ainvoke({"situation_id": SID})
         assert out.startswith("⚠️")
+
+
+# ============ 态势 id 取号（1~999 循环）+ save_card upsert ============
+
+
+class TestSituationIdAndUpsert:
+    """repository 取号 wrap 与 upsert 语句契约（mock session，不触 MySQL）。"""
+
+    @staticmethod
+    def _mock_scalar(monkeypatch, max_num):
+        from app.situation import repository as repo
+
+        class _FakeSession:
+            async def scalar(self, stmt):
+                return max_num
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *a):
+                return False
+
+        monkeypatch.setattr(repo, "async_session_factory", lambda: _FakeSession())
+        return repo
+
+    async def test_first_id_is_1(self, monkeypatch):
+        repo = self._mock_scalar(monkeypatch, None)   # 空表
+        assert await repo.new_situation_id() == "1"
+
+    async def test_increment(self, monkeypatch):
+        repo = self._mock_scalar(monkeypatch, 42)
+        assert await repo.new_situation_id() == "43"
+
+    async def test_wrap_999_to_1(self, monkeypatch):
+        # 号池满 → wrap 回 1（配合 upsert 顶替最旧槽位）
+        repo = self._mock_scalar(monkeypatch, 999)
+        assert await repo.new_situation_id() == "1"
+
+    async def test_save_card_upsert_clears_coa(self, monkeypatch):
+        """upsert 语句：ON DUPLICATE KEY UPDATE 覆盖业务字段并置空 coa_md。"""
+        from sqlalchemy.dialects import mysql
+
+        from app.situation import repository as repo
+
+        captured = {}
+
+        class _FakeSession:
+            async def execute(self, stmt):
+                captured["compiled"] = stmt.compile(dialect=mysql.dialect())
+            async def commit(self):
+                pass
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *a):
+                return False
+
+        monkeypatch.setattr(repo, "async_session_factory", lambda: _FakeSession())
+        await repo.save_card(dict(CARD, headline="顶替卡"))
+        compiled = captured["compiled"]
+        sql = str(compiled)
+        assert "ON DUPLICATE KEY UPDATE" in sql
+        # 槽位顶替必须清空旧方案（NULL 走绑定参数，查 params 而非字面量）
+        assert compiled.params["coa_md"] is None
+        assert compiled.params["coa_generated_at"] is None
+        assert compiled.params["headline"] == "顶替卡"  # 业务字段来自新卡

@@ -162,6 +162,7 @@ def _target_events(cur: TargetSnapshot, prev: Optional[dict]) -> list[tuple[str,
     # 目标首次出现
     if prev is None:
         # 首见目标：无基线不作突变判定，红线标签例外——越界就是事件
+        # 此处需要加上首见目标是黑目标的处理逻辑
         red = cur_tags & _ZONE_RED_TAGS
         warn = cur_tags & _ZONE_WARN_TAGS
         if red:

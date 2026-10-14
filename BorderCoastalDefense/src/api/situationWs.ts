@@ -7,16 +7,18 @@
 // 保活：服务端 15s 下行 {"type":"ping"}；前端 30s 上行 ping（部分代理对
 // 上行空闲断连更敏感），服务端 receive 循环读取后丢弃。
 //
-// 业务上行：sendCoaRequest(situationId)——P0 卡「处置方案」按钮确认下发后
-// 激活后端方案生成智能体（结果经 coa_result 帧回流 onCoaResult）。
+// 业务上行：sendCoaRequest(situationId, suggestion, constraints)——确认对话框
+// 下发后激活后端方案生成智能体（结果经 coa_result 帧回流 onCoaResult）。
+// suggestion 为值班员人工填入的处置指令、constraints 为人工处置约束（均可
+// 编辑、可留空），空串也带字段——协议保持单一形态。
 import type { CoaResult, SituationCard } from '../store/situation'
 
 export type WsPhase = 'connecting' | 'open' | 'reconnecting'
 
 export interface SituationStreamHandle {
   close(): void
-  /** 上行方案生成请求；WS 未连接返 false（caller 提示重试） */
-  sendCoaRequest(situationId: string): boolean
+  /** 上行方案生成请求（suggestion/constraints 可留空）；WS 未连接返 false（caller 提示重试） */
+  sendCoaRequest(situationId: string, suggestion?: string, constraints?: string): boolean
 }
 
 const RECONNECT_DELAY_MS = 5_000
@@ -115,9 +117,14 @@ export function connectSituationStream(
         ws = null
       }
     },
-    sendCoaRequest(situationId: string): boolean {
+    sendCoaRequest(situationId: string, suggestion = '', constraints = ''): boolean {
       if (!ws || ws.readyState !== WebSocket.OPEN) return false
-      ws.send(JSON.stringify({ type: 'coa_request', situation_id: situationId }))
+      ws.send(JSON.stringify({
+        type: 'coa_request',
+        situation_id: situationId,
+        suggestion,
+        constraints,
+      }))
       return true
     },
   }

@@ -9,6 +9,12 @@
   锁操作全部 Lua 原子 acquire-or-keep：锁归我 → 续期；不归 → NX 抢。
   看门狗/异常重建不释放锁（仅任务真正退出释放），单实例重建后无缝保
   active，多实例无「释放→重抢」惊群窗口
+- **锁维护在收包循环内周期执行**（_maintain_worker_lock，10s）：active 续期，
+  锁易主立即降级 passive；passive 周期重试抢锁，持有者崩溃后最坏
+  TTL(30s)+周期(10s) 内接管。不能只在订阅循环建立时判定一次——1Hz 业务
+  持续有消息，看门狗永不触发、循环永不重建，passive 会永远 passive、
+  易主的 active 会与新的 active 并存双跑（Windows 强杀 worker 锁释放
+  不执行时必现，症状：研判链死、重启恢复）
 - 每包：JSON 解析（坏包 WARN 丢弃）→ track_registry 入队 → maybe_activate
 """
 
@@ -73,16 +79,31 @@ async def _acquire_worker_lock() -> bool:
         return True
 
 
-async def _refresh_worker_lock() -> None:
-    """周期续期（同 acquire-or-keep 脚本）：锁已易主时不覆盖、只告警。"""
+async def _maintain_worker_lock(active: bool) -> bool:
+    """收包循环内周期锁维护（10s），返回最新 active 状态。
+
+    - active + 锁仍归我 → 续期保活
+    - active + 锁易主   → 立即降级 passive（防与新持有者双 active 双跑研判）
+    - passive + 抢到锁 → 升级 active（持有者崩溃/退出的接管路径——不能只
+      靠订阅循环重建，1Hz 持续消息下看门狗永不触发、循环永不重建）
+    - Redis 异常        → 维持现状（抖动不误降级 active，订阅循环自会重连）
+    """
     try:
         ok = await str_redis_client.eval(
             _ACQUIRE_OR_KEEP_LUA, 1, _LOCK_KEY, _WORKER_ID, _LOCK_TTL_SEC
         )
-        if not ok:
-            logger.warning("[tracks-subscriber] worker 锁已易主，本轮维持 active，下轮重建时降级 passive")
     except Exception:
-        logger.warning("[tracks-subscriber] worker 锁续期失败", exc_info=True)
+        logger.warning(
+            "[tracks-subscriber] worker 锁维护失败（维持 active=%s）", active, exc_info=True
+        )
+        return active
+    if active and not ok:
+        logger.warning("[tracks-subscriber] worker 锁已易主，降级 passive（只入队不激活）")
+        return False
+    if not active and ok:
+        logger.info("[tracks-subscriber] 抢到 worker 锁，升级 active（恢复研判激活）")
+        return True
+    return active
 
 
 async def _release_worker_lock() -> None:
@@ -129,7 +150,7 @@ async def _subscribe_loop() -> None:
     )
     # time.monotonic() 拿到的是单调时钟的当前读数，返回一个 float，单位是秒。
     last_msg_ts = time.monotonic()
-    last_lock_refresh = time.monotonic()
+    last_lock_maintain = time.monotonic()
     try:
         while True:
             # ignore_subscribe_messages=True 的作用是：忽略 Redis Pub/Sub 的订阅/取消订阅确认消息，只返回真正的业务消息。
@@ -147,9 +168,10 @@ async def _subscribe_loop() -> None:
                     "[tracks-subscriber] %.0fs 无消息，看门狗重建连接", _WATCHDOG_SEC
                 )
                 return
-            if active and now - last_lock_refresh > _LOCK_REFRESH_SEC:
-                await _refresh_worker_lock()
-                last_lock_refresh = now
+            # 锁维护对 active 与 passive 一视同仁（升降级路径见 _maintain_worker_lock）
+            if now - last_lock_maintain > _LOCK_REFRESH_SEC:
+                active = await _maintain_worker_lock(active)
+                last_lock_maintain = now
     finally:
         # 只关连接不释放锁：看门狗/异常重建后下一轮 acquire-or-keep 无缝续期保
         # active——若在此释放，sleep(1s) 重抢的窗口会被同相位重建的邻居插队，
