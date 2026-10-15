@@ -17,18 +17,29 @@ from app.agent.tool.maritime import refresh_maritime_assessment
 pytestmark = pytest.mark.no_db_reset
 
 _MATRIX = {
-    "T-17": {"flag": "black", "intent": "抵近敏感目标", "confidence": 0.86,
-             "threat_score": 82, "threat_level": "high",
-             "anomaly_tags": ["geo_violation"], "status": "ok"},
-    "T-09": {"flag": "white", "intent": "常规巡逻", "confidence": 0.9,
-             "threat_score": 20, "threat_level": "low", "anomaly_tags": [], "status": "ok"},
+    "T-17": {"target_id": "T-17", "name": "不明导弹快艇", "type": "missile_boat",
+             "iff": "hostile", "intent_label": "攻击突防", "primary_intent": "attack",
+             "confidence": 0.86, "ambiguous": False,
+             "threat_index": 0.82, "threat_level": "severe", "threat_level_label": "严重",
+             "zone": "核心禁区", "maneuver": "直线突防", "cpa": 2.0, "tcpa": 120.0,
+             "status": "ok"},
+    "T-09": {"target_id": "T-09", "name": "海巡巡逻艇", "type": "patrol",
+             "iff": "friendly", "intent_label": "例行巡逻", "primary_intent": "benign",
+             "confidence": 0.9, "ambiguous": False,
+             "threat_index": 0.20, "threat_level": "low", "threat_level_label": "低",
+             "zone": "外围警戒带", "maneuver": "平行巡航", "cpa": 8.0, "tcpa": 600.0,
+             "status": "ok"},
 }
-_SYNTHESIS = {"global_index": 60, "summary": "T-17 高危", "focus_order": ["T-17", "T-09"]}
+_SYNTHESIS = {
+    "global_threat_level": "severe", "global_level_label": "严重",
+    "main_attack_text": "东侧不明快艇高速抵近指挥中心",
+    "priority_order": ["T-17", "T-09"],
+}
 
 _CARD_JSON = (
     '{"headline": "T-17 越核心禁区，威胁升至高危", '
     '"synthesis_text": "全域指数抬升，T-17 连续抵近。", '
-    '"reason_polish": "威胁升级并越线"}'
+    '"priority": "P0", "reason": "威胁升级并越线"}'
 )
 
 
@@ -66,11 +77,22 @@ def _reset():
 class TestAnalysisCardTextSchema:
     def test_empty_headline_rejected(self):
         with pytest.raises(ValidationError):
-            AnalysisCardText(headline="", synthesis_text="x", reason_polish="y")
+            AnalysisCardText(headline="", synthesis_text="x",
+                             priority="P1", reason="y")
+
+    def test_bad_priority_rejected(self):
+        # 非法分级（pydantic Literal 拒绝 → 整包降级走规则兜底）
+        with pytest.raises(ValidationError):
+            AnalysisCardText(headline="h", synthesis_text="s",
+                             priority="P9", reason="r")
+        with pytest.raises(ValidationError):
+            AnalysisCardText(headline="h", synthesis_text="s", reason="r")  # 缺 priority
 
     def test_valid_model_dump(self):
-        obj = AnalysisCardText(headline="h", synthesis_text="s", reason_polish="r")
-        assert set(obj.model_dump()) == {"headline", "synthesis_text", "reason_polish"}
+        obj = AnalysisCardText(headline="h", synthesis_text="s",
+                               priority="P2", reason="r")
+        assert set(obj.model_dump()) == {"headline", "synthesis_text",
+                                         "priority", "reason"}
 
 
 # ============ prompt 契约隔离 ============
@@ -82,7 +104,9 @@ class TestPromptIsolation:
         # 严格 JSON 契约 + schema 由 AnalysisCardText 生成（单一真相源）
         assert "严格 JSON" in p and "只输出 JSON" in p
         assert '"headline"' in p and "minLength" in p
-        assert "synthesis_text" in p and "reason_polish" in p
+        assert "synthesis_text" in p and "reason" in p and "priority" in p
+        # 分级职责段：P0/P1/P2 判定准则 + 历史态势记忆视角
+        assert "分级职责" in p and "P0" in p and "P2" in p
 
     def test_consult_prompt_is_natural_language(self):
         p = ana.MARITIME_CONSULT_SYSTEM_PROMPT
@@ -159,9 +183,11 @@ class TestParseCardText:
         assert ana._parse_card_text('[1,2]') is None
 
     def test_schema_violation_returns_none(self):
-        # JSON 合法但违反 schema（空 headline）→ pydantic 拒绝 → 降级
+        # JSON 合法但违反 schema（空 headline / 非法 priority）→ pydantic 拒绝 → 降级
         assert ana._parse_card_text(
-            '{"headline": "", "synthesis_text": "x", "reason_polish": "y"}') is None
+            '{"headline": "", "synthesis_text": "x", "priority": "P1", "reason": "y"}') is None
+        assert ana._parse_card_text(
+            '{"headline": "h", "synthesis_text": "x", "priority": "P9", "reason": "y"}') is None
         assert ana._parse_card_text('{"synthesis_text": "x"}') is None
 
 
@@ -176,9 +202,10 @@ class TestAinvoke:
             return agent
 
         monkeypatch.setattr(ana, "get_maritime_analysis_agent", fake_get)
-        r = await ana.ainvoke_maritime_agent(_MATRIX, _SYNTHESIS, "P0", "威胁升级")
+        r = await ana.ainvoke_maritime_agent(_MATRIX, _SYNTHESIS)
         assert r is not None
         assert r["headline"].startswith("T-17")
+        assert r["priority"] == "P0" and r["reason"] == "威胁升级并越线"
         assert "analysis_md" in r and "T-17" in r["analysis_md"]
         # config 带 thread + tenant 三元组（后台 task contextvar 为空的补偿）
         cfg = agent.config_seen["configurable"]
@@ -190,7 +217,7 @@ class TestAinvoke:
             raise RuntimeError("构建失败")
 
         monkeypatch.setattr(ana, "get_maritime_analysis_agent", boom)
-        assert await ana.ainvoke_maritime_agent(_MATRIX, _SYNTHESIS, "P2", "心跳") is None
+        assert await ana.ainvoke_maritime_agent(_MATRIX, _SYNTHESIS) is None
 
     async def test_bad_output_degrades_to_none(self, monkeypatch):
         agent = FakeAgent(reply_text="随便聊聊")  # 非 JSON 文本
@@ -199,16 +226,16 @@ class TestAinvoke:
             return agent
 
         monkeypatch.setattr(ana, "get_maritime_analysis_agent", fake_get)
-        assert await ana.ainvoke_maritime_agent(_MATRIX, _SYNTHESIS, "P2", "心跳") is None
+        assert await ana.ainvoke_maritime_agent(_MATRIX, _SYNTHESIS) is None
 
     async def test_schema_violating_output_degrades_to_none(self, monkeypatch):
-        agent = FakeAgent(reply_text='{"headline": "", "synthesis_text": "x", "reason_polish": "y"}')
+        agent = FakeAgent(reply_text='{"headline": "", "synthesis_text": "x", "priority": "P1", "reason": "y"}')
 
         async def fake_get():
             return agent
 
         monkeypatch.setattr(ana, "get_maritime_analysis_agent", fake_get)
-        assert await ana.ainvoke_maritime_agent(_MATRIX, _SYNTHESIS, "P2", "心跳") is None
+        assert await ana.ainvoke_maritime_agent(_MATRIX, _SYNTHESIS) is None
 
 
 # ============ 记忆滑窗（按完整轮，含工具轮） ============

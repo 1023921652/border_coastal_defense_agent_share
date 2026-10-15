@@ -96,19 +96,19 @@ SDK 内部存在模块级共享单例（axios 实例、auth-context 注册表、
 
 本页既是智能助手宿主，也是**指控平台模拟器 + 态势大屏**（与 backend `app/agent/tracks|subagent/maritime` 链路对齐）。入口：主页「AI 协同作战」控制条 →「启动协同模拟」。
 
-**链路**：剧本状态机（`src/api/tracks.ts`，1s/次 POST `/api/v3/tracks/publish`，token 每秒现取 `silentAuth.currentToken`）→ backend 时间窗 Registry → 海防研判 StateGraph（意图/威胁/综合三算子真实 LLM）→ 推送门禁（Differential Gate：90% 平庸增量静默）→ WS `/api/v3/situation/stream`（`src/api/situationWs.ts`，30s 上行 ping / 断线 5s 重连）→ store（`src/store/situation.ts` 模块级 reactive 单例）三通道渲染：
+**链路**：剧本状态机（`src/api/tracks.ts`，1s/次 POST `/api/v3/tracks/publish`，payload 为 `UpstreamEventStream`——`{batch_timestamp, targets:[{timestamp,target_id,name,type,iff,rcs,position,motion,domain}]}`，**剧本只推原始航迹、无预打标签**（几何判定全在 operator），token 每秒现取 `silentAuth.currentToken`）→ backend 时间窗 Registry → 海防研判 StateGraph（30s 定时节拍、近端有推送才跑；Send 并行直调 operator :8005 确定性规则算子——D-S 证据融合意图 / C1-C4 加权威胁（threat_index 0-1）/ 态势综合）→ 海防智能体 LLM 产文案并判 P0/P1/P2 → **每轮必推卡** → WS `/api/v3/situation/stream`（`src/api/situationWs.ts`，30s 上行 ping / 断线 5s 重连）→ store（`src/store/situation.ts` 模块级 reactive 单例）三通道渲染：
 
 | 通道 | 触发 | 渲染 |
 |---|---|---|
-| **P0** 中央警报卡 | 等级跳变/越核心禁区/名单突变（施密特迟滞+持久性滤波） | 页面中央**半屏大卡**（`min(50vw,1100px)` 宽、远距可读大字号、目标数据 8 列表格，`CardTargetTable.vue`）+ **全屏红色氛围光**（`bcd-alarm-glow`，z-index 89 与卡同频脉冲、不拦截交互）+ **人工关闭**，卡头显示态势 id，`处置方案`/`关闭` 按钮 + ElNotification |
-| **P1** 研判看板 | 意图突变/一般越线/运动突变（≥5s 限频） | **黄色提示卡（10s 自动隐藏，无按钮）** + `AlertTimeline` 增量流水（每条右侧带处置方案按钮：生成/生成中/显示/重新生成四态） |
+| **P0** 中央警报卡 | 海防智能体分级 P0（准则：越核心禁区/hostile 且威胁指数 ≥0.75/攻击突防意图；智能体失败时规则兜底同阈值） | 页面中央**半屏大卡**（`min(50vw,1100px)` 宽、远距可读大字号、目标数据 8 列表格，`CardTargetTable.vue`）+ **全屏红色氛围光**（`bcd-alarm-glow`，z-index 89 与卡同频脉冲、不拦截交互）+ **人工关闭**，卡头显示态势 id，`处置方案`/`关闭` 按钮 + ElNotification |
+| **P1** 研判看板 | 海防智能体分级 P1（威胁指数 ≥0.60/机动突变/TCPA<300s 紧迫抵近） | **黄色提示卡（10s 自动隐藏，无按钮）** + `AlertTimeline` 增量流水（每条右侧带处置方案按钮：生成/生成中/显示/重新生成四态） |
 | **P2** 静默刷新 | 30s 心跳保底 | `TargetTable` / `SituationMap` 数据面刷新（值班员点击才展开） |
 
-**P0 处置方案链路**：每张研判卡片带态势 id（**1~999 纯数字**，backend `situation_cards` 表落库，号池满 999 循环复用最旧槽位）。生成入口两处：P0 卡「处置方案」按钮、研判流水条目「生成处置方案」按钮（P0/P1 通用）——均弹**加宽确认对话框**（640px），内含两个可编辑输入：**处置建议 textarea**（预填系统研判建议——综合研判/高危目标/降级提示——作为初值，值班员增删改形成人工指令，≤500 字、可留空：空则按态势数据直接生成）与**处置约束 textarea**（预填军事规范文案+归档条，≤300 字、同样可编辑）→「确认下发」经 WS 上行 `coa_request`（含 `suggestion`/`constraints` 字段，后端防御性截断 500/300 字）→ backend 方案生成智能体（subagent `coa_agent`，「值班员处置指令」段注入 prompt 须采纳体现、「值班员处置约束」段必须严格遵守 + 凭历次方案记忆 + operator `coa-card` 规则算子）→ 方案经 WS 下行 `coa_result` 帧 → 蓝色**处置方案卡**（P0 卡下方同屏共显，含关联态势回显——数据由后端从 MySQL 组装，目标以 compact 表格展示）+ 回填库中同一态势记录；流水条目按钮转为「显示处置方案」（本次会话内可随时回看，数据缓存在前端 store）。对话入口同样可用：助手面板输入「给态势 \<id\> 生成处置方案」（主控 J 段路由，口头指令如「派艇前出查证，保持安全距离」经 `suggestion`、口头约束如「夜间不开探照灯」经 `constraints` 参数透传注入智能体）。
+**P0 处置方案链路**：每张研判卡片带态势 id（**1~999 纯数字**，backend `situation_cards` 表落库，号池满 999 循环复用最旧槽位）。生成入口两处：P0 卡「处置方案」按钮、研判流水条目「生成处置方案」按钮（P0/P1 通用）——均弹**加宽确认对话框**（640px），内含两个可编辑输入：**处置建议 textarea**（预填系统研判建议——综合研判/高危目标/降级提示——作为初值，值班员增删改形成人工指令，≤500 字、可留空：空则按态势数据直接生成）与**处置约束 textarea**（预填军事规范文案+归档条，≤300 字、同样可编辑）→「确认下发」经 WS 上行 `coa_request`（含 `suggestion`/`constraints` 字段，后端防御性截断 500/300 字）→ backend 方案生成智能体（subagent `coa_agent`，两段式：operator `plan_generation` 规则算子产**四段底稿**（态势综述/逐目标策略与梯次分配/统一步调时间线/资源占用与审计）→ LLM 凭历次方案记忆按「值班员处置指令」段采纳体现、「值班员处置约束」段严格遵守润色定稿，禁止编造底稿之外的梯次或弹药数据）→ 方案经 WS 下行 `coa_result` 帧 → 蓝色**处置方案卡**（P0 卡下方同屏共显，含关联态势回显——数据由后端从 MySQL 组装，目标以 compact 表格展示）+ 回填库中同一态势记录；流水条目按钮转为「显示处置方案」（本次会话内可随时回看，数据缓存在前端 store）。对话入口同样可用：助手面板输入「给态势 \<id\> 生成处置方案」（主控 J 段路由，口头指令如「派艇前出查证，保持安全距离」经 `suggestion`、口头约束如「夜间不开探照灯」经 `constraints` 参数透传注入智能体）。
 
-剧本：T-09 白名单巡逻（背景）／T-17 主线（40s 名单 unknown→black + 加速 → 55s 转向 → 70s 越核心禁区，触发 P0 三连）／T-21 关AIS静默→恢复（P1）。页面隐藏时剧本暂停（不推进 tick，防后端时间窗空洞）。
+剧本（笛卡尔坐标，原点 = 指挥所 (121.62, 31.20)，x 东 y 北 km；speed m/s、1 kn=0.5144）：T-09 我方海巡巡逻艇（背景，8kn 巡逻）／T-17 主线（导弹快艇自 (9.5,-5) 航向 300°，**t≥40s 切 hostile + 40kn 高速突防**，约 75s 后突入 r10km 核心禁区，触发 P0）／T-21 渔船（30~45s RCS 降至 0.05 静默期，其余 0.8，P1 观察）。页面隐藏时剧本暂停（不推进 tick，防后端时间窗空洞）。
 
-**运维注意**：后端研判一轮 30-120s（三层算子真实 LLM），首卡在启动模拟后约 1-2 分钟；研判矩阵同时进入主控记忆（thread `supervisor-auto`），可在助手面板直接追问「刚才 T-17 什么情况」；处置方案生成一轮约 10-60s（智能体 LLM + 规则算子）。
+**运维注意**：后端研判 30s 一拍（operator 算子毫秒级确定性 + 每拍一轮海防智能体 LLM 约 12s），首卡在启动模拟后约 30-60s；研判矩阵同时进入主控记忆（thread `supervisor-auto`），可在助手面板直接追问「刚才 T-17 什么情况」；处置方案生成一轮约 10-60s（plan_generation 底稿 + 智能体 LLM 润色）。
 
 ## 已知限制（演示级，未修补）
 

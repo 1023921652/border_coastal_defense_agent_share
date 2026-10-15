@@ -1,14 +1,13 @@
-"""四算子实现：intent / threat / synthesis 为确定性规则算子，coa 为规则模板。"""
+"""四算子实现：意图研判 / 威胁评估 / 态势生成（确定性规则）+ 防御筹划（知识图谱梯次）。"""
 
-from app.operators.coa import build_coa, build_coa_card
 from app.operators.intent import assess_intent
-from app.operators.synthesis import synthesize_situation
-from app.operators.threat import assess_threat
+from app.operators.plan import plan_generation
+from app.operators.synthesis import assess_situation
+from app.operators.threat import evaluate_threat
 
 __all__ = [
     "assess_intent",
-    "assess_threat",
-    "synthesize_situation",
-    "build_coa",
-    "build_coa_card",
+    "evaluate_threat",
+    "assess_situation",
+    "plan_generation",
 ]

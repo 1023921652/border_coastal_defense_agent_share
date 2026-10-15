@@ -27,7 +27,7 @@ import asyncio
 import json
 import logging
 import re
-from typing import Any
+from typing import Any, Literal
 
 from langchain.agents import create_agent
 from langchain_core.messages import HumanMessage, RemoveMessage
@@ -67,8 +67,12 @@ class AnalysisCardText(BaseModel):
     synthesis_text: str = Field(
         description="80字内全域态势综合分析，结合历史演变趋势"
     )
-    reason_polish: str = Field(
-        description="对本轮触发原因的值班员可读改写（一句话）"
+    priority: Literal["P0", "P1", "P2"] = Field(
+        description="本轮态势分级：P0=重大威胁须立即处置；P1=一般异常须关注；"
+                    "P2=常态巡拭（静默，只进流水）",
+    )
+    reason: str = Field(
+        description="分级依据（一句话，值班员可读）：命中了什么条件/相对历史态势有何变化",
     )
 
 
@@ -80,16 +84,21 @@ def _analysis_schema_json() -> str:
 
 MARITIME_ANALYSIS_SYSTEM_PROMPT = f"""你是边海防指控平台的海防智能体（态势分析员），常驻值守，逐轮接收多目标研判矩阵。
 
-职责：结合历史研判记录（你的对话记忆），对当轮态势做最终分析，产出本轮研判卡片的文案层。
+职责：结合历史研判记录（你的对话记忆），对当轮态势做最终分析，产出本轮研判卡片的文案层与 P0/P1/P2 分级。
 
-记忆使用：你的历史消息是历轮研判记录与值班员咨询问答——重点关注目标意图/威胁的演变趋势（如"T-17 连续三轮威胁攀升"）、重复事件（如"同一目标反复越界"），在分析中体现跨轮视角；记忆里没有的不要臆测。
+记忆使用：你的历史消息是历轮研判记录与值班员咨询问答——重点关注目标意图/威胁的演变趋势（如"T-17 连续三轮威胁攀升"）、重复事件（如"同一目标反复越界"），在分析与分级中体现跨轮视角；记忆里没有的不要臆测。
 
-输出契约（严格 JSON，恰好三个字段，字段规范见下述 schema，无其它任何内容）：
+分级职责（输出 priority 与 reason 字段）——结合当轮矩阵与历史推送态势综合判定：
+- P0（重大威胁，立即打扰值班员）：越核心禁区（zone 命中禁区）、敌方（hostile）目标威胁指数 ≥0.75（严重档）、高危意图（攻击突防），或相对历史态势的重大突变
+- P1（一般异常，须关注）：威胁指数 ≥0.60（重要档）、机动突变（直线突防/多次急转/加速机动）、TCPA <300s 紧迫抵近要地，或相对历史态势的一般变化
+- P2（常态巡拭，静默只进流水）：无异常或与历史态势持平的常规活动
+
+输出契约（严格 JSON，恰好四个字段，字段规范见下述 schema，无其它任何内容）：
 {_analysis_schema_json()}
 
 铁律：
 - score/level/position 等数据字段由系统确定性生成，禁止编造或修改
-- 研判降级的目标（结论不可信）不作为分析重点
+- 研判降级的目标（结论不可信）不作为分析重点、不参与分级依据
 - 只输出 JSON 本身，禁止 markdown 围栏、前缀、解释"""
 
 MARITIME_CONSULT_SYSTEM_PROMPT = """你是边海防指控平台的海防智能体（值班咨询员），为值班员解答海防态势相关问题。
@@ -214,13 +223,15 @@ def _agent_config() -> dict:
 def _matrix_lines(matrix: dict) -> str:
     lines = []
     # sorted是从小到大排序
-    for tid, m in sorted(matrix.items(), key=lambda kv: -kv[1].get("threat_score", 0))[:_MATRIX_MAX_LINES]:
+    for tid, m in sorted(matrix.items(), key=lambda kv: -kv[1].get("threat_index", 0.0))[:_MATRIX_MAX_LINES]:
         status = "" if m.get("status") == "ok" else "（研判降级）"
-        tags = ",".join(m.get("anomaly_tags") or []) or "-"
+        amb = "（意图待定）" if m.get("ambiguous") else ""
         lines.append(
-            f"- {tid}（{m.get('flag', 'unknown')}）：{m.get('intent', '未知')}"
-            f"（置信 {float(m.get('confidence') or 0):.2f}）/ 威胁 {m.get('threat_score', 0)}"
-            f"（{m.get('threat_level')}）anomaly=[{tags}]{status}"
+            f"- {tid}（{m.get('iff', 'unknown')}）{m.get('name')}："
+            f"{m.get('intent_label')}{amb}（置信 {float(m.get('confidence') or 0):.2f}）/ "
+            f"威胁指数 {m.get('threat_index', 0.0):.2f}（{m.get('threat_level_label')}）/ "
+            f"@{m.get('zone')} {m.get('maneuver')} CPA {m.get('cpa', 0.0):.1f}km "
+            f"TCPA {m.get('tcpa', 0.0):.0f}s{status}"
         )
     hidden = len(matrix) - min(len(matrix), _MATRIX_MAX_LINES)
     if hidden > 0:
@@ -235,8 +246,8 @@ def _build_analysis_md(parsed: dict, matrix: dict, synthesis: dict) -> str:
         "",
         parsed.get("synthesis_text", ""),
         "",
-        f"全局指数 {synthesis.get('global_index', 0)}/100，关注顺序："
-        + " > ".join(synthesis.get("focus_order") or []),
+        f"全局威胁等级「{synthesis.get('global_level_label', '低')}」，"
+        f"处置顺序：" + " > ".join(synthesis.get("priority_order") or []),
         "",
         "目标研判矩阵：",
     ]
@@ -314,20 +325,21 @@ def _parse_card_text(text: str) -> AnalysisCardText | None:
         return None
 
 
-async def ainvoke_maritime_agent(
-    matrix: dict, synthesis: dict, priority: str, reason: str
-) -> dict | None:
-    """当轮分析：矩阵 + 综合算子结果 → {headline, synthesis_text, reason_polish, analysis_md}。
+async def ainvoke_maritime_agent(matrix: dict, synthesis: dict) -> dict | None:
+    """当轮分析：矩阵 + 综合算子结果 →
+    {headline, synthesis_text, priority, reason, analysis_md}。
 
-    任何异常（构建/LLM/超时/结构化失败）→ None（不抛），调用方走模板降级、card 必推。
+    priority/reason 是智能体分级（LLM 凭历史推送态势判定）；调用方须在
+    返回 None 时走规则兜底（classify_priority）。任何异常（构建/LLM/超时/
+    结构化失败）→ None（不抛），card 必推。
     """
     ts = now_bj_aware().strftime("%H:%M:%S")
     user = (
-        f"[当轮研判 {ts}] 触发：{priority}（{reason}）\n"
-        f"综合算子：全局指数 {synthesis.get('global_index', 0)}/100，"
-        f"{synthesis.get('summary', '')}\n"
+        f"[当轮研判 {ts}]\n"
+        f"态势算子：全局威胁等级「{synthesis.get('global_level_label', '低')}」，"
+        f"{synthesis.get('main_attack_text', '')}\n"
         f"目标研判矩阵：\n{_matrix_lines(matrix)}\n"
-        "请输出本轮分析 JSON。"
+        "请结合历史推送态势输出本轮分析 JSON（含分级）。"
     )
     try:
         agent = await get_maritime_analysis_agent()
@@ -340,17 +352,18 @@ async def ainvoke_maritime_agent(
                 timeout=settings.maritime_agent_timeout_sec,
             )
     except Exception:
-        logger.warning("[maritime-agent] 分析降级（模板兜底）", exc_info=True)
+        logger.warning("[maritime-agent] 分析降级（模板兜底+规则分级）", exc_info=True)
         return None
 
     sr = _parse_card_text(_last_ai_text(final))
     if sr is None:
-        logger.warning("[maritime-agent] 输出未过 AnalysisCardText 校验，降级（模板兜底）")
+        logger.warning("[maritime-agent] 输出未过 AnalysisCardText 校验，降级（模板兜底+规则分级）")
         return None
     parsed = {
         "headline": sr.headline.strip()[:60],
         "synthesis_text": sr.synthesis_text.strip(),
-        "reason_polish": sr.reason_polish.strip(),
+        "priority": sr.priority,
+        "reason": sr.reason.strip(),
     }
     parsed["analysis_md"] = _build_analysis_md(parsed, matrix, synthesis)
     return parsed

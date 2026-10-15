@@ -1,5 +1,5 @@
-"""maritime 子图测试：Gate 五条件 / 迟滞 / 持久性 / 置信度门 / 三通道决策
-+ StateGraph Send 并行 / barrier / 单目标降级 / skip 路径。
+"""maritime 子图测试：classify_priority 规则兜底分级 / StateGraph Send 并行 /
+barrier / 单目标降级 / 每轮必推 + 智能体分级路径与模板降级路径。
 
 纯内存单测（算子/publish/LLM 全 mock，不触 MySQL/Redis）——
 pytestmark no_db_reset 跳过 conftest 每测试全表 TRUNCATE。
@@ -11,13 +11,9 @@ import time
 
 import pytest
 
-from app.agent.subagent.maritime import gate as gate_mod
-from app.agent.subagent.maritime.gate import (
-    CONFIDENCE_GATE,
-    GateDecision,
+from app.agent.subagent.maritime.classify import (
     TargetSnapshot,
-    evaluate,
-    reset_gate_state,
+    classify_priority,
 )
 from app.agent.subagent.maritime.state import merge_dicts
 from app.agent.tool._shared.exceptions import OperatorError
@@ -26,21 +22,16 @@ pytestmark = pytest.mark.no_db_reset
 
 
 def _snap(
-    tid="T-1", flag="unknown", intent="正常过境", confidence=0.9,
-    score=30, level="low", tags=None, status="ok",
-) -> TargetSnapshot:
-    return TargetSnapshot(
-        target_id=tid, flag=flag, intent=intent, confidence=confidence,
-        threat_score=score, threat_level=level,
-        anomaly_tags=tags or [], status=status,
-    )
-
-
-@pytest.fixture(autouse=True)
-def _fresh_gate():
-    reset_gate_state()
-    yield
-    reset_gate_state()
+    tid="T-1", iff="unknown", intent_label="正常过境", confidence=0.9,
+    index=0.3, level="low", zone="公海/无管制区", maneuver="常规巡航",
+    tcpa=600.0, status="ok",
+) -> dict:
+    """matrix 元素（TargetSnapshot.vars 形状 dict，对齐 assembly.build_matrix 输出）。"""
+    return vars(TargetSnapshot(
+        target_id=tid, iff=iff, intent_label=intent_label, confidence=confidence,
+        threat_index=index, threat_level=level,
+        zone=zone, maneuver=maneuver, tcpa=tcpa, status=status,
+    ))
 
 
 # ============ merge_dicts reducer ============
@@ -52,154 +43,86 @@ def test_merge_dicts_parallel_writes():
     assert merge_dicts({"a": 1}, None) == {"a": 1}
 
 
-# ============ Gate：首轮与三通道 ============
+# ============ classify_priority：规则兜底分级 ============
 
 
-class TestGateChannels:
-    def test_first_round_forced_p2(self):
-        # 首轮即使高危也强制 P2（防重启警报风暴）
-        d = evaluate({"T-1": _snap(score=90, level="critical", intent="逃逸对抗")})
-        assert d.passed and d.priority == "P2"
+class TestClassifyPriority:
+    def test_core_zone_p0(self):
+        prio, reason = classify_priority({"T-1": _snap(zone="核心禁区")})
+        assert prio == "P0" and "核心禁区" in reason
 
-    def test_p0_escalation_immediate(self):
-        evaluate({"T-1": _snap(score=40, level="medium")})  # 首轮 P2，建基线
-        d = evaluate({"T-1": _snap(score=85, level="critical")})
-        assert d.passed and d.priority == "P0"
-        assert "威胁升级" in d.reason
+    def test_hostile_high_index_p0(self):
+        prio, reason = classify_priority(
+            {"T-1": _snap(iff="hostile", index=0.82, level="severe")}
+        )
+        assert prio == "P0" and "0.82" in reason and "敌" in reason
 
-    def test_p1_rate_limited_then_heartbeat(self, monkeypatch):
-        t = 1_000_000.0
-        monkeypatch.setattr(gate_mod.time, "time", lambda: t)
-        evaluate({"T-1": _snap(score=40, level="medium")})  # 首轮 P2，last_push=t
-        # P1 事件（运动突变）但距上次推送 0s → skip
-        d = evaluate({"T-1": _snap(score=40, level="medium", tags=["speed_surge"])})
-        assert not d.passed
-        # 推进 6s（> P1 限频 5s）→ P1 放行
-        monkeypatch.setattr(gate_mod.time, "time", lambda: t + 6)
-        d = evaluate({"T-1": _snap(score=40, level="medium", tags=["speed_surge"])})
-        assert d.passed and d.priority == "P1"
-        # 推进 10s（无事件、< 30s 心跳）→ skip；推进 31s → P2 心跳
-        monkeypatch.setattr(gate_mod.time, "time", lambda: t + 16)
-        d = evaluate({"T-1": _snap(score=40, level="medium")})
-        assert not d.passed
-        monkeypatch.setattr(gate_mod.time, "time", lambda: t + 47)
-        d = evaluate({"T-1": _snap(score=40, level="medium")})
-        assert d.passed and d.priority == "P2" and "心跳" in d.reason
+    def test_hostile_below_p0_line_not_p0(self):
+        """hostile 但指数未达 0.75 → 不 P0（0.66 落 P1 档）。"""
+        prio, _ = classify_priority(
+            {"T-1": _snap(iff="hostile", index=0.66, level="high")}
+        )
+        assert prio == "P1"
 
+    def test_high_index_p1(self):
+        prio, reason = classify_priority({"T-1": _snap(index=0.66, level="high")})
+        assert prio == "P1" and "0.66" in reason
 
-# ============ Gate：五条件 ============
+    def test_maneuver_warn_p1(self):
+        prio, reason = classify_priority({"T-1": _snap(maneuver="直线突防")})
+        assert prio == "P1" and "突防" in reason
 
+    def test_tcpa_urgent_p1(self):
+        prio, reason = classify_priority({"T-1": _snap(tcpa=120.0)})
+        assert prio == "P1" and "120" in reason
 
-class TestGateConditions:
-    def _baseline(self, **kw):
-        evaluate({"T-1": _snap(**kw)})
+    def test_all_quiet_p2(self):
+        prio, _ = classify_priority({"T-1": _snap(index=0.3, tcpa=600.0)})
+        assert prio == "P2"
 
-    def test_escalation_hysteresis_midband_no_event(self):
-        # 中间带（60~74）：rank 变化但 score 未达 75 → 无升级事件（首轮后推 P2 建基线）
-        self._baseline(score=40, level="medium")
-        d = evaluate({"T-1": _snap(score=70, level="high")})
-        # score 70 < 75：不触发 P0；也无其他条件 → 可能 skip 或心跳
-        assert not (d.passed and d.priority == "P0")
+    def test_p0_wins_over_p1_targets(self):
+        """多目标任一 P0 条件命中 → 整轮 P0。"""
+        matrix = {
+            "T-1": _snap("T-1", index=0.66),                        # 单看 P1
+            "T-2": _snap("T-2", iff="hostile", index=0.82),         # P0
+        }
+        prio, _ = classify_priority(matrix)
+        assert prio == "P0"
 
-    def test_downgrade_needs_stability(self, monkeypatch):
-        t = 1_000_000.0
-        monkeypatch.setattr(gate_mod.time, "time", lambda: t)
-        self._baseline(score=85, level="critical")
-        # 降级但未稳定 5s → 不触发
-        d = evaluate({"T-1": _snap(score=30, level="low")})
-        assert not (d.passed and "威胁降级" in d.reason)
-        # 稳定 5s 后 → P1（基线仍 critical：skip 轮不更新基线）
-        monkeypatch.setattr(gate_mod.time, "time", lambda: t + 6)
-        d = evaluate({"T-1": _snap(score=30, level="low")})
-        assert d.passed and d.priority == "P1" and "威胁降级" in d.reason
-        # 推送后基线更新为 low：同状态再评估不再触发
-        d2 = evaluate({"T-1": _snap(score=30, level="low")})
-        assert not (d2.passed and "威胁降级" in d2.reason)
-
-    def test_intent_change_needs_persistence(self, monkeypatch):
-        t = 1_000_000.0
-        monkeypatch.setattr(gate_mod.time, "time", lambda: t)
-        self._baseline(intent="正常过境")
-        # 新意图第 1、2 帧：持久窗 3/5 未达标 → 不触发
-        d1 = evaluate({"T-1": _snap(intent="侦察嫌疑")})   # 1 次
-        d2 = evaluate({"T-1": _snap(intent="侦察嫌疑")})   # 2 次
-        assert not d1.passed and not d2.passed
-        # 第 3 帧达标 → P1（侦察嫌疑非高危）；推进 6s 越过 P1 限频
-        monkeypatch.setattr(gate_mod.time, "time", lambda: t + 6)
-        d3 = evaluate({"T-1": _snap(intent="侦察嫌疑")})   # 3 次 → 触发
-        assert d3.passed and d3.priority == "P1" and "意图突变" in d3.reason
-
-    def test_intent_high_risk_is_p0(self):
-        self._baseline(intent="正常过境")
-        for _ in range(2):
-            evaluate({"T-1": _snap(intent="抵近敏感目标")})
-        d = evaluate({"T-1": _snap(intent="抵近敏感目标")})
-        assert d.passed and d.priority == "P0" and "意图突变" in d.reason
-
-    def test_low_confidence_intent_gated(self):
-        self._baseline(intent="正常过境")
-        for _ in range(3):
-            d = evaluate({"T-1": _snap(
-                intent="抵近敏感目标", confidence=CONFIDENCE_GATE - 0.05
-            )})
-        # 置信度 < 0.7 → 意图事件不触发（持久性达标也不放行）
-        assert not (d.passed and "意图突变" in (d.reason or ""))
-
-    def test_geo_violation_rising_edge_p0(self):
-        # 建基线（无红线，等级不变以隔离条件③）
-        evaluate({"T-NEW": _snap("T-NEW", score=40, level="medium")})   # 首轮 P2
-        d = evaluate({"T-NEW": _snap("T-NEW", tags=["geo_violation"], score=40, level="medium")})
-        assert d.passed and d.priority == "P0" and "geo_violation" in d.reason
-        # 推送后基线已含红线标签：持续越界不重复报（skip，未到心跳）
-        d2 = evaluate({"T-NEW": _snap("T-NEW", tags=["geo_violation"], score=40, level="medium")})
-        assert not d2.passed
-
-    def test_geo_violation_first_seen_new_target(self):
-        # 进程首轮之后新目标带红线首见 → 无基线也直接 P0（例外路径）
-        evaluate({"T-1": _snap()})   # 首轮 P2
-        d = evaluate({"T-NEW": _snap("T-NEW", tags=["geo_violation"], score=80, level="high")})
-        assert d.passed and d.priority == "P0" and "geo_violation" in d.reason
-
-    def test_motion_surge_p1(self, monkeypatch):
-        t = 1_000_000.0
-        monkeypatch.setattr(gate_mod.time, "time", lambda: t)
-        self._baseline(score=40, level="medium")
-        # 推进 6s 越过 P1 限频；speed_surge 上升沿 → P1
-        monkeypatch.setattr(gate_mod.time, "time", lambda: t + 6)
-        d = evaluate({"T-1": _snap(score=40, level="medium", tags=["speed_surge"])})
-        assert d.passed and d.priority == "P1" and "运动突变" in d.reason
-
-    def test_flag_change_to_black_p0(self):
-        self._baseline(flag="unknown", score=40, level="medium")
-        d = evaluate({"T-1": _snap(flag="black", score=40, level="medium")})
-        assert d.passed and "black" in d.reason
-
-    def test_failed_status_no_events(self):
-        self._baseline(score=40, level="medium")
-        # 算子降级目标不触发任何事件（但也不炸）
-        d = evaluate({"T-1": _snap(score=90, level="critical", status="failed")})
-        assert not (d.passed and d.priority == "P0")
+    def test_failed_status_ignored(self):
+        """算子降级目标不参与判定（宁可不升级）。"""
+        matrix = {
+            "T-1": _snap("T-1", index=0.3),
+            "T-BAD": _snap("T-BAD", iff="hostile", index=0.9, zone="核心禁区", status="failed"),
+        }
+        prio, _ = classify_priority(matrix)
+        assert prio == "P2"
 
 
-# ============ StateGraph：Send 并行 / barrier / 降级 / skip ============
+# ============ StateGraph：Send 并行 / barrier / 降级 / 每轮必推 ============
+
+
+def _inc(tid: str, ts: int, x: float = 1.0, iff: str = "unknown"):
+    from app.agent.tracks.schemas import UpstreamTargetIncrement
+    return UpstreamTargetIncrement(
+        target_id=tid, timestamp=ts, name="不明导弹快艇", type="missile_boat",
+        iff=iff, rcs=0.4,
+        position={"x": x, "y": 2.0, "lon": 121.63, "lat": 31.21, "alt": 0.0},
+        motion={"speed": 20.0, "heading": 300.0}, domain="vessel",
+    )
 
 
 class TestMaritimeGraph:
     async def _seed_registry(self, n=3):
-        from datetime import datetime, timedelta, timezone
-        from app.agent.tracks.schemas import TrackPoint
         from app.agent.tracks.window import track_registry
         await track_registry.clear()
-        # ts 取当前时刻——写死历史日期跨天后会被 TTL 窗口清掉（踩过的坑）
-        now_iso = datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds")
-        pts = [
-            TrackPoint(
-                target_id=f"T-{i}", lon=121.5 + i * 0.01, lat=31.2,
-                sog=5.0 + i, cog=90.0, ts=now_iso,
-                flag="black" if i == 0 else "unknown", anomaly_tags=[],
-            )
-            for i in range(n)
-        ]
+        # ts 取当前时刻——写死历史时间跨天后会被 TTL 窗口清掉（踩过的坑）
+        now = int(time.time())
+        pts = []
+        for i in range(n):
+            iff = "hostile" if i == 0 else "unknown"
+            # 每目标 2 点（<2 点会被 prepare 跳过）
+            pts += [_inc(f"T-{i}", now - 1, x=1.0 + i, iff=iff), _inc(f"T-{i}", now, x=1.1 + i, iff=iff)]
         await track_registry.append_batch(pts)
         return track_registry
 
@@ -207,7 +130,8 @@ class TestMaritimeGraph:
                                 agent_result=None):
         """mock 算子 + 海防智能体 + 回写 + publish；返回观测记录。
 
-        agent_result=None 模拟智能体降级（走模板文案）。
+        agent_result=None 模拟智能体降级（模板文案 + 规则兜底分级）。
+        T-0（hostile）威胁指数 0.82 → 兜底 P0；其余目标 0.40 常态。
         """
         from app.agent.subagent.maritime import assembly as asm_mod
         from app.agent.subagent.maritime import graph as graph_mod
@@ -215,29 +139,78 @@ class TestMaritimeGraph:
         obs = {"concurrent": 0, "peak": 0, "threat_intents": [],
                "agent_calls": 0, "writebacks": []}
 
-        async def fake_af_intent(target_id, track_window, context_hint=""):
+        async def fake_af_intent(schema, scenario):
+            tid = schema["id"]
             obs["concurrent"] += 1
             obs["peak"] = max(obs["peak"], obs["concurrent"])
             await asyncio.sleep(delay)
             obs["concurrent"] -= 1
-            if target_id in fail_targets:
-                raise OperatorError(f"{target_id} 算子不可达")
-            return {"intent": "正常过境", "confidence": 0.9, "triggers": [], "reason": "测试"}
+            if tid in fail_targets:
+                raise OperatorError(f"{tid} 算子不可达")
+            return {
+                "tid": tid,
+                "intent": {"primary_intent": "attack", "primary_label": "攻击突防",
+                           "confidence": 0.9, "ambiguous": False},
+                "features_summary": {
+                    "position": [1.0, 2.0], "speed": 20.0, "heading": 300.0,
+                    "zone": "公海/无管制区", "maneuver": "直线突防",
+                    "cpa": 2.0, "tcpa": 600.0, "domain": "surface",
+                },
+            }
 
-        async def fake_af_threat(target_id, track_window, intent_result, zone_relation=""):
+        async def fake_af_threat(schema, scenario, intent_result=None):
+            tid = schema["id"]
             obs["concurrent"] += 1
             obs["peak"] = max(obs["peak"], obs["concurrent"])
             await asyncio.sleep(delay)
             obs["concurrent"] -= 1
-            obs["threat_intents"].append((target_id, intent_result.get("intent")))
-            if target_id in fail_targets:
-                raise OperatorError(f"{target_id} 算子不可达")
-            return {"threat_score": 40, "threat_level": "medium", "factors": [], "reason": "测试"}
+            # barrier 断言：threat 恰好 N 次且拿到完整意图（join 收敛语义）
+            obs["threat_intents"].append((tid, (intent_result or {}).get("primary_label")))
+            if tid in fail_targets:
+                raise OperatorError(f"{tid} 算子不可达")
+            index = 0.82 if tid == "T-0" else 0.40
+            level = "severe" if tid == "T-0" else "low"
+            return {
+                "tid": tid,
+                "name": "不明导弹快艇",
+                "threat": {"threat_index": index, "threat_level": level,
+                           "level_label": "严重" if tid == "T-0" else "低",
+                           "primary_asset": "指挥中心"},
+                "intent": {"primary_intent": "attack", "primary_label": "攻击突防",
+                           "confidence": 0.9, "ambiguous": False},
+                "features_summary": {
+                    "position": [1.0, 2.0], "speed": 20.0, "heading": 300.0,
+                    "zone": "公海/无管制区", "maneuver": "直线突防",
+                    "cpa": 2.0, "tcpa": 600.0, "domain": "surface",
+                },
+            }
 
-        async def fake_af_synthesis(targets):
-            return {"global_index": 30, "summary": "测试简报", "focus_order": [t["target_id"] for t in targets]}
+        async def fake_af_situation(schemas, scenario, intents=None, threats=None):
+            order = sorted(
+                schemas, key=lambda s: -((threats or {}).get(s["id"], {}).get("threat_index", 0.0)
+                                         if isinstance((threats or {}).get(s["id"]), dict) else 0.0)
+            )
+            # threats 映射值是 ThreatResult 整包（含 threat 子 dict）
+            def _idx(s):
+                r = (threats or {}).get(s["id"]) or {}
+                return (r.get("threat") or {}).get("threat_index", 0.0)
 
-        async def fake_ainvoke_maritime_agent(matrix, synthesis, priority, reason):
+            order = sorted(schemas, key=lambda s: -_idx(s))
+            return {
+                "global_threat_level": "severe", "global_level_label": "严重",
+                "main_attack_text": "东侧不明快艇高速抵近", "main_attack_bearing": 90.0,
+                "asset_threats": {"指挥中心": 0.82},
+                "priority_order": [s["id"] for s in order],
+                "alerts": ["【红】T-0 敌性目标抵近指挥中心"],
+                "target_summaries": [
+                    {"tid": s["id"], "name": "不明导弹快艇", "type": "missile_boat",
+                     "type_label": "导弹快艇", "iff": "hostile" if s["id"] == "T-0" else "unknown",
+                     "features_summary": {"position": [1.0, 2.0], "speed": 20.0, "heading": 300.0}}
+                    for s in schemas
+                ],
+            }
+
+        async def fake_ainvoke_maritime_agent(matrix, synthesis):
             obs["agent_calls"] += 1
             return agent_result
 
@@ -259,9 +232,9 @@ class TestMaritimeGraph:
             # 内存取号（真实实现查 MySQL，纯内存单测须隔离）
             return next(sid_counter)
 
-        monkeypatch.setattr(graph_mod, "af_intent", fake_af_intent)
-        monkeypatch.setattr(graph_mod, "af_threat", fake_af_threat)
-        monkeypatch.setattr(graph_mod, "af_synthesis", fake_af_synthesis)
+        monkeypatch.setattr(graph_mod, "af_assess_intent", fake_af_intent)
+        monkeypatch.setattr(graph_mod, "af_evaluate_threat", fake_af_threat)
+        monkeypatch.setattr(graph_mod, "af_assess_situation", fake_af_situation)
         monkeypatch.setattr(graph_mod, "ainvoke_maritime_agent", fake_ainvoke_maritime_agent)
         monkeypatch.setattr(graph_mod, "writeback_to_supervisor", fake_writeback)
         monkeypatch.setattr(asm_mod, "str_redis_client", type("F", (), {"publish": staticmethod(fake_publish)}))
@@ -279,9 +252,9 @@ class TestMaritimeGraph:
         assert result["elapsed"] < 3.0
         # barrier：threat 恰好 N 次（N²=Send 条件出边按实例求值的回归守护）且拿到完整意图
         assert len(obs["threat_intents"]) == 3
-        assert all(intent == "正常过境" for _, intent in obs["threat_intents"])
-        # 首轮 P2 推送（gate 放行）
-        assert result["gate_passed"] and result["priority"] == "P2"
+        assert all(intent == "攻击突防" for _, intent in obs["threat_intents"])
+        # 每轮必推：智能体降级（None）→ 规则兜底分级（T-0 hostile+0.82 → P0）
+        assert result["priority"] == "P0"
         assert result["card"] is not None
         assert published and published[0][0]  # situation_channel
         # 推卡携带态势 id（1~999 纯数字）且 publish/落库同一张卡
@@ -300,15 +273,16 @@ class TestMaritimeGraph:
         assert "T-1" in (result["card"] or {}).get("degraded_targets", [])
         await reg.clear()
 
-    async def test_skip_after_first_round(self, monkeypatch):
+    async def test_every_round_pushes(self, monkeypatch):
+        """每轮必推：相同数据连跑两轮各推一卡、各调一次智能体。"""
         reg = await self._seed_registry(n=2)
         obs, published, _ = self._install_operator_mocks(monkeypatch, delay=0.01)
         from app.agent.subagent.maritime.service import ainvoke_maritime
-        r1 = await ainvoke_maritime()   # 首轮 P2
-        assert r1["gate_passed"]
-        r2 = await ainvoke_maritime()   # 相同数据无变化 → skip
-        assert not r2["gate_passed"] and r2["card"] is None
-        assert len(published) == 1      # 第二轮未推卡
+        r1 = await ainvoke_maritime()
+        r2 = await ainvoke_maritime()
+        assert r1["card"] is not None and r2["card"] is not None
+        assert len(published) == 2
+        assert obs["agent_calls"] == 2
         await reg.clear()
 
     async def test_no_data_raises(self, monkeypatch):
@@ -319,15 +293,16 @@ class TestMaritimeGraph:
         with pytest.raises(MaritimeNoDataError):
             await ainvoke_maritime()
 
-    # ============ analyze_node 节点：海防智能体三态 ============
+    # ============ analyze_node 节点：智能体分级 / 模板降级 ============
 
-    async def test_agent_success_polishes_card(self, monkeypatch):
-        """智能体成功 → card 文案层（headline/synthesis/reason）来自智能体输出。"""
+    async def test_agent_priority_used(self, monkeypatch):
+        """智能体成功 → 分级与文案层来自智能体输出（headline/synthesis/reason/priority）。"""
         reg = await self._seed_registry(n=2)
         agent_out = {
             "headline": "智能体标题：T-0 威胁抬升",
             "synthesis_text": "智能体综合文案",
-            "reason_polish": "智能体润色原因",
+            "priority": "P1",
+            "reason": "智能体分级依据",
             "analysis_md": "**智能体标题：T-0 威胁抬升**\n\n矩阵摘要…",
         }
         obs, published, _ = self._install_operator_mocks(
@@ -336,43 +311,36 @@ class TestMaritimeGraph:
         from app.agent.subagent.maritime.service import ainvoke_maritime
         result = await ainvoke_maritime()
         assert obs["agent_calls"] == 1
+        # 智能体分级覆盖规则兜底（矩阵含 T-0 hostile+0.82，兜底会给 P0，智能体判 P1 为准）
+        assert result["priority"] == "P1"
         card = result["card"]
+        assert card["priority"] == "P1"
         assert card["headline"] == "智能体标题：T-0 威胁抬升"
         assert card["synthesis"]["text"] == "智能体综合文案"
-        assert card["reason"] == "智能体润色原因"
+        assert card["reason"] == "智能体分级依据"
         assert result["analysis_md"] == agent_out["analysis_md"]
         # 数据字段仍是算子确定性结果（LLM 不碰数字）
-        assert card["synthesis"]["global_index"] == 30
-        assert card["targets"][0]["threat_score"] == 40
+        assert card["synthesis"]["global_level_label"] == "严重"
+        assert card["synthesis"]["priority_order"] == ["T-0", "T-1"]
+        assert card["targets"][0]["tid"] == "T-0"
+        assert card["targets"][0]["threat_index"] == 0.82
+        assert card["targets"][0]["threat_level"] == "severe"
         # 回写主控当前禁用（graph.py writeback 调用注释中），断言其未发生
         assert obs["writebacks"] == []
         await reg.clear()
 
-    async def test_agent_degrades_to_template(self, monkeypatch):
-        """智能体降级（None）→ 模板 headline + 模板 analysis_md，card 仍推仍回写。"""
+    async def test_agent_degrades_to_template_and_rule_priority(self, monkeypatch):
+        """智能体降级（None）→ 模板文案 + 规则兜底分级（T-0 hostile+0.82 → P0），card 仍推。"""
         reg = await self._seed_registry(n=2)
         obs, published, _ = self._install_operator_mocks(monkeypatch, agent_result=None)
         from app.agent.subagent.maritime.service import ainvoke_maritime
         result = await ainvoke_maritime()
         card = result["card"]
-        # 模板 headline：威胁分最高的目标（mock 全 40 分 → dict 序首个 T-0）
-        assert card["headline"] == "T-0 威胁 40 分（medium）"
+        assert result["priority"] == "P0"
+        assert "敌" in result["reason"] or "0.82" in result["reason"]
+        # 模板 headline：威胁指数最高目标（T-0 severe 0.82）
+        assert card["headline"] == "T-0 不明导弹快艇 威胁严重（指数 0.82）"
         assert published, "降级轮 card 必推"
         # 回写主控当前禁用，模板 analysis_md 不再入主控记忆
         assert obs["writebacks"] == []
-        await reg.clear()
-
-    async def test_skip_round_skips_agent_and_writeback(self, monkeypatch):
-        """gate skip → analyze_node 节点不执行：不付海防智能体 LLM 成本；回写保持禁用。"""
-        reg = await self._seed_registry(n=2)
-        obs, published, _ = self._install_operator_mocks(monkeypatch, delay=0.01)
-        from app.agent.subagent.maritime.service import ainvoke_maritime
-        r1 = await ainvoke_maritime()   # 首轮 P2 → 海防智能体 1 次
-        assert r1["gate_passed"] and obs["agent_calls"] == 1
-        assert obs["writebacks"] == []
-        r2 = await ainvoke_maritime()   # 相同数据 → skip
-        assert not r2["gate_passed"]
-        assert obs["agent_calls"] == 1, "skip 轮不应再调海防智能体"
-        assert obs["writebacks"] == []
-        assert len(published) == 1
         await reg.clear()

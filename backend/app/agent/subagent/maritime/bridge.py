@@ -38,9 +38,10 @@ def _targets_digest(card: dict) -> str:
     lines = []
     for t in (card.get("targets") or [])[:_MAX_TARGETS_IN_DIGEST]:
         lines.append(
-            f"- {t.get('target_id')}（{t.get('flag', 'unknown')}）："
-            f"{t.get('intent', '未知')}，威胁 {t.get('threat_score', 0)}"
-            f"（{t.get('threat_level')}）"
+            f"- {t.get('tid')}（{t.get('iff', 'unknown')}）："
+            f"{t.get('intent_label', '意图待定')}，威胁指数 "
+            f"{float(t.get('threat_index') or 0):.2f}"
+            f"（{t.get('threat_level_label', '低')}）"
         )
     hidden = len(card.get("targets") or []) - _MAX_TARGETS_IN_DIGEST
     if hidden > 0:
@@ -68,7 +69,8 @@ async def writeback_to_supervisor(card: dict, analysis_md: str) -> bool:
         synthesis = card.get("synthesis") or {}
         question = (
             f"[海防研判 {ts}] {card.get('headline', '')}｜"
-            f"指数 {synthesis.get('global_index', 0)}/100｜{card.get('reason', '')}\n"
+            f"全域威胁等级「{synthesis.get('global_level_label', '未知')}」｜"
+            f"{card.get('reason', '')}\n"
             f"{_targets_digest(card)}\n"
             "（系统自动研判记录，非值班员提问，无需回复）"
         )

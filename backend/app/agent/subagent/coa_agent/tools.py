@@ -4,66 +4,89 @@ import 约定（断环）：agent.py 顶部 import 本模块的 generate_coa；r
 依赖 service.generate_and_dispatch，而 service 又依赖 agent.invoke_coa_agent
 （tools→service→agent→tools 三角环）——route_to_coa 函数体内**延迟 import**
 service，模块顶层不 import，环即断。
+
+generate_coa（plan_generation 适配）：查态势卡 → 按卡内 targets 重建航迹
+窗口目标（build_target_schema）→ 调防御筹划算子（想定 + 知识库由 backend
+常量传入，operator 无状态）→ 返回 plan_text 底稿。值班员指令/约束不进
+算子（契约无此参数）——由 LLM 拿底稿后在智能体层润色遵循（见 prompts.py）。
 """
 from __future__ import annotations
 
-import json
 import logging
 
 from langchain_core.tools import tool
 
 from app.agent.subagent.coa_agent.exceptions import CoaAgentError
-from app.agent.tool._shared.operators import af_coa_card
+from app.agent.tool._shared.operators import (
+    af_plan_generation,
+    build_target_schema,
+)
+from app.agent.tracks.scenario import to_operator_knowledge, to_operator_scenario
+from app.situation.repository import get_card_by_uuid
 
 logger = logging.getLogger(__name__)
 
-_BRIEF_KEYS = ("situation_id", "priority", "headline", "global_index", "targets")
-
-
-def _render_coa(result: dict) -> str:
-    """算子结果 → markdown（三段结构，与作答铁律同构）。"""
-    lines = ["## 全局行动"]
-    lines.extend(f"- {a}" for a in result.get("overall") or [])
-    per = result.get("per_target") or []
-    if per:
-        lines.append("")
-        lines.append("## 分目标处置")
-        for p in per:
-            lines.append(f"### {p.get('target_id')}")
-            lines.extend(f"- {a}" for a in p.get("actions") or [])
-            for c in p.get("constraints") or []:
-                lines.append(f"- 约束：{c}")
-    lines.append("")
-    lines.append("## 处置约束")
-    lines.extend(f"- {c}" for c in result.get("constraints") or [])
-    return "\n".join(lines)
-
 
 @tool
-async def generate_coa(card_brief: str) -> str:
-    """方案生成算子：按态势摘要（JSON 串）返回确定性处置方案（markdown）。
+async def generate_coa(situation_id: str) -> str:
+    """方案生成算子（plan_generation）：按态势 id 从航迹时间窗重建目标，
+    调用知识图谱分层梯次防御算子，返回确定性处置方案底稿（markdown）。
 
-    card_brief 必须用消息中给出的「处置方案算子输入」JSON 原样传递，字段：
-    situation_id / priority / headline / global_index / targets。
+    底稿为成品四段结构（态势综述 / 逐目标策略与分配 / 统一步调时间线 /
+    资源占用与审计），行动条目、拦截梯次与弹药审计均由规则算子确定。
+
+    Args:
+        situation_id: 态势 id（态势摘要中 [态势 N] 的 N，原样传递）。
 
     Returns:
-        三段结构 markdown（全局行动 / 分目标处置 / 处置约束），
-        或 ⚠️ 开头的失败说明（算子不可达 / 输入不合法）。
+        方案底稿 markdown，或 ⚠️ 开头的失败说明（态势不存在 /
+        航迹窗口过期 / 算子不可达）。
     """
     try:
-        brief = json.loads(card_brief)
-        if not isinstance(brief, dict) or any(k not in brief for k in _BRIEF_KEYS):
-            return "⚠️ 方案算子输入不合法：缺少必要字段（situation_id/priority/headline/global_index/targets）"
-    except (json.JSONDecodeError, TypeError):
-        return "⚠️ 方案算子输入不是合法 JSON，请原样传递消息中给出的算子输入"
+        card = await get_card_by_uuid(situation_id)
+    except Exception as e:  # noqa: BLE001 —— @tool 永不抛
+        logger.warning("[coa-tool] 态势查询失败 sid=%s: %r", situation_id, e)
+        return f"⚠️ 态势 {situation_id} 记录查询失败（{type(e).__name__}），请如实告知值班员"
+    if card is None:
+        return f"⚠️ 态势 {situation_id} 不存在或已过期，请与值班员核对态势 id"
+
+    tids = [t.get("tid") for t in card.get("targets") or [] if t.get("tid")]
+    if not tids:
+        return f"⚠️ 态势 {situation_id} 卡片无关联目标，无法生成方案"
+
+    # 重建窗口目标：窗口过期（<2 点）的目标不参与本轮方案
+    schemas = []
+    missing = []
+    for tid in tids:
+        schema = await build_target_schema(tid)
+        if schema is None:
+            missing.append(tid)
+        else:
+            schemas.append(schema)
+    if not schemas:
+        return (
+            f"⚠️ 态势 {situation_id} 的目标航迹窗口已过期"
+            f"（{','.join(missing)}），无法重建算子输入；"
+            "请告知值班员待目标恢复上报后重新生成"
+        )
 
     try:
-        result = await af_coa_card(brief)
+        r = await af_plan_generation(
+            schemas, to_operator_scenario(), to_operator_knowledge()
+        )
     except Exception as e:  # noqa: BLE001 —— @tool 永不抛
-        logger.warning("[coa-tool] 方案算子不可达 sid=%s: %r", brief.get("situation_id"), e)
+        logger.warning("[coa-tool] 方案算子不可达 sid=%s: %r", situation_id, e)
         return f"⚠️ 方案算子不可达（{type(e).__name__}），本次无法生成规则方案，请如实告知值班员"
 
-    return _render_coa(result)
+    plan_text = r.get("plan_text") or ""
+    if not plan_text:
+        return "⚠️ 方案算子未返回方案文本，请如实告知值班员"
+    if missing:
+        return (
+            f"（注意：{','.join(missing)} 航迹窗口已过期未参与本轮方案，"
+            f"方案仅覆盖在窗目标）\n\n{plan_text}"
+        )
+    return plan_text
 
 
 @tool

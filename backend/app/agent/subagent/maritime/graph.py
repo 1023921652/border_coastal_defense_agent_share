@@ -1,8 +1,7 @@
 """海防研判 StateGraph——确定性编排图（LLM 智能都在算子与海防智能体里，流程固定）。
 
 ```
-START → prepare → [Send×N] intent → join → [Send×N] threat → gate → assemble → analyze_node → END
-                                                                └→ END（skip，静默）
+START → prepare → [Send×N] intent → join → [Send×N] threat → assemble → analyze_node → END
 ```
 
 - Send API（map-reduce）+ **显式 join 节点**：Send 节点的条件出边按实例求值
@@ -13,9 +12,11 @@ START → prepare → [Send×N] intent → join → [Send×N] threat → gate �
   reducer 合并进共享 state（并行写安全）
 - 算子节点 wrapper：单目标失败 → {status: failed} 降级，不阻断整图
   （其余目标照常出矩阵，卡片标注「研判降级」）；Semaphore 限流防打爆 operator
-- assemble（态势生成）：综合算子 + 卡片 targets 构建；analyze_node（海防智能体）：
-  LLM agent 结合历史态势输出最终文案 → 装配卡片 → publish → 回写主控记忆。
-  gate skip 直接 END——不付智能体 LLM 成本
+- 想定（Scenario）由 backend 定义（tracks/scenario.py），operator 纯无状态
+- assemble（态势生成）：构建研判矩阵 + assess-situation 算子 + 卡片 targets
+- analyze_node（海防智能体）：LLM agent 结合历史态势输出最终文案与
+  **P0/P1/P2 分级**（每轮必推；智能体失败 → 规则兜底 classify_priority，
+  card 必推）→ 装配卡片 → publish → 回写主控记忆
 - 图不配 checkpointer：每轮全量解算，无会话语义（海防智能体自带独立
   checkpointer，thread=maritime-auto，嵌套 ainvoke 互不干扰）
 """
@@ -32,12 +33,19 @@ from app.agent.subagent.maritime.agent import ainvoke_maritime_agent
 from app.agent.subagent.maritime.assembly import (
     assemble_and_publish,
     build_card_targets,
+    build_matrix,
     fallback_synthesis,
 )
 from app.agent.subagent.maritime.bridge import writeback_to_supervisor
 from app.agent.subagent.maritime.state import MaritimeState
 from app.agent.tool._shared.exceptions import OperatorError
-from app.agent.tool._shared.operators import af_intent, af_synthesis, af_threat
+from app.agent.tool._shared.operators import (
+    af_assess_intent,
+    af_assess_situation,
+    af_evaluate_threat,
+    schema_from_points,
+)
+from app.agent.tracks.scenario import to_operator_scenario
 from app.agent.tracks.window import track_registry
 from app.core.config import settings
 
@@ -51,17 +59,14 @@ _operator_sem = asyncio.Semaphore(settings.maritime_operator_concurrency)
 
 
 async def prepare_node(state: MaritimeState) -> dict:
-    """时间窗快照 → targets 列表（含各目标 track_window 与最新点摘要）。"""
+    """时间窗快照 → targets 列表（TargetSchema 组装 + 最新增量点；<2 点跳过）。"""
     snap = await track_registry.snapshot()
-    targets = [
-        {
-            "target_id": tid,
-            "track_window": pts,
-            "latest": pts[-1],
-        }
-        for tid, pts in snap.items()
-        if pts
-    ]
+    targets = []
+    for tid, pts in snap.items():
+        schema = schema_from_points(tid, pts)
+        if schema is None:
+            continue
+        targets.append({"target_id": tid, "schema": schema, "latest": pts[-1]})
     return {"targets": targets, "intent_results": {}, "threat_results": {}}
 
 
@@ -77,12 +82,11 @@ async def intent_node(payload: dict) -> dict:
     tid = t["target_id"]
     async with _operator_sem:
         try:
-            result = await af_intent(tid, t["track_window"])
+            result = await af_assess_intent(t["schema"], to_operator_scenario())
             return {"intent_results": {tid: result}}
         except OperatorError as e:
             logger.warning("[maritime] %s 意图算子降级：%s", tid, e)
-            return {"intent_results": {tid: {"intent": "未知", "confidence": 0.0,
-                                             "triggers": [], "status": "failed"}}}
+            return {"intent_results": {tid: {"status": "failed"}}}
 
 
 def _fanout_threat(state: MaritimeState) -> list[Send]:
@@ -90,9 +94,11 @@ def _fanout_threat(state: MaritimeState) -> list[Send]:
     sends = []
     for t in state["targets"]:
         tid = t["target_id"]
+        intent = state["intent_results"].get(tid) or {}
         sends.append(Send("threat", {
             "target": t,
-            "intent_result": state["intent_results"].get(tid) or {},
+            # 意图失败的目标透传空——威胁算子内部自算，不浪费一轮
+            "intent_result": intent.get("intent") if intent.get("status") != "failed" else None,
         }))
     return sends
 
@@ -100,17 +106,16 @@ def _fanout_threat(state: MaritimeState) -> list[Send]:
 async def threat_node(payload: dict) -> dict:
     t = payload["target"]
     tid = t["target_id"]
-    intent = payload["intent_result"]
+    intent = payload.get("intent_result")
     async with _operator_sem:
         try:
-            result = await af_threat(tid, t["track_window"], intent)
-            result["_intent"] = intent  # 装配节点要用（避免二次查询）
+            result = await af_evaluate_threat(
+                t["schema"], to_operator_scenario(), intent
+            )
             return {"threat_results": {tid: result}}
         except OperatorError as e:
             logger.warning("[maritime] %s 威胁算子降级：%s", tid, e)
-            return {"threat_results": {tid: {"threat_score": 0, "threat_level": "low",
-                                             "factors": [], "status": "failed",
-                                             "_intent": intent}}}
+            return {"threat_results": {tid: {"status": "failed"}}}
 
 
 # ============ join：收敛意图并行写（空节点，见模块 docstring） ============
@@ -121,82 +126,64 @@ async def join_intent_node(state: MaritimeState) -> dict:
     return {}
 
 
-# ============ gate：推送门禁 ============
-
-
-def _build_matrix(state: MaritimeState) -> dict:
-    """意图 + 威胁结果 → gate 输入矩阵。"""
-    from app.agent.subagent.maritime.gate import TargetSnapshot
-
-    matrix: dict[str, TargetSnapshot] = {}
-    for t in state["targets"]:
-        tid = t["target_id"]
-        threat = state["threat_results"].get(tid) or {}
-        intent = threat.get("_intent") or state["intent_results"].get(tid) or {}
-        latest = t["latest"]
-        status = "failed" if (threat.get("status") == "failed" or intent.get("status") == "failed") else "ok"
-        matrix[tid] = TargetSnapshot(
-            target_id=tid,
-            flag=latest.get("flag", "unknown"),
-            intent=intent.get("intent", "未知"),
-            confidence=float(intent.get("confidence") or 0.0),
-            threat_score=int(threat.get("threat_score") or 0),
-            threat_level=threat.get("threat_level", "low"),
-            anomaly_tags=latest.get("anomaly_tags", []),
-            status=status,
-        )
-    return matrix
-
-
-async def gate_node(state: MaritimeState) -> dict:
-    from app.agent.subagent.maritime.gate import evaluate
-    # 构建矩阵
-    matrix = _build_matrix(state)
-    decision = evaluate(matrix)
-    if decision.passed:
-        logger.info("[maritime] gate 放行 %s：%s", decision.priority, decision.reason)
-    return {
-        "matrix": {tid: vars(s) for tid, s in matrix.items()},
-        "gate_passed": decision.passed,
-        "priority": decision.priority,
-        "gate_reason": decision.reason,
-    }
-
-
-def _route_after_gate(state: MaritimeState) -> str:
-    return "assemble" if state.get("gate_passed") else END
-
-
-# ============ assemble：态势生成（综合算子 + 卡片 targets） ============
+# ============ assemble：态势生成（矩阵 + 态势算子 + 卡片 targets） ============
 
 
 async def assemble_node(state: MaritimeState) -> dict:
-    """综合算子（确定性规则，失败规则降级）+ 卡片 targets 数组构建。"""
-    matrix = state.get("matrix") or {}
+    """构建研判矩阵 + 态势算子（确定性规则，失败规则降级）+ 卡片 targets 数组。
+
+    态势算子直调全量目标（预计算映射只传 ok 结果，failed 目标由算子内部
+    重算——毫秒级，换取 synthesis 与 matrix 的等级口径一致）。
+    """
+    matrix = build_matrix(state["targets"], state["intent_results"], state["threat_results"])
     targets_meta = {t["target_id"]: t for t in state["targets"]}
-    card_targets = build_card_targets(matrix, targets_meta)
+    summaries: list[dict] = []
     try:
-        synthesis = await af_synthesis(card_targets)
+        schemas = [t["schema"] for t in state["targets"]]
+        intents = {
+            tid: r["intent"]
+            for tid, r in state["intent_results"].items()
+            if r.get("status") != "failed" and r.get("intent")
+        }
+        threats = {
+            tid: r["threat"]
+            for tid, r in state["threat_results"].items()
+            if r.get("status") != "failed" and r.get("threat")
+        }
+        synthesis = await af_assess_situation(
+            schemas, to_operator_scenario(), intents, threats
+        )
+        summaries = synthesis.get("target_summaries") or []
     except OperatorError as e:
-        logger.warning("[maritime] 综合算子降级：%s", e)
+        logger.warning("[maritime] 态势算子降级：%s", e)
         synthesis = fallback_synthesis(matrix)
-    return {"synthesis": synthesis, "card_targets": card_targets}
+    card_targets = build_card_targets(matrix, summaries, targets_meta)
+    return {"matrix": matrix, "synthesis": synthesis, "card_targets": card_targets}
 
 
-# ============ analyze_node：海防智能体（最终卡片 + 推送 + 回写主控） ============
+# ============ analyze_node：海防智能体（分级 + 最终卡片 + 推送 + 回写主控） ============
 
 
 async def analyze_node(state: MaritimeState) -> dict:
-    """海防智能体结合历史态势输出最终文案 → 装配卡片 → publish → 回写主控记忆。
+    """海防智能体结合历史态势输出最终文案与分级 → 装配卡片 → publish → 回写主控记忆。
 
-    智能体失败 → agent_result=None 走模板降级（card 必推）；回写失败仅 WARN。
+    分级主路径：智能体 LLM 判定（输出 JSON 的 priority 字段）；
+    失败/校验不过 → 规则兜底 classify_priority（纯阈值，抖动只影响一轮）。
+    智能体文案失败 → agent_result=None 走模板降级（card 必推）；回写失败仅 WARN。
     """
+    from app.agent.subagent.maritime.classify import classify_priority
+
     matrix = state.get("matrix") or {}
     synthesis = state.get("synthesis") or {}
-    priority = state.get("priority", "P2")
-    reason = state.get("gate_reason", "")
 
-    agent_result = await ainvoke_maritime_agent(matrix, synthesis, priority, reason)
+    agent_result = await ainvoke_maritime_agent(matrix, synthesis)
+    if agent_result and agent_result.get("priority"):
+        # 智能体分级（LLM 判定，凭 maritime-auto thread 历史推送态势记忆）
+        priority = agent_result["priority"]
+        reason = agent_result.get("reason") or "海防智能体分级"
+    else:
+        # 降级兜底（规则阈值）
+        priority, reason = classify_priority(matrix)
     card, analysis_md = await assemble_and_publish(
         matrix=matrix,
         card_targets=state.get("card_targets") or [],
@@ -206,7 +193,13 @@ async def analyze_node(state: MaritimeState) -> dict:
         agent_result=agent_result,
     )
     # await writeback_to_supervisor(card, analysis_md)
-    return {"agent_result": agent_result, "analysis_md": analysis_md, "card": card}
+    return {
+        "agent_result": agent_result,
+        "analysis_md": analysis_md,
+        "card": card,
+        "priority": priority,
+        "reason": reason,
+    }
 
 
 # ============ 图构建 ============
@@ -218,7 +211,6 @@ def build_maritime_graph():
     g.add_node("intent", intent_node)
     g.add_node("join", join_intent_node)
     g.add_node("threat", threat_node)
-    g.add_node("gate", gate_node)
     g.add_node("assemble", assemble_node)
     g.add_node("analyze_node", analyze_node)
 
@@ -226,8 +218,7 @@ def build_maritime_graph():
     g.add_conditional_edges("prepare", _fanout_intent, ["intent"])
     g.add_edge("intent", "join")
     g.add_conditional_edges("join", _fanout_threat, ["threat"])
-    g.add_edge("threat", "gate")
-    g.add_conditional_edges("gate", _route_after_gate, ["assemble", END])
+    g.add_edge("threat", "assemble")
     g.add_edge("assemble", "analyze_node")
     g.add_edge("analyze_node", END)
     return g.compile()

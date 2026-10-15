@@ -26,9 +26,9 @@ async def ainvoke_maritime() -> dict:
     返回：
         {
           "matrix": {target_id: {...研判快照}},
-          "gate_passed": bool, "priority": str, "gate_reason": str,
-          "card": dict | None,          # gate skip 时为 None
-          "analysis_md": str | None,    # 海防智能体分析 markdown（降级为模板版）
+          "priority": str, "reason": str,   # P0/P1/P2 分级（智能体判定，失败规则兜底）
+          "card": dict | None,              # 每轮必推（智能体失败也有模板降级卡）
+          "analysis_md": str | None,        # 海防智能体分析 markdown（降级为模板版）
           "elapsed": float,
         }
     抛出：MaritimeNoDataError（窗口无目标）/ MaritimeTimeoutError / MaritimeUnknownError
@@ -46,9 +46,8 @@ async def ainvoke_maritime() -> dict:
                     "intent_results": {},
                     "threat_results": {},
                     "matrix": {},
-                    "gate_passed": False,
                     "priority": "",
-                    "gate_reason": "",
+                    "reason": "",
                     "synthesis": {},
                     "card_targets": [],
                     "agent_result": None,
@@ -71,15 +70,13 @@ async def ainvoke_maritime() -> dict:
 
     elapsed = time.monotonic() - started
     logger.info(
-        "[maritime] done: targets=%d gate=%s priority=%s elapsed=%.1fs",
-        len(final.get("targets") or []), final.get("gate_passed"),
-        final.get("priority") or "skip", elapsed,
+        "[maritime] done: targets=%d priority=%s elapsed=%.1fs",
+        len(final.get("targets") or []), final.get("priority") or "N/A", elapsed,
     )
     return {
         "matrix": final.get("matrix") or {},
-        "gate_passed": final.get("gate_passed", False),
         "priority": final.get("priority", ""),
-        "gate_reason": final.get("gate_reason", ""),
+        "reason": final.get("reason", ""),
         "card": final.get("card"),
         "analysis_md": final.get("analysis_md"),
         "elapsed": elapsed,

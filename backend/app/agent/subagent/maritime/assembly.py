@@ -1,12 +1,14 @@
-"""态势装配：卡片构建（海防智能体文案层）+ Redis 推送 + 降级模板。
+"""态势装配：研判矩阵构建 + 卡片装配（海防智能体文案层）+ Redis 推送 + 降级模板。
 
 对应架构图「多模态态势装配智能体」。职责拆分（配合图节点 assemble → analyze）：
-- build_card_targets：研判矩阵 + 最新位置 → 卡片 targets 数组（兼综合算子输入）
-- fallback_synthesis / fallback_headline：两层降级模板
+- build_matrix：意图/威胁算子结果 → 研判矩阵（graph 与 tool/maritime.py 共用）
+- build_card_targets：矩阵 + 态势算子逐目标摘要 → 卡片 targets 数组（新契约）
+- fallback_synthesis / fallback_headline：两层降级模板（对齐 operator
+  AssessSituationOutput 字段面，前端消费口唯一）
 - assemble_and_publish：海防智能体输出（agent_result）+ 算子数据 → 最终卡片 → publish
 
 降级链（任何一层失败 card 必推）：
-- 综合算子失败（assemble 节点处理）→ global_index 规则估算 + 模板 summary
+- 态势算子失败（assemble 节点处理）→ 规则估算降级版 synthesis + 模板文案
 - 海防智能体失败/超时（agent_result=None）→ headline/synthesis 文案用模板
 - 落库失败 → WARN（situation_cards 是审计增强，不影响推卡）
 - publish 失败 → WARN 丢一轮（30s P2 心跳兜底刷新）
@@ -23,44 +25,140 @@ from app.situation.repository import new_situation_id, save_card
 
 logger = logging.getLogger(__name__)
 
+# 威胁等级 → 全局等级映射（与 operator synthesis._GLOBAL_BY_THREAT 同口径）
+_GLOBAL_BY_THREAT = {
+    "low": ("low", "低"),
+    "moderate": ("normal", "普通"),
+    "high": ("important", "重要"),
+    "severe": ("severe", "严重"),
+}
+_LEVEL_ORDER = {"low": 0, "moderate": 1, "high": 2, "severe": 3}
 
-def build_card_targets(matrix: dict, targets_meta: dict) -> list[dict]:
-    """研判矩阵 + 各目标最新位置 → 卡片 targets 数组（综合算子的输入同构）。"""
+
+def build_matrix(
+    targets: list[dict],
+    intent_results: dict[str, dict],
+    threat_results: dict[str, dict],
+) -> dict[str, dict]:
+    """意图 + 威胁算子结果 → 研判矩阵 {tid: TargetSnapshot.vars}。
+
+    threat_results 项为 evaluate-threat 输出（含内嵌 intent / features_summary）；
+    威胁降级时退回 intent_results 的 intent/features。graph 与
+    tool/maritime.py 共用本函数（形状单一真相源）。
+    """
+    from app.agent.subagent.maritime.classify import TargetSnapshot
+
+    matrix: dict[str, dict] = {}
+    for t in targets:
+        tid = t["target_id"]
+        threat_res = threat_results.get(tid) or {}
+        intent_res = intent_results.get(tid) or {}
+        intent = threat_res.get("intent") or intent_res.get("intent") or {}
+        threat = threat_res.get("threat") or {}
+        feat = (
+            threat_res.get("features_summary")
+            or intent_res.get("features_summary")
+            or {}
+        )
+        status = (
+            "failed"
+            if threat_res.get("status") == "failed" or intent_res.get("status") == "failed"
+            else "ok"
+        )
+        schema = t.get("schema") or {}
+        matrix[tid] = vars(TargetSnapshot(
+            target_id=tid,
+            name=threat_res.get("name") or schema.get("name") or tid,
+            type=schema.get("type") or "unknown",
+            type_label=schema.get("type") or "unknown",
+            iff=schema.get("iff") or "unknown",
+            intent_label=intent.get("primary_label") or "意图待定",
+            primary_intent=intent.get("primary_intent") or "unknown",
+            confidence=float(intent.get("confidence") or 0.0),
+            ambiguous=bool(intent.get("ambiguous") or False),
+            threat_index=float(threat.get("threat_index") or 0.0),
+            threat_level=threat.get("threat_level") or "low",
+            threat_level_label=threat.get("level_label") or "低",
+            primary_asset=threat.get("primary_asset") or "",
+            zone=feat.get("zone") or "公海/无管制区",
+            maneuver=feat.get("maneuver") or "常规巡航",
+            cpa=float(feat.get("cpa") or 0.0),
+            tcpa=float(feat.get("tcpa") or 0.0),
+            domain=feat.get("domain") or "surface",
+            status=status,
+        ))
+    return matrix
+
+
+def build_card_targets(
+    matrix: dict, summaries: list[dict], targets_meta: dict
+) -> list[dict]:
+    """研判矩阵 + 态势算子逐目标摘要 + 最新位置 → 卡片 targets 数组。
+
+    summaries 来自 assess-situation 的 target_summaries（type/type_label/iff
+    权威来源）；降级无 summaries 时回退 matrix + schema 字段。
+    """
+    by_tid = {s.get("tid"): s for s in summaries if s.get("tid")}
     items = []
     for tid, m in matrix.items():
         meta = targets_meta.get(tid) or {}
         latest = meta.get("latest") or {}
+        latest_pos = latest.get("position") or {}
+        s = by_tid.get(tid) or {}
+        feat = s.get("features_summary") or {}
+        pos = feat.get("position") or [latest_pos.get("x"), latest_pos.get("y")]
         items.append({
-            "target_id": tid,
-            "flag": m.get("flag", "unknown"),
-            "intent": m.get("intent", "未知"),
+            "tid": tid,
+            "name": m.get("name") or tid,
+            "type": s.get("type") or m.get("type"),
+            "type_label": s.get("type_label") or m.get("type_label"),
+            "iff": s.get("iff") or m.get("iff"),
+            "intent_label": m.get("intent_label", "意图待定"),
             "intent_confidence": m.get("confidence", 0.0),
-            "threat_score": m.get("threat_score", 0),
+            "threat_index": m.get("threat_index", 0.0),
             "threat_level": m.get("threat_level", "low"),
-            "anomaly_tags": m.get("anomaly_tags", []),
+            "threat_level_label": m.get("threat_level_label", "低"),
             "position": {
-                "lon": latest.get("lon"), "lat": latest.get("lat"),
-                "sog": latest.get("sog"), "cog": latest.get("cog"),
-            } if latest else None,
+                "x": pos[0] if pos else None,
+                "y": pos[1] if len(pos) > 1 else None,
+                "lon": latest_pos.get("lon"),
+                "lat": latest_pos.get("lat"),
+                "speed": feat.get("speed") if s else latest.get("motion", {}).get("speed"),
+                "heading": feat.get("heading") if s else latest.get("motion", {}).get("heading"),
+            },
+            "domain": m.get("domain", "surface"),
             "status": m.get("status", "ok"),
         })
     return items
 
 
 def fallback_synthesis(matrix: dict) -> dict:
-    """综合算子降级：规则估算全局指数 + 模板简报。"""
+    """态势算子降级：规则估算全局等级 + 处置顺序（对齐 AssessSituationOutput
+    字段面，前端消费口与算子正路一致）。"""
     ok = [m for m in matrix.values() if m.get("status") == "ok"]
     if not ok:
-        return {"global_index": 0, "summary": "全域研判降级，暂无有效结论", "focus_order": []}
-    top = max(ok, key=lambda m: m.get("threat_score", 0))
-    high_cnt = sum(1 for m in ok if m.get("threat_level") in ("high", "critical"))
-    index = min(100, int(top.get("threat_score", 0) * 0.5 + high_cnt * 15))
-    order = [m["target_id"] for m in sorted(ok, key=lambda x: -x.get("threat_score", 0))]
+        return {
+            "global_threat_level": "low", "global_level_label": "低",
+            "main_attack_text": "全域研判降级，暂无有效结论",
+            "main_attack_bearing": 0.0, "asset_threats": {},
+            "priority_order": [], "alerts": ["【黄】态势算子降级，结论为规则估算"],
+        }
+    worst = max(ok, key=lambda m: _LEVEL_ORDER.get(m.get("threat_level"), 0)).get("threat_level", "low")
+    global_lv, global_label = _GLOBAL_BY_THREAT.get(worst, ("low", "低"))
+    order = [
+        m["target_id"]
+        for m in sorted(ok, key=lambda x: (-x.get("threat_index", 0.0), x.get("tcpa", 0.0)))
+    ]
+    top = max(ok, key=lambda m: m.get("threat_index", 0.0))
     return {
-        "global_index": index,
-        "summary": f"{top['target_id']} 威胁 {top.get('threat_score', 0)} 分"
-                   f"（{top.get('threat_level')}），高危目标 {high_cnt} 个",
-        "focus_order": order,
+        "global_threat_level": global_lv,
+        "global_level_label": global_label,
+        "main_attack_text": f"全域研判降级（规则估算）：威胁最高 {top['target_id']}"
+                            f"（{top.get('threat_level_label')} {top.get('threat_index', 0.0):.2f}）",
+        "main_attack_bearing": 0.0,
+        "asset_threats": {},
+        "priority_order": order,
+        "alerts": [],
     }
 
 
@@ -68,17 +166,22 @@ def fallback_headline(matrix: dict) -> str:
     ok = [m for m in matrix.values() if m.get("status") == "ok"]
     if not ok:
         return "全域研判降级"
-    top = max(ok, key=lambda m: m.get("threat_score", 0))
-    return f"{top['target_id']} 威胁 {top.get('threat_score', 0)} 分（{top.get('threat_level')}）"
+    top = max(ok, key=lambda m: m.get("threat_index", 0.0))
+    return f"{top['target_id']} {top.get('name')} 威胁{top.get('threat_level_label')}" \
+           f"（指数 {top.get('threat_index', 0.0):.2f}）"
 
 
 def _matrix_lines(matrix: dict) -> str:
     lines = []
-    for tid, m in sorted(matrix.items(), key=lambda kv: -kv[1].get("threat_score", 0))[:8]:
+    for tid, m in sorted(matrix.items(), key=lambda kv: -kv[1].get("threat_index", 0.0))[:8]:
         status = "" if m.get("status") == "ok" else "（研判降级）"
+        amb = "（意图待定）" if m.get("ambiguous") else ""
         lines.append(
-            f"- {tid}（{m.get('flag', 'unknown')}）：{m.get('intent', '未知')}"
-            f"，威胁 {m.get('threat_score', 0)}（{m.get('threat_level')}）{status}"
+            f"- {tid}（{m.get('iff', 'unknown')}）{m.get('name')}："
+            f"{m.get('intent_label')}{amb}（置信 {float(m.get('confidence') or 0):.2f}）/ "
+            f"威胁指数 {m.get('threat_index', 0.0):.2f}（{m.get('threat_level_label')}）/ "
+            f"@{m.get('zone')} {m.get('maneuver')} CPA {m.get('cpa', 0.0):.1f}km "
+            f"TCPA {m.get('tcpa', 0.0):.0f}s{status}"
         )
     return "\n".join(lines)
 
@@ -88,10 +191,10 @@ def _fallback_analysis_md(headline: str, matrix: dict, synthesis: dict) -> str:
     return "\n".join([
         f"**{headline}**",
         "",
-        synthesis.get("summary", ""),
+        synthesis.get("main_attack_text", ""),
         "",
-        f"全局指数 {synthesis.get('global_index', 0)}/100，关注顺序："
-        + " > ".join(synthesis.get("focus_order") or []),
+        f"全局威胁等级「{synthesis.get('global_level_label', '低')}」，"
+        f"处置顺序：" + " > ".join(synthesis.get("priority_order") or []),
         "",
         "目标研判矩阵：",
         _matrix_lines(matrix),
@@ -110,12 +213,12 @@ async def assemble_and_publish(
     """构建最终研判卡片并 publish 到 situation:cards。
 
     文案层优先取海防智能体输出（agent_result），失败/缺失走模板降级；
-    数据字段（score/level/position）一律来自算子确定性结果。
+    数据字段（threat_index/level/position）一律来自算子确定性结果。
     返回 (card, analysis_md)——publish 失败也返回（P2 心跳兜底）。
     """
     headline = (agent_result or {}).get("headline") or fallback_headline(matrix)
-    synth_text = (agent_result or {}).get("synthesis_text") or synthesis.get("summary", "")
-    final_reason = (agent_result or {}).get("reason_polish") or reason
+    synth_text = (agent_result or {}).get("synthesis_text") or synthesis.get("main_attack_text", "")
+    final_reason = (agent_result or {}).get("reason") or reason
 
     degraded = [tid for tid, m in matrix.items() if m.get("status") != "ok"]
 
@@ -136,9 +239,11 @@ async def assemble_and_publish(
         "generated_at": now_bj_aware().isoformat(),
         "targets": card_targets,
         "synthesis": {
-            "global_index": synthesis.get("global_index", 0),
+            "global_threat_level": synthesis.get("global_threat_level", "low"),
+            "global_level_label": synthesis.get("global_level_label", "低"),
             "text": synth_text,
-            "focus_order": synthesis.get("focus_order", []),
+            "main_attack_text": synthesis.get("main_attack_text", ""),
+            "priority_order": synthesis.get("priority_order", []),
         },
     }
     if degraded:

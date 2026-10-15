@@ -7,7 +7,7 @@
 // 按钮/表格与拖动零冲突）。
 import { onUnmounted, reactive, type CSSProperties } from 'vue'
 
-export type CardKind = 'coa' | 'alarm' | 'p1' | 'inspect'
+export type CardKind = 'coa' | 'alarm' | 'inspect'
 
 interface CardWinState {
   /** 已拖动 → 脱离默认流，fixed 定位 */
@@ -48,10 +48,9 @@ interface DragState {
 
 export function useCardWindows() {
   const cardWins = reactive<Record<CardKind, CardWinState>>({
-    // 初始 z 保持既有视觉：COA 最上、P0 次之、P1/回看最下（弹出时主动置顶）
+    // 初始 z 保持既有视觉：COA 最上、中央卡次之、回看最下（弹出时主动置顶）
     coa: { dragged: false, x: 0, y: 0, z: 92, w: 0, h: 0 },
     alarm: { dragged: false, x: 0, y: 0, z: 91, w: 0, h: 0 },
-    p1: { dragged: false, x: 0, y: 0, z: 90, w: 0, h: 0 },
     inspect: { dragged: false, x: 0, y: 0, z: 90, w: 0, h: 0 },
   })
 

@@ -1,36 +1,85 @@
-"""海防图自动激活：1Hz 节拍 + busy-lock（跑不完就跳拍，取最新快照不追旧账）。
+"""海防图定时激活：可配置定时器节拍 + busy-lock（跑不完就跳拍，取最新快照不追旧账）。
 
-为什么 busy-lock：一轮研判（N 目标 × 2 算子 + 海防智能体 LLM + 回写主控）
-耗时 3-8s，远超 1s 节拍，不锁会任务堆积雪崩。设计「至多一个激活在跑，
-拿不到锁即跳拍」——跳拍直接丢积压取最新快照（drop-stale），永远处理
-当前态势而非追旧账。
+为什么定时器 + busy-lock：一轮研判（N 目标 × 2 算子 + 海防智能体 LLM）
+耗时可达十余秒，与定时周期同量级；「至多一轮在跑，拿不到锁即跳拍」
+——跳拍直接丢积压取最新快照（drop-stale），永远处理当前态势而非追旧账。
 
-激活链路（直调，不经主控 LLM）：航迹增量 → 本模块 → ainvoke_maritime()
-→ maritime StateGraph（算子 → gate → assemble → analyze_node[海防智能体] → 推卡）
-→ bridge 把研判结论回写主控 supervisor-auto thread（零 LLM 成本的记忆增强，
-值班员随后问「刚才 T-17 什么情况」主控凭记忆作答；graph.py 内 writeback
-调用当前注释禁用）。主控侧 route_to_maritime_consult 只服务值班员主动
-询问，与本自动链路互不影响。
+激活链路（直调，不经主控 LLM）：定时到点且近端有推送 → 本模块 →
+ainvoke_maritime() → maritime StateGraph（算子 → assemble → analyze_node
+[海防智能体判定 P0/P1/P2 分级] → 每轮必推卡）→ bridge 把研判结论回写
+主控 supervisor-auto thread（零 LLM 成本的记忆增强，值班员随后问
+「刚才 T-17 什么情况」主控凭记忆作答；graph.py 内 writeback 调用当前
+注释禁用）。主控侧 route_to_maritime_consult 只服务值班员主动询问，
+与本自动链路互不影响。
+
+多 worker 防重复（锁自 subscriber.py 迁入）：Redis SET NX
+tracks:subscriber_lock，拿不到锁的进程降级 passive（只入队不研判）。
+锁操作全部 Lua 原子 acquire-or-keep（锁归我 → 续期；不归 → NX 抢）；
+每拍续期天然覆盖周期维护。锁 TTL 须 > 2×interval（续期失败后其它
+worker 接管窗口），故 max(90, interval*3)。
 
 主控 agent 实例：后台 task 无 Request 拿不到 app.state——lifespan 装配完经
 set_auto_agent() 注入模块级引用（bridge 回写用；构建失败注入 None，回写跳过）。
 
 异常铁律：except Exception 全捕 WARN——后台 task 里 HTTPException 无意义，
-绝不阻塞下一节拍。
+绝不阻塞下一拍。
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 
 from app.core.config import settings
+from app.db.redis.clients import str_redis_client
 
 logger = logging.getLogger(__name__)
 
 # busy-lock：非阻塞判定，拿不到 = 上一轮未完成 → 跳拍
 _activate_lock = asyncio.Lock()
+
+# 近端推送活跃闸：subscriber 最近一次成功入队的时间戳（time.monotonic()）。
+# 0.0 = 进程启动后尚未收到任何包 → 首轮定时器必跳过（无数据不跑）。
+# 跨任务无锁安全：subscriber 收包与定时器同在事件循环单线程，读写无竞争。
+_last_push_ts: float = 0.0
+
+
+def mark_push_received() -> None:
+    """subscriber 成功 append_batch 后调用：刷新近端推送时间戳。
+
+    吞一切异常只 WARN——收包热路径，故障不能阻塞入队
+    （ts 旧化只会导致定时器跳拍，比阻塞 subscriber 入队安全得多）。
+    """
+    global _last_push_ts
+    try:
+        _last_push_ts = time.monotonic()
+    except Exception:
+        logger.warning(
+            "[activator] mark_push_received 失败（忽略，下一拍自然恢复）",
+            exc_info=True,
+        )
+
+_LOCK_KEY = "tracks:subscriber_lock"
+# TTL 须 > 2×interval（续期周期 = interval；崩溃后其它 worker 接管窗口）
+_LOCK_TTL_SEC = max(30, int(settings.tracks_maritime_interval_sec * 3))
+_WORKER_ID = f"pid{os.getpid()}-{time.time():.0f}"
+
+# acquire-or-keep：锁归本进程 → 原子续期返回 1；不归 → SET NX 抢（抢到返回 OK，失败返回 nil）。
+# 必须整体 Lua 原子：拆成「GET 判归我 + SET 覆盖」两条命令时，中间锁恰好过期被
+# 其它 worker 抢走会被盲目覆盖 → 双 active。
+_ACQUIRE_OR_KEEP_LUA = (
+    "if redis.call('get', KEYS[1]) == ARGV[1] "
+    "then redis.call('set', KEYS[1], ARGV[1], 'ex', ARGV[2]) return 1 end "
+    "return redis.call('set', KEYS[1], ARGV[1], 'nx', 'ex', ARGV[2])"
+)
+
+# 释放锁：value 比对一致才删（Lua 原子，防 TTL 过期后误删他人的 key；与 voice.py _RELEASE_SEM_LUA 同款）
+_RELEASE_LOCK_LUA = (
+    "if redis.call('get', KEYS[1]) == ARGV[1] "
+    "then return redis.call('del', KEYS[1]) else return 0 end"
+)
 
 # lifespan 注入的主控 agent 引用（maritime bridge 回写研判结论用）
 _agent_ref = None
@@ -47,7 +96,54 @@ def get_auto_agent():
     return _agent_ref
 
 
-async def _run_maritime_round(inc_count: int) -> None:
+async def _acquire_worker_lock() -> bool:
+    """acquire-or-keep：锁归我 → 续期；不归 → NX 抢（全程原子）。"""
+    try:
+        ok = await str_redis_client.eval(
+            _ACQUIRE_OR_KEEP_LUA, 1, _LOCK_KEY, _WORKER_ID, _LOCK_TTL_SEC
+        )
+        return bool(ok)
+    except Exception:
+        # Redis 拿锁失败不阻止本进程研判（订阅本身还要靠 Redis，真挂了订阅循环自己重连）
+        logger.warning("[activator] worker 锁获取失败，按 active 运行", exc_info=True)
+        return True
+
+
+async def _maintain_worker_lock(active: bool) -> bool:
+    """每拍锁维护，返回最新 active 状态。
+
+    - active + 锁仍归我 → 续期保活
+    - active + 锁易主   → 立即降级 passive（防与新持有者双 active 双跑研判）
+    - passive + 抢到锁 → 升级 active（持有者崩溃/退出的接管路径）
+    - Redis 异常        → 维持现状（抖动不误降级 active）
+    """
+    try:
+        ok = await str_redis_client.eval(
+            _ACQUIRE_OR_KEEP_LUA, 1, _LOCK_KEY, _WORKER_ID, _LOCK_TTL_SEC
+        )
+    except Exception:
+        logger.warning(
+            "[activator] worker 锁维护失败（维持 active=%s）", active, exc_info=True
+        )
+        return active
+    if active and not ok:
+        logger.warning("[activator] worker 锁已易主，降级 passive（只入队不研判）")
+        return False
+    if not active and ok:
+        logger.info("[activator] 抢到 worker 锁，升级 active（恢复研判）")
+        return True
+    return active
+
+
+async def _release_worker_lock() -> None:
+    """退出时释放锁（Lua 原子比对删除——GET 后锁恰好过期被他人抢走时防误删）。"""
+    try:
+        await str_redis_client.eval(_RELEASE_LOCK_LUA, 1, _LOCK_KEY, _WORKER_ID)
+    except Exception:
+        pass
+
+
+async def _run_maritime_round() -> None:
     from app.agent.subagent.maritime.exceptions import MaritimeError
     from app.agent.subagent.maritime.service import ainvoke_maritime
 
@@ -55,34 +151,62 @@ async def _run_maritime_round(inc_count: int) -> None:
     try:
         result = await ainvoke_maritime()
         logger.info(
-            "[activator] 海防研判完成 targets=%d gate=%s priority=%s "
-            "inc=%d elapsed=%.1fs",
-            len(result.get("matrix") or {}), result.get("gate_passed"),
-            result.get("priority") or "skip", inc_count,
+            "[activator] 海防研判完成 targets=%d priority=%s elapsed=%.1fs",
+            len(result.get("matrix") or {}), result.get("priority") or "N/A",
             time.monotonic() - started,
         )
     except MaritimeError as e:
-        # 无数据（窗口空）是常态不算错；超时/未知 WARN，下秒节拍自然重试
+        # 无数据（窗口空）是常态不算错；超时/未知 WARN，下一拍自然重试
         log = logger.info if e.error_code == "M_NO_DATA" else logger.warning
         log(
-            "[activator] 海防研判失败（下秒自然重试）elapsed=%.1fs "
+            "[activator] 海防研判失败（下一拍自然重试）elapsed=%.1fs "
             "code=%s detail=%s",
             time.monotonic() - started, e.error_code, e.detail,
         )
-    except Exception as e:  # noqa: BLE001 —— 后台 task 全捕，不阻塞下一节拍
+    except Exception as e:  # noqa: BLE001 —— 后台 task 全捕，不阻塞下一拍
         logger.warning(
-            "[activator] 海防研判异常（下秒自然重试）elapsed=%.1fs %s: %s",
+            "[activator] 海防研判异常（下一拍自然重试）elapsed=%.1fs %s: %s",
             time.monotonic() - started, type(e).__name__, e,
         )
 
 
-async def maybe_activate(inc_count: int) -> None:
-    """每包增量到达后由 subscriber 调用：busy-lock 跳拍 + 激活海防研判图。"""
-    if not settings.tracks_auto_activation_enabled:
-        return
-    if _activate_lock.locked():
-        logger.info("[activator] 跳拍：上一轮研判未完成（增加新航迹点，丢弃过时航迹）")
-        return
-    # 积压的旧节拍直接扔掉，每轮研判永远基于最新态势快照，不追旧账。
-    async with _activate_lock:
-        await _run_maritime_round(inc_count)
+async def run_maritime_timer() -> None:
+    """lifespan 后台 task 入口：定时器节拍驱动海防研判；永不正常返回。
+
+    每拍四道闸（顺序敏感：便宜的在前）：
+    ① 总开关关闭 → 跳过（只入队不研判）
+    ② worker 锁维护失败/易主 → passive 跳过（多 worker 防双跑）
+    ③ 近端推送活跃闸：近 tracks_push_fresh_sec 秒 subscriber 无收包 → 跳过
+      （窗口 300s TTL 太粗，剧本停推后最长 5 分钟仍白跑 LLM；近端活跃
+      判定停推即秒级静默，恢复推送即下一拍复活）
+    ④ busy-lock 占用 → 跳拍 drop-stale（上一轮未完成，取最新快照不追旧账）
+    """
+    # 配置防呆警示：fresh 闸窗口 > 定时周期时，仅当恰好在周期内收包才放行
+    # （语义近似窗口非空闸，不阻断运行——调参责任在运维）
+    if settings.tracks_push_fresh_sec > settings.tracks_maritime_interval_sec:
+        logger.warning(
+            "[activator] tracks_push_fresh_sec=%.1f > interval=%.1f："
+            "闸③退化为周期内偶发放行，建议调小 fresh 或调大 interval",
+            settings.tracks_push_fresh_sec, settings.tracks_maritime_interval_sec,
+        )
+    active = await _acquire_worker_lock()
+    if not active:
+        logger.info("[activator] worker 锁被占，降级 passive（只入队不研判）")
+    try:
+        while True:
+            await asyncio.sleep(settings.tracks_maritime_interval_sec)
+            if not settings.tracks_auto_activation_enabled:
+                continue
+            active = await _maintain_worker_lock(active)
+            if not active:
+                continue
+            if time.monotonic() - _last_push_ts > settings.tracks_push_fresh_sec:
+                continue
+            if _activate_lock.locked():
+                logger.info("[activator] 跳拍：上一轮研判未完成（丢弃过时航迹，取最新快照）")
+                continue
+            async with _activate_lock:
+                await _run_maritime_round()
+    finally:
+        # 唯一的锁释放点：任务取消（Lua 比对本进程 WORKER_ID，锁已易主则 no-op）
+        await _release_worker_lock()

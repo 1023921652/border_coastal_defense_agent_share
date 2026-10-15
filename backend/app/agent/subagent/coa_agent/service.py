@@ -28,29 +28,9 @@ logger = logging.getLogger(__name__)
 _in_flight: set[str] = set()
 _in_flight_lock = asyncio.Lock()
 
-# 卡片 targets → 方案算子输入的目标摘要（对齐 operator CoaCardTarget 契约，
-# extra=forbid：多带字段 422）
-_BRIEF_TARGET_KEYS = ("target_id", "flag", "intent", "threat_score", "threat_level")
-# 方案卡回显的目标摘要（前端渲染关联态势用）
-_SUMMARY_TARGET_KEYS = _BRIEF_TARGET_KEYS
-
-
-def _brief_targets(targets: list[dict]) -> list[dict]:
-    return [
-        {k: t.get(k) for k in _BRIEF_TARGET_KEYS}
-        for t in targets or []
-    ]
-
-
-def _card_brief(card: dict) -> dict:
-    """card_json → 方案算子输入（智能体原样传给 generate_coa）。"""
-    return {
-        "situation_id": card.get("situation_id", ""),
-        "priority": card.get("priority", "P2"),
-        "headline": card.get("headline", ""),
-        "global_index": (card.get("synthesis") or {}).get("global_index", 0),
-        "targets": _brief_targets(card.get("targets")),
-    }
+# 方案卡回显的目标摘要（前端渲染关联态势用；卡片 targets 为研判链
+# build_card_targets 新契约，取核心展示子集）
+_SUMMARY_TARGET_KEYS = ("tid", "name", "iff", "intent_label", "threat_index", "threat_level_label")
 
 
 def _card_summary(card: dict) -> dict:
@@ -61,50 +41,51 @@ def _card_summary(card: dict) -> dict:
         "headline": card.get("headline", ""),
         "reason": card.get("reason", ""),
         "generated_at": card.get("generated_at", ""),
-        "targets": _brief_targets(card.get("targets")),
+        "targets": [
+            {k: t.get(k) for k in _SUMMARY_TARGET_KEYS}
+            for t in card.get("targets") or []
+        ],
     }
 
 
 def _situation_md(card: dict, suggestion: str = "", constraints: str = "") -> str:
     """card_json + 值班员指令/约束 → 注入智能体的态势摘要 markdown。
 
-    suggestion / constraints 非空时依次在算子输入 JSON 之前追加「值班员处置
-    指令」「值班员处置约束」段（LLM 生成时采纳/遵守）；均不进 _card_brief
-    （operator CoaCardRequest extra=forbid 契约零变化）。末尾附算子输入
-    JSON，LLM 原样传递，编造面最小。
+    摘要供 LLM 理解态势背景并提取 situation_id（调 generate_coa 用）；
+    指令/约束由 LLM 拿算子底稿（plan_text）后润色遵循——plan_generation
+    契约无指令/约束参数，采纳体现发生在智能体层。
     """
-    brief = _card_brief(card)
     synth = card.get("synthesis") or {}
     lines = [
         f"[态势 {card.get('situation_id')}]（{card.get('priority')}）{card.get('headline', '')}",
         f"触发原因：{card.get('reason', '')}",
-        f"全域指数 {synth.get('global_index', 0)}/100：{synth.get('text', '')}",
+        f"全局威胁等级「{synth.get('global_level_label', '低')}」：{synth.get('main_attack_text', '')}",
         "研判目标：",
     ]
-    for t in _brief_targets(card.get("targets")):
+    for t in card.get("targets") or []:
         lines.append(
-            f"- {t['target_id']}（{t.get('flag', 'unknown')}）：{t.get('intent', '未知')}"
-            f"，威胁 {t.get('threat_score', 0)}（{t.get('threat_level', 'low')}）"
+            f"- {t.get('tid')}（{t.get('iff', 'unknown')}）{t.get('name', '')}："
+            f"{t.get('intent_label', '未知')}，威胁指数 {float(t.get('threat_index') or 0):.2f}"
+            f"（{t.get('threat_level_label', '低')}）"
         )
     if card.get("degraded_targets"):
         lines.append(f"注意：{','.join(card['degraded_targets'])} 研判降级，相关条目可靠性受限")
+    lines += [
+        "",
+        f"生成方案：调用 generate_coa 工具，situation_id 传 {card.get('situation_id')}。",
+    ]
     if suggestion:
         lines += [
             "",
-            "值班员处置指令（生成方案时须采纳体现；与规则算子约束冲突时以约束为准）：",
+            "值班员处置指令（方案中采纳体现；与规则算子约束冲突时以算子约束为准并在方案中说明）：",
             suggestion,
         ]
     if constraints:
         lines += [
             "",
-            "值班员处置约束（生成方案时必须严格遵守；与规则算子约束冲突时以更严格者为准）：",
+            "值班员处置约束（方案中必须严格遵守；与规则算子约束冲突时以更严格者为准）：",
             constraints,
         ]
-    lines += [
-        "",
-        "处置方案算子输入（原样传给 generate_coa 的 card_brief 参数）：",
-        json.dumps(brief, ensure_ascii=False),
-    ]
     return "\n".join(lines)
 
 

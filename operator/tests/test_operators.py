@@ -1,487 +1,445 @@
-"""算子服务单元测试（确定性规则版）：features 特征层 / intent 决策表 7 路径 /
-threat 五因子锚点与不变量 / synthesis 权重与排序 / coa 模板 / schema 严格性。"""
+"""四算子单元测试：D-S 意图 / C1-C4 威胁 / 态势综合 / 知识图谱防御筹划。
 
+固定想定 + 3 目标剧本（T01 直线突防 hostile 快艇 / T02 徘徊 unknown 无人机 /
+T03 平行巡航 friendly 巡逻艇），行为断言优先于脆弱数值断言。
+"""
 from __future__ import annotations
 
+import math
+
 import pytest
+from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-from app.operators.coa import _COA_TABLE, build_coa
-from app.operators.features import RECENT_K, extract_features
-from app.operators.intent import assess_intent
-from app.operators.synthesis import synthesize_situation
-from app.operators.threat import _level, assess_threat
+from app.main import app
+from app.operators.features import extract_features
+from app.operators.intent import fuse_intent
+from app.operators.plan import (
+    RuleSyntaxError,
+    eval_condition,
+    generate_plan,
+)
+from app.operators.synthesis import _circular_mean, assess_situation, compass_text
+from app.operators.threat import evaluate_threat_core
 from app.schemas import (
-    CoaRequest,
-    IntentRequest,
-    IntentResponse,
-    SynthesisRequest,
-    TargetAssessment,
-    ThreatRequest,
-    TrackPoint,
+    AssessSituationInput,
+    DefenseKnowledge,
+    PlanGenerationInput,
+    Scenario,
+    TargetSchema,
+    Zone,
 )
 
+client = TestClient(app)
 
-def _point(**kw) -> TrackPoint:
-    base = dict(target_id="T-1", lon=121.5, lat=31.2, sog=5.0, cog=90.0,
-                ts="2026-10-08T15:00:00+08:00")
-    base.update(kw)
-    return TrackPoint(**base)
+# ---- 固定想定：2 要地 + 圆/带双区 + 领海基线 ----
 
+SCENARIO_DICT = {
+    "center": [0.0, 0.0],
+    "assets": [
+        {"name": "指挥中心", "x": 0.0, "y": 0.0, "importance": 1.0, "alert_radius": 12.0},
+        {"name": "港口", "x": 8.0, "y": -6.0, "importance": 0.6, "alert_radius": 8.0},
+    ],
+    "border": [[-10.0, -8.0], [0.0, -6.0], [10.0, -8.0]],
+    "zones": [
+        {"name": "核心禁区", "center": [0.0, 0.0], "radius": 10.0},
+        {"name": "外围警戒带", "baseline": [[-12.0, 4.0], [12.0, 4.0]], "band_width": 5.0},
+    ],
+    "enemy_side": "east",
+    "name": "测试想定",
+}
 
-def _win(n=30, flag="unknown", tags=(), cog=90.0, sog=5.0, pattern="line") -> list[TrackPoint]:
-    """构造窗口：line=直线（loiter≈0）；shuttle=往返（loiter≈1）。"""
-    pts = []
-    for i in range(n):
-        lon = 121.5 + (0.001 * i if pattern == "line" else (0.001 if i % 2 else -0.001))
-        pts.append(_point(
-            lon=round(lon, 4), lat=31.2, sog=sog, cog=cog,
-            flag=flag, anomaly_tags=list(tags),
-        ))
-    return pts
-
-
-def _assess(win, target_id="T-1", **kw):
-    return assess_intent(IntentRequest(target_id=target_id, track_window=win, **kw))
+SCENARIO = Scenario.model_validate(SCENARIO_DICT)
 
 
-def _threat(win, intent="正常过境", conf=0.9):
-    from app.schemas import IntentBrief
-    return assess_threat(ThreatRequest(
-        target_id="T-1", track_window=win,
-        intent_result=IntentBrief(intent=intent, confidence=conf),
+def _track(points: list[tuple[float, float, float, float, float]]) -> list[dict]:
+    """(t, x, y, alt, speed) → TrackPoint dict 列表。"""
+    return [
+        {"t": t, "x": x, "y": y, "alt": alt, "speed": s}
+        for t, x, y, alt, s in points
+    ]
+
+
+# T01：hostile 导弹快艇，从 (15,-15) 直线冲指挥中心（15 m/s，t 步长 100s）
+T01 = TargetSchema.model_validate({
+    "id": "T01", "name": "毒鲨级导弹快艇", "type": "missile_boat",
+    "iff": "hostile", "rcs": 0.08,
+    "track": _track([
+        (i * 100, 15.0 - 1.5 * i, -15.0 + 1.5 * i, 0.0, 15.0)
+        for i in range(10)
+    ]),
+})
+
+# T02：unknown 无人机，绕 (14,8) 半径 0.3km 徘徊（5 m/s，飞行高度 120m）——
+# 圆心选在警戒带内（距基线投影 4.5km）且核心禁区外（距指挥中心 16.1km），
+# 意图 recon + 威胁 moderate → plan 走 monitor_only 分支
+T02 = TargetSchema.model_validate({
+    "id": "T02", "name": "不明旋翼无人机", "type": "uav",
+    "iff": "unknown", "rcs": 0.3,
+    "track": _track([
+        (i * 30, 14.0 + 0.3 * math.cos(math.radians(i * 45)),
+         8.0 + 0.3 * math.sin(math.radians(i * 45)), 120.0, 5.0)
+        for i in range(9)
+    ]),
+})
+
+# T03：friendly 巡逻艇，沿基线平行向东北巡航（8 m/s）
+T03 = TargetSchema.model_validate({
+    "id": "T03", "name": "我方巡逻艇", "type": "patrol",
+    "iff": "friendly", "rcs": 5.5,
+    "track": _track([
+        (i * 60, -26.0 + 2.0 * i, -12.0 + 0.4 * i, 0.0, 8.0)
+        for i in range(6)
+    ]),
+})
+
+ALL_TARGETS = [T01, T02, T03]
+
+# ---- 知识库：海巡艇（软杀伤）+ 红旗-9（硬拦截）----
+
+KNOWLEDGE = DefenseKnowledge.model_validate({
+    "units": [
+        {"uid": "UNIT-CG-01", "name": "海巡0101执法艇", "kind": "执法艇",
+         "asset": "港口", "magazine": 2},
+        {"uid": "UNIT-HQ9", "name": "红旗-9防空连", "kind": "防空单元",
+         "asset": "指挥中心", "magazine": 4},
+    ],
+    "capabilities": [
+        {"unit_uid": "UNIT-CG-01", "capability_name": "VHF安全通告",
+         "engages": ["missile_boat", "cargo", "fishing"], "pk": 0.6,
+         "soft": True, "layer": "middle"},
+        {"unit_uid": "UNIT-HQ9", "capability_name": "中程防空拦截",
+         "engages": ["missile_boat", "uav", "fighter"], "pk": 0.9,
+         "soft": False, "layer": "outer"},
+    ],
+    "feature_rules": [
+        {"condition": "rcs < 0.1", "degrade_factor": 0.8,
+         "affected_capability": "中程防空拦截"},
+    ],
+    "intent_policies": [
+        {"intent_type": "benign", "policy_description": "保持跟踪监视",
+         "allowed_max_force": "监视"},
+        {"intent_type": "recon", "policy_description": "先软杀伤警告，视情升级",
+         "allowed_max_force": "警告驱离"},
+        {"intent_type": "feint", "policy_description": "保持戒备，预留拦截窗口",
+         "allowed_max_force": "火力锁定"},
+        {"intent_type": "attack", "policy_description": "全梯次拦截处置",
+         "allowed_max_force": "硬杀伤"},
+    ],
+})
+
+
+# ==============================================================================
+# 一、schema 校验
+# ==============================================================================
+
+
+def test_zone_shape_two_choose_one():
+    with pytest.raises(ValidationError):  # 都缺
+        Zone(name="坏区")
+    with pytest.raises(ValidationError):  # 都全
+        Zone(name="坏区", center=[0, 0], radius=5.0,
+             baseline=[[0, 0], [1, 1]], band_width=2.0)
+    with pytest.raises(ValidationError):  # 半给（center 无 radius）
+        Zone(name="坏区", center=[0, 0])
+
+
+def test_extra_field_forbidden():
+    with pytest.raises(ValidationError):
+        TargetSchema.model_validate({
+            "id": "X", "name": "x", "type": "cargo", "iff": "unknown",
+            "rcs": 1.0, "track": _track([(0, 1, 1, 0, 5), (10, 2, 2, 0, 5)]),
+            "hack": 1,
+        })
+
+
+def test_track_min_two_points():
+    with pytest.raises(ValidationError):
+        TargetSchema.model_validate({
+            "id": "X", "name": "x", "type": "cargo", "iff": "unknown",
+            "rcs": 1.0, "track": _track([(0, 1, 1, 0, 5)]),
+        })
+
+
+# ==============================================================================
+# 二、意图算子（D-S）
+# ==============================================================================
+
+
+def test_intent_t01_attack():
+    intent, feat = fuse_intent(T01, SCENARIO)
+    assert intent.primary_intent == "attack"
+    assert not intent.ambiguous
+    assert intent.confidence > 0.5
+    # Σbetp = 1 不变量
+    assert sum(intent.betp.values()) == pytest.approx(1.0, abs=1e-3)
+    # 冲突因子序列长度 = 证据体数 - 1
+    assert len(intent.conflicts) == len(intent.evidence) - 1
+    assert all(0.0 <= k < 1.0 for k in intent.conflicts)
+    # 特征：直线突防 + 核心禁区
+    assert feat["maneuver"] == "直线突防"
+    assert feat["zone"] == "核心禁区"
+
+
+def test_intent_t02_recon():
+    intent, feat = fuse_intent(T02, SCENARIO)
+    assert intent.primary_intent == "recon"
+    assert feat["maneuver"] == "低速徘徊侦察"
+    assert feat["zone"] == "外围警戒带"
+    assert feat["domain"] == "air"
+
+
+def test_intent_t03_benign():
+    intent, feat = fuse_intent(T03, SCENARIO)
+    assert intent.primary_intent == "benign"
+    assert feat["is_parallel_border"] is True
+    assert feat["maneuver"] == "平行基线巡航"
+
+
+# ==============================================================================
+# 三、威胁算子（C1-C4）
+# ==============================================================================
+
+
+def _assert_threat_invariants(t: TargetSchema):
+    threat, intent, feat = evaluate_threat_core(t, SCENARIO)
+    c = threat.criteria
+    # 准则层全部 clamp 在 [0,1]
+    for v in (c.target_capability, c.intent_threat, c.temporal_urgency, c.asset_value):
+        assert 0.0 <= v <= 1.0
+    # 指数 = 加权重算对账
+    expect = 0.28 * c.target_capability + 0.32 * c.intent_threat \
+        + 0.25 * c.temporal_urgency + 0.15 * c.asset_value
+    assert threat.threat_index == pytest.approx(expect, abs=2e-4)
+    return threat
+
+
+def test_threat_levels_and_reconciliation():
+    t1 = _assert_threat_invariants(T01)
+    t2 = _assert_threat_invariants(T02)
+    t3 = _assert_threat_invariants(T03)
+    assert t1.threat_level == "severe"   # 直冲核心禁区
+    assert t2.threat_level == "moderate"  # 外围徘徊
+    assert t3.threat_level == "low"       # 我方远海
+    assert t1.primary_asset == "指挥中心"
+
+
+def test_threat_intent_precomputed_consistent():
+    """回灌预计算 intent 与内部自算的威胁指数一致。"""
+    intent, _ = fuse_intent(T01, SCENARIO)
+    with_pre = evaluate_threat_core(T01, SCENARIO, intent)[0]
+    without = evaluate_threat_core(T01, SCENARIO, None)[0]
+    assert with_pre.threat_index == without.threat_index
+
+
+# ==============================================================================
+# 四、态势算子
+# ==============================================================================
+
+
+def test_circular_mean_wraparound():
+    assert _circular_mean([0.0, 350.0]) == pytest.approx(355.0, abs=0.1)
+    assert _circular_mean([10.0, 350.0]) == pytest.approx(0.0, abs=0.1)
+    assert _circular_mean([90.0, 270.0]) == 0.0  # 向量和为零 → 兜底 0
+    assert _circular_mean([]) == 0.0
+
+
+def test_compass_text():
+    assert compass_text(0.0) == "正北"
+    assert compass_text(90.0) == "正东"
+    assert compass_text(359.0) == "正北"
+
+
+@pytest.mark.asyncio
+async def test_assess_situation():
+    out = await assess_situation(AssessSituationInput(
+        targets=ALL_TARGETS, scenario=SCENARIO
     ))
+    assert out.global_threat_level == "severe"
+    assert out.global_level_label == "严重"
+    # 处置优先级：T01 威胁最大居首
+    assert out.priority_order[0] == "T01"
+    assert set(out.priority_order) == {"T01", "T02", "T03"}
+    # 逐目标摘要齐全，T01 双红警（越入禁区 + 严重威胁）
+    assert len(out.target_summaries) == 3
+    t01_alerts = next(s for s in out.target_summaries if s.tid == "T01").alerts
+    assert any("已越入核心禁区" in a for a in t01_alerts)
+    assert any(a.startswith("【红】") for a in t01_alerts)
+    # 要地威胁映射含指挥中心
+    assert "指挥中心" in out.asset_threats
+    assert out.main_attack_text  # 主攻方向文字非空
+
+
+# ==============================================================================
+# 五、防御筹划算子
+# ==============================================================================
+
+
+def test_plan_generation_full_flow():
+    out = generate_plan(ALL_TARGETS, SCENARIO, KNOWLEDGE)
+    s = out.summary
+    assert s.n_targets == 3
+    assert s.n_skipped == 1        # T03 friendly
+    assert s.n_monitored == 1      # T02 recon+moderate
+    assert s.n_intercepted == 1    # T01
+    assert s.n_constrained == 0
+
+    by_tid = {p.tid: p for p in out.target_plans}
+    # T03：友方跳过
+    t03 = by_tid["T03"]
+    assert not t03.assigned and not t03.monitor_only
+    assert t03.skip_reason == "我方目标，不列入处置"
+    # T02：仅监视
+    t02 = by_tid["T02"]
+    assert t02.monitor_only and not t02.assigned
+    # T01：软杀伤 + 梯次拦截
+    t01 = by_tid["T01"]
+    assert t01.assigned
+    assert t01.soft_kill is not None
+    assert t01.soft_kill.capability == "VHF安全通告"
+    assert len(t01.intercept_layers) == 1
+    layer = t01.intercept_layers[0]
+    assert layer.layer == "outer"
+    assert layer.unit == "红旗-9防空连"
+    # 首层发射在软杀伤预留窗口之后
+    assert layer.launch_time_offset >= 60
+    assert layer.intercept_time_offset > layer.launch_time_offset
+    # feature_rules 生效：rcs 0.08 < 0.1 → pk 0.9 × 0.8
+    assert layer.effective_pk == pytest.approx(0.72, abs=1e-3)
+    # 累计抗击概率 = 1 - Π(1 - pk_i)
+    cum = 1.0 - math.prod(1 - ly.effective_pk for ly in t01.intercept_layers)
+    assert t01.cumulative_pk == pytest.approx(cum, abs=1e-3)
+
+    # 时间轴升序 + 软杀伤先于发射
+    times = [e.t_offset_s for e in out.timeline]
+    assert times == sorted(times)
+    # 资源审计：红旗-9 消耗 1 发
+    hq9 = next(r for r in out.resource_usage if r.uid == "UNIT-HQ9")
+    assert hq9.used == 1 and hq9.magazine == 3
+    # 中文方案报告
+    assert "防御处置方案" in out.plan_text
+    assert "T01" in out.plan_text
+
+
+def test_plan_ammo_exhausted():
+    """弹药耗尽：两个 hostile 快艇抢 1 发库存，后者仅剩软杀伤。"""
+    t04 = T01.model_copy(update={"id": "T04", "name": "同级2号艇"})
+    kb = KNOWLEDGE.model_copy(deep=True)
+    hq9 = next(u for u in kb.units if u.uid == "UNIT-HQ9")
+    hq9.magazine = 1
+    out = generate_plan([T01, t04], SCENARIO, kb)
+    by_tid = {p.tid: p for p in out.target_plans}
+    # 威胁同分时 TCPA 同分——两艇必有其一拿到拦截、另一弹药耗尽
+    with_layers = [p for p in out.target_plans if p.intercept_layers]
+    without = [p for p in out.target_plans if not p.intercept_layers]
+    assert len(with_layers) == 1
+    assert len(without) == 1
+    loser = without[0]
+    assert loser.assigned and loser.soft_kill is not None  # 软杀伤兜底仍算已处置
+    assert loser.intercept_layers == []
+
+
+def test_plan_no_capability_constrained():
+    """知识库不覆盖的类型（潜艇）→ 受限不处置。"""
+    sub = T01.model_copy(update={"id": "T05", "name": "不明潜艇", "type": "submarine"})
+    out = generate_plan([sub], SCENARIO, KNOWLEDGE)
+    p = out.target_plans[0]
+    assert not p.assigned and not p.monitor_only
+    assert "无适配" in p.skip_reason
+    assert out.summary.n_constrained == 1
+
+
+def test_eval_condition_whitelist():
+    assert eval_condition("rcs < 0.1", {"rcs": 0.08}) is True
+    assert eval_condition("rcs < 0.1", {"rcs": 0.5}) is False
+    assert eval_condition("rcs >= 0.05 and speed > 10", {"rcs": 0.08, "speed": 15.0}) is True
+    # 白名单内字段但上下文未提供 → 规则不触发
+    assert eval_condition("wave_height > 1.5", {"rcs": 0.5}) is False
+    # 恶意表达式 / 白名单外字段 / 非法节点 → RuleSyntaxError
+    with pytest.raises(RuleSyntaxError):
+        eval_condition("__import__('os').system('ls') == 1", {"rcs": 0.5})
+    with pytest.raises(RuleSyntaxError):
+        eval_condition("foo < 1", {"rcs": 0.5})
+    with pytest.raises(RuleSyntaxError):
+        eval_condition("rcs.name < 1", {"rcs": 0.5})
+    with pytest.raises(RuleSyntaxError):
+        eval_condition("rcs <", {"rcs": 0.5})
 
 
-# ============ features 特征层 ============
-
-
-def test_features_tag_ratio_and_recent():
-    win = _win(n=30, tags=["geo_violation"])
-    f = extract_features(win)
-    assert f.n == 30 and f.ratio("geo_violation") == pytest.approx(1.0)
-    assert f.in_recent("geo_violation")
-
-    # 前 20 点带标签、后 10 点不带 → 曾有但最近不在
-    win2 = [_point(anomaly_tags=(["geo_violation"] if i < 20 else []))
-            for i in range(30)]
-    f2 = extract_features(win2)
-    assert f2.has("geo_violation")
-    assert f2.ratio("geo_violation") == pytest.approx(20 / 30)
-    assert not f2.in_recent("geo_violation")
-
-
-def test_features_turn_wraparound():
-    # 350° → 10°：环绕归一后是 20° 而非 340°
-    win = [_point(cog=350.0), _point(cog=10.0)]
-    f = extract_features(win)
-    assert f.max_turn_deg == pytest.approx(20.0)
-    assert f.sharp_turn_cnt == 0  # 20 < 25 阈值
-
-
-def test_features_loiter_line_vs_shuttle():
-    line = extract_features(_win(n=30, pattern="line"))
-    shuttle = extract_features(_win(n=30, pattern="shuttle", sog=3.0))
-    assert line.loiter_index < 0.2
-    assert shuttle.loiter_index > 0.9
-
-
-def test_features_recent_k_cap():
-    win = _win(n=50, tags=["ais_off"])
-    f = extract_features(win)
-    # tags_recent 只看最后 RECENT_K 个点
-    assert f.n == 50
-    win2 = [p.model_copy(update={"anomaly_tags": ["ais_off"] if i >= 50 - RECENT_K else []})
-            for i, p in enumerate(_win(n=50))]
-    assert extract_features(win2).in_recent("ais_off")
-
-
-# ============ intent：决策表 7 路径 ============
-
-
-class TestIntentDecisionTable:
-    async def test_rule1_ais_off(self):
-        r = await _assess(_win(tags=["ais_off"]))
-        assert r.intent == "关AIS静默"
-        assert r.confidence == pytest.approx(0.95)  # 全窗覆盖：0.80+0.15
-        assert any("ais_off" in t for t in r.triggers)
-
-    async def test_rule1_ais_off_brief(self):
-        # 短暂中断（1/30 点）：基础档置信度，不叠加持续加成
-        win = [_point(anomaly_tags=(["ais_off"] if i == 0 else []))
-               for i in range(30)]
-        r = await _assess(win)
-        assert r.intent == "关AIS静默"
-        assert 0.80 <= r.confidence < 0.95
-
-    async def test_rule2_geo_violation(self):
-        r = await _assess(_win(tags=["geo_violation"]))
-        assert r.intent == "抵近敏感目标"
-        assert r.confidence >= 0.90  # 全窗覆盖 0.82+0.13
-        assert "当前仍在越界" in r.reason
-
-    async def test_rule2_geo_history(self):
-        win = [_point(anomaly_tags=(["geo_violation"] if i < 20 else []))
-               for i in range(30)]
-        r = await _assess(win)
-        assert r.intent == "抵近敏感目标"
-        assert "已离开红线" in r.reason
-
-    async def test_rule3_cpa_alarm(self):
-        r = await _assess(_win(tags=["cpa_alarm"]))
-        assert r.intent == "抵近敏感目标"
-        assert r.confidence == pytest.approx(0.78)
-
-    async def test_rule4_flee_black(self):
-        # black + 双标签短暂出现：black 分支不看占比
-        win = [_point(flag="black", anomaly_tags=(["speed_surge", "sharp_turn"] if i == 0 else []))
-               for i in range(30)]
-        r = await _assess(win)
-        assert r.intent == "逃逸对抗"
-        assert 0.65 <= r.confidence <= 0.85  # 基础 0.65 + black 修正 0.05
-
-    async def test_rule4_flee_unknown_needs_ratio(self):
-        # unknown + 短暂双标签（占比 <0.3）→ 不判逃逸（防误报），落默认过境
-        win = [_point(anomaly_tags=(["speed_surge", "sharp_turn"] if i == 0 else []))
-               for i in range(30)]
-        r = await _assess(win)
-        assert r.intent == "正常过境"
-
-    async def test_rule4_flee_unknown_sustained(self):
-        r = await _assess(_win(tags=["speed_surge", "sharp_turn"]))
-        assert r.intent == "逃逸对抗"
-        assert 0.65 <= r.confidence <= 0.78  # 无 flag 修正
-
-    async def test_rule5_recon_loiter(self):
-        r = await _assess(_win(n=30, pattern="shuttle", sog=3.0))
-        assert r.intent == "侦察嫌疑"
-        assert 0.55 <= r.confidence <= 0.68  # 运动学推断压低（gate 0.7 门只记账）
-
-    async def test_rule5_recon_repeated_turns(self):
-        # 反复急转（cog 90/150 交替，单步 60°≥25°）独立触发侦察
-        win = [_point(cog=(90.0 if i % 2 == 0 else 150.0), flag="white")
-               for i in range(10)]
-        r = await _assess(win)
-        assert r.intent == "侦察嫌疑"
-
-    async def test_rule6_patrol_white(self):
-        r = await _assess(_win(flag="white"))
-        assert r.intent == "常规巡逻"
-        assert r.confidence == pytest.approx(0.80)  # 0.85 - white 0.05
-
-    async def test_rule7_transit_default(self):
-        r = await _assess(_win())
-        assert r.intent == "正常过境"
-        assert r.confidence == pytest.approx(0.78)
-
-    async def test_rule7_transit_black_no_tags(self):
-        r = await _assess(_win(flag="black"))
-        assert r.intent == "正常过境"
-        assert r.confidence == pytest.approx(0.65)  # 0.60 + black 0.05
-
-    async def test_gate_coupling_direct_evidence_ge_075(self):
-        """直接证据路径（规则 1-3）置信度 ≥0.75——gate 意图突变事件可触发。"""
-        for tags in (["ais_off"], ["geo_violation"], ["cpa_alarm"]):
-            r = await _assess(_win(tags=tags))
-            assert r.confidence >= 0.75, f"{tags} 直接证据置信度不足"
-
-    async def test_determinism(self):
-        win = _win(tags=["geo_violation"], flag="black")
-        r1 = await _assess(win)
-        r2 = await _assess(win)
-        assert r1.model_dump_json() == r2.model_dump_json()
-
-
-# ============ threat：锚点 / 因子 / 不变量 ============
-
-
-class TestThreatScoring:
-    @pytest.mark.parametrize("score,level", [
-        (0, "low"), (39, "low"), (40, "medium"), (69, "medium"),
-        (70, "high"), (84, "high"), (85, "critical"), (100, "critical"),
-    ])
-    def test_level_anchors(self, score, level):
-        assert _level(score) == level
-
-    async def test_anchor_black_geo_critical_91(self):
-        """锚点场景：black+抵近(高conf)+当前越界+持续 = 38+30+15+8 = 91 critical
-        （与 LLM 时代实测 92 对齐；gate 升级线 75 可触发）。"""
-        win = _win(flag="black", tags=["geo_violation"])
-        r = await _threat(win, intent="抵近敏感目标", conf=0.85)
-        assert r.threat_score == 91 and r.threat_level == "critical"
-
-    async def test_anchor_white_normal_low(self):
-        r = await _threat(_win(flag="white"), intent="正常过境", conf=0.9)
-        assert r.threat_score == 5 and r.threat_level == "low"
-
-    async def test_geo_active_vs_history_delta(self):
-        active = await _threat(_win(flag="black", tags=["geo_violation"]),
-                               intent="抵近敏感目标", conf=0.85)
-        hist_win = [_point(flag="black", anomaly_tags=(["geo_violation"] if i < 20 else []))
-                    for i in range(30)]
-        history = await _threat(hist_win, intent="抵近敏感目标", conf=0.85)
-        assert active.threat_score - history.threat_score == 10  # 30 vs 20
-        assert "当前仍在越界" in active.reason or any("当前仍在越界" in f.detail for f in active.factors)
-
-    async def test_low_confidence_intent_halved(self):
-        win = _win(flag="black", tags=["geo_violation"])
-        r = await _threat(win, intent="抵近敏感目标", conf=0.5)  # <0.6 → 19
-        assert r.threat_score == 19 + 30 + 15 + 8
-        assert r.threat_level == "high"
-
-    async def test_factors_sum_invariant(self):
-        """不变量：factors 加权和 == threat_score（含溢出截断场景）。"""
-        scenarios = [
-            (_win(flag="black", tags=["geo_violation"]), "抵近敏感目标", 0.85),
-            (_win(flag="black", tags=["ais_off"]), "关AIS静默", 0.9),
-            # 溢出：38+30+15+15+8=106 → 截断到 100
-            (_win(flag="black", tags=["ais_off", "geo_violation", "speed_surge",
-                                      "sharp_turn", "track_resumed"]), "关AIS静默", 0.9),
-            (_win(flag="white"), "常规巡逻", 0.85),
-            (_win(pattern="shuttle", sog=3.0), "侦察嫌疑", 0.6),
-        ]
-        for win, intent, conf in scenarios:
-            r = await _threat(win, intent=intent, conf=conf)
-            assert r.threat_score == sum(f.weight for f in r.factors)
-            assert 0 <= r.threat_score <= 100
-
-    async def test_overflow_caps_at_100(self):
-        win = _win(flag="black", tags=["ais_off", "geo_violation", "speed_surge",
-                                       "sharp_turn", "track_resumed"])
-        r = await _threat(win, intent="关AIS静默", conf=0.9)
-        assert r.threat_score == 100 and r.threat_level == "critical"
-
-    async def test_white_list_factor_zero(self):
-        """white 名单因子 = 0（weight 非负约束，不给负分）。"""
-        r = await _threat(_win(flag="white"), intent="正常过境", conf=0.9)
-        assert all(f.factor != "名单" for f in r.factors)  # 0 分因子不输出
-
-
-# ============ synthesis：权重 / 排序 / 文案 ============
-
-
-def _ta(tid, level="low", score=10, flag="unknown", tags=(), status="ok", intent="正常过境"):
-    return TargetAssessment(
-        target_id=tid, flag=flag, intent=intent, threat_score=score,
-        threat_level=level, anomaly_tags=list(tags), status=status,
-    )
-
-
-class TestSynthesis:
-    async def test_weight_composition(self):
-        """三路加权：0.5×top + 0.3×min(20×高危数,60) + 0.2×异常密度。"""
-        targets = [
-            _ta("T-A", "critical", 90, "black", ["geo_violation"]),  # per=3
-            _ta("T-B", "low", 20, "white"),
-            _ta("T-C", "medium", 50),
-        ]
-        r = await synthesize_situation(SynthesisRequest(targets=targets))
-        # 0.5×90 + 0.3×20 + 0.2×((3+0+0)/3×25) = 45+6+5 = 56
-        assert r.global_index == 56
-        assert r.focus_order == ["T-A", "T-C", "T-B"]
-
-    async def test_high_count_capped(self):
-        # 4 个高危 → min(20×4, 60) = 60（cap 生效）
-        targets = [
-            _ta(f"T-{i}", "critical", 85, tags=["geo_violation"]) for i in range(4)
-        ] + [_ta("T-9", "low", 10)]
-        r = await synthesize_situation(SynthesisRequest(targets=targets))
-        # anomaly per = (3×4+0)/5 = 2.4 → 60；0.5×85+0.3×60+0.2×60 = 42.5+18+12 = 72.5 → round 72
-        assert r.global_index == 72
-
-    async def test_focus_order_black_first_same_level(self):
-        targets = [
-            _ta("T-Y", "high", 80, "unknown"),
-            _ta("T-X", "high", 75, "black"),  # 同级 black 在前，分数低也排前
-        ]
-        r = await synthesize_situation(SynthesisRequest(targets=targets))
-        assert r.focus_order == ["T-X", "T-Y"]
-
-    async def test_focus_order_stable_by_id(self):
-        targets = [_ta("T-2", "low", 30), _ta("T-1", "low", 30)]
-        r = await synthesize_situation(SynthesisRequest(targets=targets))
-        assert r.focus_order == ["T-1", "T-2"]
-
-    async def test_degraded_excluded(self):
-        targets = [
-            _ta("T-1", "medium", 50),
-            _ta("T-F", "critical", 99, status="failed"),
-        ]
-        r = await synthesize_situation(SynthesisRequest(targets=targets))
-        assert "T-F" not in r.focus_order
-        assert "研判降级" in r.summary
-
-    async def test_all_degraded(self):
-        targets = [_ta("T-1", status="failed"), _ta("T-2", status="failed")]
-        r = await synthesize_situation(SynthesisRequest(targets=targets))
-        assert r.global_index == 0 and r.focus_order == []
-        assert "降级" in r.summary
-
-    async def test_calm_summary(self):
-        targets = [_ta("T-1", "low", 20), _ta("T-2", "low", 10)]
-        r = await synthesize_situation(SynthesisRequest(targets=targets))
-        assert r.summary.startswith("态势平稳")
-        assert r.global_index == 10  # 0.5×20
-
-    async def test_high_risk_summary(self):
-        targets = [_ta("T-A", "critical", 90, "black", ["geo_violation"], intent="抵近敏感目标"),
-                   _ta("T-B", "high", 75, intent="侦察嫌疑")]
-        r = await synthesize_situation(SynthesisRequest(targets=targets))
-        assert r.summary.startswith("T-A")
-        assert "高危目标 2 个" in r.summary
-        assert "黑名单" in r.summary
-
-    async def test_determinism(self):
-        targets = [_ta("T-A", "critical", 90, "black", ["geo_violation"]),
-                   _ta("T-B", "low", 20)]
-        req = SynthesisRequest(targets=targets)
-        r1 = await synthesize_situation(req)
-        r2 = await synthesize_situation(req)
-        assert r1.model_dump_json() == r2.model_dump_json()
-
-
-# ============ coa 规则模板（保留） ============
-
-
-@pytest.mark.parametrize("level", ["low", "medium", "high", "critical"])
-def test_coa_all_levels(level):
-    resp = build_coa(CoaRequest(target_id="T-17", threat_level=level, zone="测试区"))
-    assert resp.actions, f"{level} 应有处置行动"
-    assert resp.constraints, f"{level} 应有约束条件"
-    assert all("T-17" in a for a in resp.actions[1:]), "行动应带目标 ID"
-    assert resp.actions[0] == "处置区域：测试区"
-    # 表模板不被污染（浅拷贝生效）
-    assert _COA_TABLE[level].actions[0] != resp.actions[1] or "[T-17]" in resp.actions[1]
-
-
-def test_coa_no_zone():
-    resp = build_coa(CoaRequest(target_id="T-1", threat_level="low"))
-    assert not any(a.startswith("处置区域") for a in resp.actions)
-
-
-# ============ coa-card：态势级方案 ============
-
-
-def _card_req(**kw) -> "CoaCardRequest":
-    from app.schemas import CoaCardRequest, CoaCardTarget
-    base = dict(
-        situation_id="A3F5B7C9D0E1F2A3",
-        priority="P0",
-        headline="T-17 越核心禁区，威胁升至高危",
-        global_index=78,
-        targets=[
-            CoaCardTarget(target_id="T-17", flag="black", intent="抵近敏感目标",
-                          threat_score=82, threat_level="high"),
-            CoaCardTarget(target_id="T-09", flag="white", intent="常规巡逻",
-                          threat_score=20, threat_level="low"),
-        ],
-    )
-    base.update(kw)
-    return CoaCardRequest(**base)
-
-
-class TestCoaCard:
-    def test_p0_multi_target(self):
-        from app.operators.coa import build_coa_card
-        r = build_coa_card(_card_req())
-        # 全局首条拼态势概要（id + headline + 指数 + 档位）
-        assert r.overall[0].startswith("态势 A3F5B7C9D0E1F2A3：T-17")
-        assert "全域指数 78/100" in r.overall[0] and "P0" in r.overall[0]
-        # P0 → critical 档全局行动（含应急预案条目）
-        assert any("应急预案" in a for a in r.overall[1:])
-        assert any("ROE" in c for c in r.constraints)
-        # 分目标：每目标独立条目（black high 升 critical）
-        by_id = {p.target_id: p for p in r.per_target}
-        assert set(by_id) == {"T-17", "T-09"}
-        assert any("[T-17]" in a for a in by_id["T-17"].actions)
-        assert any("围控" in a for a in by_id["T-17"].actions)  # 升档后含 critical 行动
-        assert any("[T-09]" in a for a in by_id["T-09"].actions)
-        assert any("例行监视" in a for a in by_id["T-09"].actions)  # low 档
-        # 意图前置
-        assert by_id["T-17"].actions[0] == "意图研判：抵近敏感目标"
-
-    @pytest.mark.parametrize("priority,word", [
-        ("P0", "应急预案"), ("P1", "前出查证"), ("P2", "持续跟踪"),
-    ])
-    def test_priority_level_mapping(self, priority, word):
-        from app.operators.coa import build_coa_card
-        r = build_coa_card(_card_req(priority=priority))
-        assert any(word in a for a in r.overall[1:]), f"{priority} 应映射到对应档位"
-
-    def test_black_escalation_capped(self):
-        from app.operators.coa import build_coa_card
-        from app.schemas import CoaCardTarget
-        r = build_coa_card(_card_req(targets=[
-            CoaCardTarget(target_id="T-99", flag="black", threat_level="critical"),
-        ]))
-        assert any("围控" in a for a in r.per_target[0].actions)  # critical 封顶不越界
-
-    def test_no_intent_no_prefix(self):
-        from app.operators.coa import build_coa_card
-        from app.schemas import CoaCardTarget
-        r = build_coa_card(_card_req(targets=[
-            CoaCardTarget(target_id="T-01", threat_level="low"),
-        ]))
-        assert not r.per_target[0].actions[0].startswith("意图研判")
-
-    def test_strict_schema_rejects_unknown_field(self):
-        from pydantic import ValidationError
-        from app.schemas import CoaCardRequest
-        with pytest.raises(ValidationError):
-            CoaCardRequest(situation_id="X", priority="P0", targets=[
-                {"target_id": "T-1", "threat_level": "low", "oops": 1},
-            ])
-        with pytest.raises(ValidationError):
-            CoaCardRequest(situation_id="X", priority="P9", targets=[
-                {"target_id": "T-1", "threat_level": "low"},
-            ])
-        with pytest.raises(ValidationError):
-            CoaCardRequest(situation_id="X", priority="P0", targets=[])
-
-    def test_endpoint_roundtrip(self):
-        """HTTP 端点契约：路由注册 + response_model 序列化。"""
-        from fastapi.testclient import TestClient
-        from app.main import app
-        with TestClient(app) as client:
-            resp = client.post("/v1/operators/coa-card", json=_card_req().model_dump())
-            assert resp.status_code == 200
-            body = resp.json()
-            assert set(body) == {"overall", "per_target", "constraints"}
-            assert len(body["per_target"]) == 2
-            # 拼错字段 422
-            bad = _card_req().model_dump()
-            bad["prio"] = bad.pop("priority")
-            assert client.post("/v1/operators/coa-card", json=bad).status_code == 422
-
-
-# ============ schema 严格性（保留） ============
-
-
-def test_track_point_extra_forbid():
-    with pytest.raises(ValidationError):
-        _point(unknown_field=1)
-
-
-def test_track_point_bounds():
-    with pytest.raises(ValidationError):
-        _point(lon=200)
-    with pytest.raises(ValidationError):
-        _point(lat=95)
-
-
-def test_intent_response_enum_guard():
-    IntentResponse(intent="正常过境", confidence=0.9)
-    with pytest.raises(ValidationError):
-        IntentResponse(intent="编造意图", confidence=0.9)
-    with pytest.raises(ValidationError):
-        IntentResponse(intent="正常过境", confidence=1.5)
-
-
-def test_threat_request_requires_intent():
-    with pytest.raises(ValidationError):
-        ThreatRequest(target_id="T-1", track_window=[_point()], intent_result=None)
-
-
-def test_synthesis_request_min_targets():
-    with pytest.raises(ValidationError):
-        SynthesisRequest(targets=[])
+# ==============================================================================
+# 六、HTTP 端点
+# ==============================================================================
+
+
+def _post(path: str, payload: dict):
+    return client.post(path, json=payload)
+
+
+def test_endpoint_assess_intent():
+    resp = _post("/v1/operators/assess-intent",
+                 {"target": T01.model_dump(), "scenario": SCENARIO_DICT})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["tid"] == "T01"
+    assert body["intent"]["primary_intent"] == "attack"
+    assert body["features_summary"]["maneuver"] == "直线突防"
+
+
+def test_endpoint_evaluate_threat():
+    resp = _post("/v1/operators/evaluate-threat",
+                 {"target": T01.model_dump(), "scenario": SCENARIO_DICT})
+    assert resp.status_code == 200
+    assert resp.json()["threat"]["threat_level"] == "severe"
+
+
+def test_endpoint_assess_situation():
+    resp = _post("/v1/operators/assess-situation",
+                 {"targets": [t.model_dump() for t in ALL_TARGETS],
+                  "scenario": SCENARIO_DICT})
+    assert resp.status_code == 200
+    assert resp.json()["global_threat_level"] == "severe"
+
+
+def test_endpoint_plan_generation():
+    payload = PlanGenerationInput(
+        targets=ALL_TARGETS, scenario=SCENARIO, knowledge=KNOWLEDGE
+    ).model_dump()
+    resp = _post("/v1/operators/plan-generation", payload)
+    assert resp.status_code == 200
+    assert resp.json()["summary"]["n_intercepted"] == 1
+
+
+def test_endpoint_plan_no_knowledge_422():
+    resp = _post("/v1/operators/plan-generation",
+                 {"targets": [T01.model_dump()], "scenario": SCENARIO_DICT})
+    assert resp.status_code == 422
+
+
+def test_endpoint_plan_evil_rule_422():
+    kb = KNOWLEDGE.model_copy(deep=True)
+    kb.feature_rules[0].condition = "__import__('os').system('ls') == 1"
+    payload = PlanGenerationInput(
+        targets=[T01.model_dump()], scenario=SCENARIO_DICT, knowledge=kb
+    ).model_dump()
+    resp = _post("/v1/operators/plan-generation", payload)
+    assert resp.status_code == 422
+
+
+def test_endpoint_extra_field_422():
+    resp = _post("/v1/operators/assess-intent",
+                 {"target": T01.model_dump(), "scenario": SCENARIO_DICT, "x": 1})
+    assert resp.status_code == 422
+
+
+# ==============================================================================
+# 七、特征底座回归
+# ==============================================================================
+
+
+def test_extract_features_cpa_tcpa():
+    feat = extract_features(T01, SCENARIO)
+    # 直线冲原点：CPA 极小、TCPA 为正
+    assert feat["cpa"] < 1.0
+    assert feat["tcpa"] > 0
+    assert feat["domain"] == "surface"
+    assert feat["heading"] == pytest.approx(315.0, abs=0.5)

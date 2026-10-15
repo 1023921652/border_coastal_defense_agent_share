@@ -1,148 +1,203 @@
-"""意图识别算子（确定性规则）：航迹窗口 → 意图枚举 + 置信度 + 触发依据。
+"""意图研判算子（assess_intent）——D-S 证据理论实现。
 
-有序决策表，首条命中即出。置信度分档与 backend Gate「意图突变」事件的
-0.7 置信度门耦合：直接证据路径（规则 1-3）基础值 ≥0.78 保证事件可触发；
-运动学推断路径（规则 4-5）压在 0.55-0.78 防误报（侦察嫌疑通常只记账不推送）。
-
-「群组协同」无证据路径：单目标窗口无群体信息，本算子永不输出该意图，
-待上游提供群体标签后再扩展决策表。
-
-铁律：纯函数、无 IO、同输入同输出。
+从物理属性 / 时空航迹 / 地理防区独立构建 6 类证据体，Dempster 逐对
+组合（记录冲突因子 K），BetP 决策概率给出主意图与置信度。
+确定性纯函数，无随机源。
 """
-
 from __future__ import annotations
 
-from app.operators.features import SHARP_TURN_DEG, WindowFeatures, extract_features
-from app.schemas import IntentRequest, IntentResponse
+from app.operators.features import extract_features
+from app.schemas import (
+    ALL_INTENTS,
+    AssessIntentInput,
+    AssessIntentOutput,
+    EvidenceItem,
+    FeaturesSummary,
+    IntentResult,
+    Scenario,
+    TargetSchema,
+)
 
-# ---- 决策表置信度常量（测试锚点，改值须同步 tests/test_operators.py）----
-_AIS_BASE, _AIS_BONUS, _AIS_CAP = 0.80, 0.15, 0.95      # 规则1 关AIS静默
-_GEO_BASE, _GEO_BONUS, _GEO_CAP = 0.82, 0.13, 0.95      # 规则2 抵近(越界)
-_CPA_CONF = 0.78                                          # 规则3 抵近(CPA告警)
-_FLEE_BASE, _FLEE_BONUS, _FLEE_CAP = 0.65, 0.13, 0.78    # 规则4 逃逸对抗
-_RECON_BASE, _RECON_LOITER_W, _RECON_TURN_W, _RECON_CAP = 0.55, 0.13, 0.01, 0.68  # 规则5 侦察嫌疑
-_PATROL_CONF = 0.85                                       # 规则6 常规巡逻
-_TRANSIT_CONF, _TRANSIT_BLACK_CONF = 0.78, 0.60           # 规则7 正常过境
-_FLAG_DELTA = {"black": 0.05, "white": -0.05}             # 名单修正
-_CONF_CAP, _CONF_FLOOR = 0.98, 0.30
+# 意图中文标签
+INTENT_LABELS: dict[str, str] = {
+    "benign": "良性活动",
+    "recon": "侦察活动",
+    "feint": "佯动欺骗",
+    "attack": "攻击突防",
+}
+AMBIGUOUS_LABEL = "意图待定"
 
-# 侦察嫌疑的低速/徘徊门槛
-_RECON_SOG_KN = 8.0
-_RECON_LOITER_MIN = 0.5
-_RECON_MIN_N = 10
-_RECON_SHARP_CNT = 3
+# 决策阈值：裕度不足或不确定度过大 → 意图待定
+_MIN_MARGIN = 0.15
+_MAX_UNCERTAINTY = 0.45
 
-
-def _pct(ratio: float) -> str:
-    return f"{ratio * 100:.0f}%"
+# 区域严格度关键词（zone 文本命中即视为核心禁区）
+_CORE_ZONE_KEYWORDS = ("核心", "禁区", "禁飞", "禁航")
 
 
-def _decide(f: WindowFeatures) -> tuple[str, float, list[str], str]:
-    """按决策表顺序判定，返回 (intent, confidence, triggers, reason)。"""
-    flag = f.latest_flag
+def _is_core_zone(zone_text: str) -> bool:
+    return any(k in zone_text for k in _CORE_ZONE_KEYWORDS)
 
-    # 规则 1：AIS 信号中断 → 关AIS静默（直接证据，最高优先）
-    if f.has("ais_off"):
-        persist = min(1.0, f.ratio("ais_off") * 2)
-        conf = min(_AIS_CAP, _AIS_BASE + _AIS_BONUS * persist)
-        triggers = [f"ais_off 标签覆盖 {_pct(f.ratio('ais_off'))}（{f.n} 点窗口）"]
-        if f.has("track_resumed"):
-            triggers.append("track_resumed：中断后信号恢复")
-        still = "最近仍在静默" if f.in_recent("ais_off") else "已恢复发射"
-        reason = (
-            f"AIS 中断标签覆盖 {_pct(f.ratio('ais_off'))}，{still}，判定关AIS静默"
-        )
-        return "关AIS静默", conf, triggers, reason
 
-    # 规则 2：越界 → 抵近敏感目标（直接证据）
-    if f.has("geo_violation"):
-        persist = min(1.0, f.ratio("geo_violation") * 2)
-        conf = min(_GEO_CAP, _GEO_BASE + _GEO_BONUS * persist)
-        triggers = [f"geo_violation 标签覆盖 {_pct(f.ratio('geo_violation'))}（{f.n} 点窗口）"]
-        still = "当前仍在越界" if f.in_recent("geo_violation") else "曾越界、目前已离开红线"
-        if still.startswith("当前"):
-            triggers.append(f"最近点仍带 geo_violation（{still}）")
-        reason = f"越界标签持续覆盖 {_pct(f.ratio('geo_violation'))}，{still}，判定抵近敏感目标"
-        return "抵近敏感目标", conf, triggers, reason
+# ---- 证据构建（Σ 每条 mass ≤ 1，余量为 m(Θ)） ----
 
-    # 规则 3：CPA 告警 → 抵近敏感目标（直接证据）
-    if f.has("cpa_alarm"):
-        triggers = [f"cpa_alarm 标签出现（覆盖 {_pct(f.ratio('cpa_alarm'))}）"]
-        if f.in_recent("cpa_alarm"):
-            triggers.append("最近点仍处 CPA 告警状态")
-        reason = f"与敏感目标最近会遇距离告警（覆盖 {_pct(f.ratio('cpa_alarm'))}），判定抵近敏感目标"
-        return "抵近敏感目标", _CPA_CONF, triggers, reason
 
-    # 规则 4：急提速 + 急转向（黑名单或持续异常）→ 逃逸对抗（运动学推断）
-    if f.has("speed_surge") and f.has("sharp_turn") and (
-        flag == "black"
-        or (f.ratio("speed_surge") > 0.3 and f.ratio("sharp_turn") > 0.3)
-    ):
-        persist = min(1.0, (f.ratio("speed_surge") + f.ratio("sharp_turn")) / 2)
-        conf = min(_FLEE_CAP, _FLEE_BASE + _FLEE_BONUS * persist)
-        triggers = [
-            f"speed_surge 覆盖 {_pct(f.ratio('speed_surge'))}，峰值 {f.sog_max:.1f} 节",
-            f"sharp_turn 覆盖 {_pct(f.ratio('sharp_turn'))}，单步最大转向 {f.max_turn_deg:.0f}°",
-        ]
-        if flag == "black":
-            triggers.append("黑名单目标（flag=black）")
-        reason = (
-            f"急提速（峰值 {f.sog_max:.1f} 节）伴随急转向"
-            f"（最大 {f.max_turn_deg:.0f}°、计 {f.sharp_turn_cnt} 次），判定逃逸对抗"
-        )
-        return "逃逸对抗", conf, triggers, reason
+def build_evidence(target: TargetSchema, feat: dict) -> list[EvidenceItem]:
+    """6 类证据体：能力 / 敌我 / 区域 / 接近 / 机动 / 趋势。"""
+    ev: list[EvidenceItem] = []
 
-    # 规则 5：低速徘徊 或 反复急转 → 侦察嫌疑（运动学推断，置信度压低防误报）
-    loitering = (
-        f.loiter_index > _RECON_LOITER_MIN
-        and f.sog_mean < _RECON_SOG_KN
-        and f.n >= _RECON_MIN_N
-        and flag != "white"
+    # ① 能力证据：隐身（rcs 小）+ 无人平台 → 侦察/佯动属性强
+    if target.rcs < 0.1:
+        ev.append(EvidenceItem(propositions=["recon", "feint"], mass=0.55))
+    elif target.rcs > 5.0:
+        ev.append(EvidenceItem(propositions=["attack"], mass=0.45))
+
+    # ② 敌我证据：hostile 直接偏向攻击；friendly 强 benign
+    if target.iff == "hostile":
+        ev.append(EvidenceItem(propositions=["attack", "feint"], mass=0.65))
+    elif target.iff == "friendly":
+        ev.append(EvidenceItem(propositions=["benign"], mass=0.85))
+    else:  # unknown：轻微侦察嫌疑
+        ev.append(EvidenceItem(propositions=["recon", "benign"], mass=0.30))
+
+    # ③ 区域证据：越核心禁区 → 攻击；外围监控带 → 侦察
+    if _is_core_zone(feat["zone"]):
+        ev.append(EvidenceItem(propositions=["attack"], mass=0.60))
+    elif feat["zone"] != "公海/无管制区":
+        ev.append(EvidenceItem(propositions=["recon"], mass=0.40))
+
+    # ④ 接近证据：CPA 小 + TCPA 短 → 攻击迫近；CPA 大 → 良性
+    if feat["cpa"] < 5.0 and 0 < feat["tcpa"] < 900:
+        ev.append(EvidenceItem(propositions=["attack"], mass=0.50))
+    elif feat["cpa"] > 20.0:
+        ev.append(EvidenceItem(propositions=["benign"], mass=0.45))
+
+    # ⑤ 机动证据：运动模式直判
+    m = feat["maneuver"]
+    if m == "直线突防":
+        ev.append(EvidenceItem(propositions=["attack"], mass=0.55))
+    elif m in ("低速徘徊侦察", "平行基线巡航"):
+        ev.append(EvidenceItem(propositions=["recon"], mass=0.50))
+    elif m == "多次急转规避":
+        ev.append(EvidenceItem(propositions=["feint", "recon"], mass=0.45))
+    elif m == "加速机动":
+        ev.append(EvidenceItem(propositions=["attack", "feint"], mass=0.40))
+
+    # ⑥ 趋势证据：近期是否持续接近要地
+    dists = feat["distance_to_assets"]
+    if dists:
+        nearest_d = min(dists.values())
+        if nearest_d < 15.0 and 0 < feat["tcpa"] < 1800:
+            ev.append(EvidenceItem(propositions=["attack", "recon"], mass=0.35))
+        elif nearest_d > 40.0:
+            ev.append(EvidenceItem(propositions=["benign"], mass=0.30))
+
+    # 每条 mass 已 ≤ 0.85，证据间独立；不足 6 类时按已有证据融合
+    return ev
+
+
+# ---- Dempster 组合 ----
+
+
+def _combine2(m1: dict[frozenset, float], m2: dict[frozenset, float]) -> tuple[dict[frozenset, float], float]:
+    """两批 mass 函数 Dempster 正交组合。返回 (合并后 mass, 冲突因子 K)。
+
+    命题用 frozenset 表示（含空集 Θ=全集）；交集为空即冲突，质量归入
+    归一化分母 (1-K)。
+    """
+    theta = frozenset(ALL_INTENTS)
+    acc: dict[frozenset, float] = {}
+    k = 0.0
+    for a, ma in m1.items():
+        for b, mb in m2.items():
+            inter = a & b
+            q = ma * mb
+            if not inter and a != frozenset() and b != frozenset():
+                k += q  # 空交集（双方均非 Θ）→ 冲突质量
+                continue
+            key = inter if inter else theta  # 任一方为 Θ → 交集为另一方；双 Θ → Θ
+            acc[key] = acc.get(key, 0.0) + q
+    denom = 1.0 - k
+    if denom <= 1e-9:
+        # 完全冲突（理论罕见）：放弃组合保留 m1，K 记 0.99 防归一爆炸
+        return dict(m1), 0.99
+    return {key: v / denom for key, v in acc.items()}, round(k, 4)
+
+
+def _to_mass_funcs(evidence: list[EvidenceItem]) -> list[dict[frozenset, float]]:
+    """证据体列表 → mass 函数列表：子集命题 + 余量 m(Θ)。"""
+    theta = frozenset(ALL_INTENTS)
+    out: list[dict[frozenset, float]] = []
+    for e in evidence:
+        f: dict[frozenset, float] = {frozenset(e.propositions): e.mass}
+        rest = 1.0 - e.mass
+        if rest > 1e-9:
+            f[theta] = rest
+        out.append(f)
+    return out
+
+
+def _betp(m: dict[frozenset, float]) -> dict[str, float]:
+    """决策概率（pignistic 变换）：BetP(A) = Σ_{B: A∈B} m(B)/|B| / (1-m(Θ))。
+
+    复合命题的质量均摊给其每个单例，保证 Σ BetP = 1。"""
+    theta = frozenset(ALL_INTENTS)
+    m_theta = m.get(theta, 0.0)
+    denom = 1.0 - m_theta
+    if denom <= 1e-9:
+        return {i: 0.25 for i in ALL_INTENTS}  # 全不确定 → 均匀分布
+    out = {i: 0.0 for i in ALL_INTENTS}
+    for props, mass in m.items():
+        if props == theta or not props:  # 值比较：frozenset 不驻留，is 会漏判
+            continue
+        share = mass / len(props)
+        for i in props:
+            out[i] += share
+    return {i: v / denom for i, v in out.items()}
+
+
+def fuse_intent(target: TargetSchema, scenario: Scenario) -> tuple[IntentResult, dict]:
+    """意图融合主函数：返回 (IntentResult, features dict)。"""
+    feat = extract_features(target, scenario)
+    evidence = build_evidence(target, feat)
+
+    theta = frozenset(ALL_INTENTS)
+    if not evidence:  # 无任何证据（理论不可达，防御性兜底）
+        combined, conflicts = {theta: 1.0}, []
+    else:
+        mass_funcs = _to_mass_funcs(evidence)
+        combined = mass_funcs[0]
+        conflicts: list[float] = []
+        for mf in mass_funcs[1:]:
+            combined, k = _combine2(combined, mf)
+            conflicts.append(k)
+
+    betp = _betp(combined)
+    ranked = sorted(betp.items(), key=lambda kv: kv[1], reverse=True)
+    primary, conf = ranked[0]
+    margin = ranked[0][1] - ranked[1][1]
+    uncertainty = combined.get(theta, 0.0)
+    ambiguous = margin < _MIN_MARGIN or uncertainty > _MAX_UNCERTAINTY
+
+    result = IntentResult(
+        primary_intent=primary,
+        primary_label=AMBIGUOUS_LABEL if ambiguous else INTENT_LABELS[primary],
+        confidence=round(conf, 4),
+        margin=round(margin, 4),
+        uncertainty=round(uncertainty, 4),
+        ambiguous=ambiguous,
+        betp={i: round(v, 4) for i, v in betp.items()},
+        conflicts=conflicts,
+        evidence=evidence,
     )
-    if loitering or f.sharp_turn_cnt >= _RECON_SHARP_CNT:
-        conf = min(
-            _RECON_CAP,
-            _RECON_BASE
-            + _RECON_LOITER_W * min(1.0, f.loiter_index)
-            + _RECON_TURN_W * min(f.sharp_turn_cnt, 5),
-        )
-        triggers = []
-        if loitering:
-            triggers.append(
-                f"徘徊指数 {f.loiter_index:.2f}（>0.5），均速 {f.sog_mean:.1f} 节（<8）"
-            )
-        if f.sharp_turn_cnt >= _RECON_SHARP_CNT:
-            triggers.append(f"窗口内急转 {f.sharp_turn_cnt} 次（≥{_RECON_SHARP_CNT}）")
-        reason = (
-            f"低速徘徊（指数 {f.loiter_index:.2f}、均速 {f.sog_mean:.1f} 节）"
-            f"伴 {f.sharp_turn_cnt} 次急转，判定侦察嫌疑"
-        )
-        return "侦察嫌疑", conf, triggers, reason
-
-    # 规则 6：白名单 + 无异常标签 + 机动平缓 → 常规巡逻
-    if flag == "white" and not f.tags_all and f.max_turn_deg < SHARP_TURN_DEG:
-        reason = (
-            f"白名单目标，窗口无异常标签，最大单步转向 {f.max_turn_deg:.0f}°（<{SHARP_TURN_DEG:.0f}°），"
-            "判定常规巡逻"
-        )
-        return "常规巡逻", _PATROL_CONF, ["白名单且无异常标签", "机动平缓"], reason
-
-    # 规则 7：默认 → 正常过境（black 无任何异常标签时压低置信度：行为正常但身份存疑）
-    if flag == "black" and not f.tags_all:
-        reason = f"黑名单目标但窗口无异常标签（均速 {f.sog_mean:.1f} 节），暂判正常过境"
-        return "正常过境", _TRANSIT_BLACK_CONF, [], reason
-    reason = f"航向航速平稳（均速 {f.sog_mean:.1f} 节、最大转向 {f.max_turn_deg:.0f}°），判定正常过境"
-    return "正常过境", _TRANSIT_CONF, [], reason
+    return result, feat
 
 
-async def assess_intent(req: IntentRequest) -> IntentResponse:
-    f = extract_features(req.track_window)
-    intent, conf, triggers, reason = _decide(f)
-    conf += _FLAG_DELTA.get(f.latest_flag, 0.0)
-    conf = max(_CONF_FLOOR, min(_CONF_CAP, conf))
-    return IntentResponse(
-        intent=intent,          # type: ignore[arg-type]  # 决策表只产出 INTENT_VALUES 内的字面量
-        confidence=round(conf, 2),
-        triggers=triggers,
-        reason=reason,
+async def assess_intent(req: AssessIntentInput) -> AssessIntentOutput:
+    intent, feat = fuse_intent(req.target, req.scenario)
+    return AssessIntentOutput(
+        tid=req.target.id,
+        name=req.target.name,
+        intent=intent,
+        features_summary=FeaturesSummary.model_validate(feat),
     )

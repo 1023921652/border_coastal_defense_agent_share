@@ -655,19 +655,29 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     settings.token_usage_flush_interval_sec,
                 )
 
-            # 启动增量航迹订阅者（断线重连 + 60s 看门狗 + worker 锁防多副本重复激活；
-            # auto_activation 开关只控制激活，入队始终进行——值班员手动询问仍可用）
+            # 启动增量航迹订阅者（断线重连 + 60s 看门狗；纯入队，研判由定时器驱动）
+            from app.agent.tracks.activator import run_maritime_timer
             from app.agent.tracks.subscriber import run_tracks_subscriber
             tracks_task = asyncio.create_task(run_tracks_subscriber())
             logger.info(
-                "tracks subscriber started (channel=%s, auto_activation=%s)",
-                settings.tracks_channel, settings.tracks_auto_activation_enabled,
+                "tracks subscriber started (channel=%s)",
+                settings.tracks_channel,
+            )
+            # 启动海防研判定时器（interval 节拍 + worker 锁防多副本重复研判；
+            # auto_activation 开关只控制研判，入队始终进行——值班员手动询问仍可用）
+            maritime_timer_task = asyncio.create_task(run_maritime_timer())
+            logger.info(
+                "maritime timer started (interval=%ss, auto_activation=%s)",
+                settings.tracks_maritime_interval_sec,
+                settings.tracks_auto_activation_enabled,
             )
 
             yield
 
-            # 关闭后台任务（subscriber 最前：先停增量消费，防关闭期还在触发主控 LLM）
+            # 关闭后台任务（subscriber/timer 最前：先停增量消费与研判节拍，
+            # 防关闭期还在触发主控 LLM）
             tracks_task.cancel()
+            maritime_timer_task.cancel()
             gc_task.cancel()
             retry_task.cancel()
             ttl_task.cancel()
@@ -675,8 +685,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             mineru_doc_gc_task.cancel()
             if token_flush_task is not None:
                 token_flush_task.cancel()
-            for t in (tracks_task, gc_task, retry_task, ttl_task, notif_gc_task,
-                      mineru_doc_gc_task, token_flush_task):
+            for t in (tracks_task, maritime_timer_task, gc_task, retry_task,
+                      ttl_task, notif_gc_task, mineru_doc_gc_task, token_flush_task):
                 if t is None:
                     continue
                 try:

@@ -24,27 +24,25 @@ def merge_dicts(left: dict | None, right: dict | None) -> dict:
 class MaritimeState(TypedDict):
     """全图共享状态。
 
-    targets        prepare 填充：[{target_id, track_window, latest}]，后续节点只读
+    targets        prepare 填充：[{target_id, schema(TargetSchema dict), latest}]，后续节点只读
     intent_results {target_id: 算子输出 dict}（Send 并行合并）
     threat_results {target_id: 算子输出 dict}（Send 并行合并）
-    matrix         gate 前构建的研判矩阵 {target_id: {flag,intent,confidence,...}}（gate 填充）
-    gate_passed    门禁是否放行
-    priority       放行优先级 P0/P1/P2（skip 时为空串）
-    gate_reason    命中原因（人话，进卡片 reason 字段）
+    matrix         assemble 前构建的研判矩阵 {target_id: {flag,intent,confidence,...}}（assemble 填充）
+    priority       analyze_node 填充：本轮分级 P0/P1/P2（智能体判定，失败规则兜底）
+    reason         分级依据（人话，进卡片 reason 字段）
     synthesis      assemble 填充：综合算子输出（失败为规则降级版）
     card_targets   assemble 填充：卡片 targets 数组（研判结论 + 最新位置）
     agent_result   analyze_node 填充：海防智能体输出（失败/降级为 None）
     analysis_md    analyze_node 填充：分析 markdown（降级为模板拼装版，仍回写主控）
-    card           analyze_node 装配产物研判卡片（gate 未放行为 None）
+    card           analyze_node 装配产物研判卡片（每轮必推）
     """
 
     targets: list[dict]
     intent_results: Annotated[dict, merge_dicts]
     threat_results: Annotated[dict, merge_dicts]
     matrix: dict
-    gate_passed: bool
     priority: str
-    gate_reason: str
+    reason: str
     synthesis: dict
     card_targets: list
     agent_result: dict | None

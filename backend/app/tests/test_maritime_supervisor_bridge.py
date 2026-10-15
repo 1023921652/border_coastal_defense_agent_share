@@ -27,12 +27,16 @@ _CARD = {
     "priority": "P0",
     "reason": "威胁升级并越线",
     "headline": "T-17 越核心禁区，威胁升至高危",
-    "synthesis": {"global_index": 75, "text": "全域指数抬升", "focus_order": ["T-17"]},
+    "synthesis": {"global_threat_level": "severe", "global_level_label": "严重",
+                  "text": "全域指数抬升", "main_attack_text": "东侧不明快艇高速抵近",
+                  "priority_order": ["T-17", "T-09"]},
     "targets": [
-        {"target_id": "T-17", "flag": "black", "intent": "抵近敏感目标",
-         "threat_score": 82, "threat_level": "high"},
-        {"target_id": "T-09", "flag": "white", "intent": "常规巡逻",
-         "threat_score": 20, "threat_level": "low"},
+        {"tid": "T-17", "name": "不明导弹快艇", "type": "missile_boat",
+         "iff": "hostile", "intent_label": "攻击突防", "intent_confidence": 0.86,
+         "threat_index": 0.82, "threat_level": "severe", "threat_level_label": "严重"},
+        {"tid": "T-09", "name": "海巡巡逻艇", "type": "patrol",
+         "iff": "friendly", "intent_label": "例行巡逻", "intent_confidence": 0.90,
+         "threat_index": 0.20, "threat_level": "low", "threat_level_label": "低"},
     ],
 }
 
@@ -72,11 +76,11 @@ class TestWriteback:
         msgs = snap.values.get("messages") or []
         assert len(msgs) == 2
         q, a = msgs
-        # Human：[海防研判] 摘要（headline + 指数 + 目标行 + 系统标注）
+        # Human：[海防研判] 摘要（headline + 全域等级 + 目标行 + 系统标注）
         assert q.content.startswith("[海防研判 ")
         assert "T-17 越核心禁区，威胁升至高危" in q.content
-        assert "指数 75/100" in q.content
-        assert "T-17（black）：抵近敏感目标，威胁 82（high）" in q.content
+        assert "全域威胁等级「严重」" in q.content
+        assert "T-17（hostile）：攻击突防，威胁指数 0.82（严重）" in q.content
         assert "非值班员提问" in q.content
         # AI：智能体分析 markdown 原样入记忆
         assert a.content == "**T-17 越核心禁区**\n分析正文"
@@ -93,8 +97,8 @@ class TestWriteback:
         """目标摘要逐行列出且超限截断（防 N 目标撑爆主控上下文）。"""
         card = dict(_CARD)
         card["targets"] = [
-            {"target_id": f"T-{i}", "flag": "unknown", "intent": "正常过境",
-             "threat_score": 10, "threat_level": "low"}
+            {"tid": f"T-{i}", "iff": "unknown", "intent_label": "正常过境",
+             "threat_index": 0.10, "threat_level_label": "低"}
             for i in range(10)
         ]
         ok = await writeback_to_supervisor(card, "md")

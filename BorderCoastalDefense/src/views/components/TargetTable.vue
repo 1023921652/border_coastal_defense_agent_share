@@ -2,28 +2,31 @@
 // 重点目标监控：消费 situation store 的 latestByTarget（P2 静默刷新数据面）
 // 无研判数据时显示空态提示（值班员点击启动模拟后 ~30s 内出首卡）
 import { computed } from 'vue'
-import { useSituationStore, type Flag, type ThreatLevel } from '../../store/situation'
+import { useSituationStore, type Iff, type ThreatLevel } from '../../store/situation'
 
 const { state } = useSituationStore()
 
 const rows = computed(() =>
-  Object.values(state.latestByTarget).sort((a, b) => b.threat_score - a.threat_score),
+  Object.values(state.latestByTarget).sort((a, b) => b.threat_index - a.threat_index),
 )
 
-const FLAG_LABEL: Record<Flag, string> = { white: '白名单', black: '黑名单', unknown: '未定性' }
-const FLAG_TAG: Record<Flag, 'success' | 'danger' | 'info'> = {
-  white: 'success', black: 'danger', unknown: 'info',
+const IFF_LABEL: Record<Iff, string> = { friendly: '我方', hostile: '敌方', unknown: '未定性' }
+const IFF_TAG: Record<Iff, 'success' | 'danger' | 'info'> = {
+  friendly: 'success', hostile: 'danger', unknown: 'info',
 }
 
 const THREAT_LABEL: Record<ThreatLevel, string> = {
-  low: '低', medium: '中', high: '高', critical: '危急',
+  low: '低', moderate: '一般', high: '重要', severe: '严重',
 }
 const THREAT_TAG: Record<ThreatLevel, 'info' | 'warning' | 'danger'> = {
-  low: 'info', medium: 'warning', high: 'danger', critical: 'danger',
+  low: 'info', moderate: 'warning', high: 'danger', severe: 'danger',
 }
 
-function fmtSpeed(row: { position: { sog: number } | null }): string {
-  return row.position ? row.position.sog.toFixed(1) : '—'
+/** m/s → 节（展示层换算，operator 侧统一 m/s） */
+const KN_PER_MS = 1 / 0.5144
+
+function fmtSpeed(row: { position: { speed: number } | null }): string {
+  return row.position ? (row.position.speed * KN_PER_MS).toFixed(1) : '—'
 }
 </script>
 
@@ -36,25 +39,25 @@ function fmtSpeed(row: { position: { sog: number } | null }): string {
 
     <el-table :data="rows" size="small" class="bcd-table" :row-class-name="
       ({ row }: { row: { threat_level: ThreatLevel } }) =>
-        row.threat_level === 'critical' || row.threat_level === 'high' ? 'bcd-row-warning' : ''
+        row.threat_level === 'severe' || row.threat_level === 'high' ? 'bcd-row-warning' : ''
     ">
-      <el-table-column prop="target_id" label="航迹号" width="80" />
-      <el-table-column label="定性" width="86">
+      <el-table-column prop="tid" label="航迹号" width="80" />
+      <el-table-column label="敌我" width="86">
         <template #default="{ row }">
-          <el-tag :type="FLAG_TAG[row.flag as Flag]" size="small" effect="dark">
-            {{ FLAG_LABEL[row.flag as Flag] }}
+          <el-tag :type="IFF_TAG[row.iff as Iff]" size="small" effect="dark">
+            {{ IFF_LABEL[row.iff as Iff] }}
           </el-tag>
         </template>
       </el-table-column>
-      <el-table-column prop="intent" label="意图研判" min-width="110">
+      <el-table-column prop="intent_label" label="意图研判" min-width="110">
         <template #default="{ row }">
           <span :class="{ 'bcd-degraded': row.degraded }">
-            {{ row.degraded ? `${row.intent}（降级）` : row.intent }}
+            {{ row.degraded ? `${row.intent_label}（降级）` : row.intent_label }}
           </span>
         </template>
       </el-table-column>
-      <el-table-column label="威胁分" width="80" align="right">
-        <template #default="{ row }">{{ row.threat_score }}</template>
+      <el-table-column label="威胁指数" width="84" align="right">
+        <template #default="{ row }">{{ row.threat_index.toFixed(2) }}</template>
       </el-table-column>
       <el-table-column label="等级" width="70">
         <template #default="{ row }">
@@ -65,16 +68,6 @@ function fmtSpeed(row: { position: { sog: number } | null }): string {
       </el-table-column>
       <el-table-column label="航速 (kn)" width="84" align="right">
         <template #default="{ row }">{{ fmtSpeed(row) }}</template>
-      </el-table-column>
-      <el-table-column label="异常标签" min-width="140">
-        <template #default="{ row }">
-          <template v-if="row.anomaly_tags.length">
-            <el-tag v-for="tag in row.anomaly_tags" :key="tag" size="small" type="danger" effect="plain" class="bcd-tag-gap">
-              {{ tag }}
-            </el-tag>
-          </template>
-          <span v-else class="bcd-muted">—</span>
-        </template>
       </el-table-column>
       <el-table-column label="更新" width="76">
         <template #default="{ row }">
@@ -150,10 +143,6 @@ function fmtSpeed(row: { position: { sog: number } | null }): string {
 .bcd-muted {
   color: var(--bcd-text-muted);
   font-size: 12px;
-}
-
-.bcd-tag-gap {
-  margin-right: 4px;
 }
 
 .bcd-empty {

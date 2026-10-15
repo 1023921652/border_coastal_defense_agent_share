@@ -415,8 +415,14 @@ class Settings(BaseSettings):
     # ============ 增量航迹接入链（app/agent/tracks/）============
     tracks_channel: str = "tracks:incremental"  # 指控平台增量航迹 Redis 频道
     tracks_window_sec: int = 300                # 时间窗 TTL：过时航迹点自动淘汰
-    # 主控自动激活总开关（演示/排障可关：只入队不激活）
+    # 主控自动激活总开关（演示/排障可关：只入队不研判）
     tracks_auto_activation_enabled: bool = True
+    # 海防研判定时器周期（秒）：到点且近端有推送才跑海防 graph（对齐 P2 心跳节奏，
+    # 智能体 LLM 约 12s 耗时须留余量；改小前先算成本：默认 2880 轮/天）
+    tracks_maritime_interval_sec: float = 10
+    # 近端推送活跃闸（秒）：近 N 秒 subscriber 有收包才跑海防 graph（窗口 300s TTL
+    # 太粗，剧本停推后最长 5 分钟仍白跑 LLM；本闸停推即秒级静默）。须 ≤ 定时周期
+    tracks_push_fresh_sec: float = 5.0
     # 系统 AuthContext 身份（后台自动激活不走 JWT 链；token 用量记到该用户名下）
     tracks_system_tenant_id: int = 1
     tracks_system_user_id: int = 1
@@ -424,8 +430,6 @@ class Settings(BaseSettings):
     # ============ 态势推送（situation WS 三通道 P0/P1/P2）============
     situation_channel: str = "situation:cards"  # 研判卡片 Redis 频道
     situation_ws_max_connections: int = 20      # WS Semaphore 并发上限
-    situation_p1_min_interval_sec: float = 5.0  # P1 弱打扰限频
-    situation_p2_heartbeat_sec: float = 30.0    # P2 静默心跳保底
 
     # ============ 海防研判子图（app/agent/subagent/maritime/）============
     # 整图墙钟（N 目标 × 2 算子 + 海防智能体 LLM + 主控回写的最坏路径）

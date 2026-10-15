@@ -1,26 +1,33 @@
 // 态势研判卡片 store：模块级 reactive 单例（项目无 pinia，仿 integration.ts 惯例）
 //
-// 三通道语义（与 backend 推送门禁对齐）：
-// - P0（重大突变）→ activeAlarm 中央警报卡（红色，人工关闭，不自动消失）+ 进研判流水
-// - P1（一般变化）→ activeP1 黄色提示卡（与 P0 同规格大卡，人工关闭，不自动消失）+ 进研判流水
-// - P2（30s 心跳）→ 只归并 latestByTarget（表格/地图静默刷新，值班员点击才展开）
+// 三通道语义（与 backend 每轮必推 + 智能体分级对齐）：
+// - P0（重大威胁）→ activeCard 中央警报卡（红色，人工关闭，不自动消失）+ 进研判流水
+// - P1（一般异常）→ activeCard 黄色提示卡（与 P0 同规格大卡，人工关闭，不自动消失）+ 进研判流水
+// - P2（常态巡拭）→ 只归并 latestByTarget + 进研判流水（中央卡不动，值班员不被打扰）
+// 中央单卡槽：同一时间只显示一张卡，最新非 P2 卡替换显示（P0 降级 P1 时
+// 自然替换为 P1 卡、内容最新化）；P2 永不占据中央卡
 import { reactive, readonly } from 'vue'
 
 // ==== 卡片契约（backend app/agent/subagent/maritime/assembly.py）====
 
-export type ThreatLevel = 'low' | 'medium' | 'high' | 'critical'
-export type Flag = 'white' | 'black' | 'unknown'
+export type ThreatLevel = 'low' | 'moderate' | 'high' | 'severe'
+export type Iff = 'friendly' | 'hostile' | 'unknown'
 export type Priority = 'P0' | 'P1' | 'P2'
 
 export interface CardTarget {
-  target_id: string
-  flag: Flag
-  intent: string
+  tid: string
+  name?: string
+  type?: string
+  type_label?: string
+  iff: Iff
+  intent_label: string
   intent_confidence: number
-  threat_score: number
+  /** 威胁指数 0-1（旧 threat_score 0-100 已废） */
+  threat_index: number
   threat_level: ThreatLevel
-  anomaly_tags: string[]
-  position: { lon: number; lat: number; sog: number; cog: number } | null
+  threat_level_label: string
+  position: { x: number | null; y: number | null; lon: number; lat: number; speed: number; heading: number } | null
+  domain?: string
   status?: string
 }
 
@@ -32,19 +39,26 @@ export interface SituationCard {
   headline: string
   generated_at: string
   targets: CardTarget[]
-  synthesis: { global_index: number; text: string; focus_order: string[] }
+  synthesis: {
+    global_threat_level: string
+    global_level_label: string
+    text: string
+    main_attack_text: string
+    priority_order: string[]
+  }
   degraded_targets?: string[]
 }
 
 // ==== 方案帧契约（backend coa_agent/service.py 的 coa_result）====
 
-/** 方案卡中的关联态势目标摘要（CardTarget 五字段精简） */
+/** 方案卡中的关联态势目标摘要（CardTarget 核心展示子集） */
 export interface CoaCardTarget {
-  target_id: string
-  flag: Flag
-  intent: string
-  threat_score: number
-  threat_level: ThreatLevel
+  tid: string
+  name?: string
+  iff: Iff
+  intent_label: string
+  threat_index: number
+  threat_level_label: string
 }
 
 /** coa_result 帧（md 成功 / error 失败；card 为后端从 MySQL 组装的关联态势摘要） */
@@ -72,12 +86,13 @@ export interface CoaStatus {
 }
 
 export interface TargetSnapshot {
-  target_id: string
-  flag: Flag
-  intent: string
-  threat_score: number
+  tid: string
+  name?: string
+  iff: Iff
+  intent_label: string
+  threat_index: number
   threat_level: ThreatLevel
-  anomaly_tags: string[]
+  threat_level_label: string
   position: CardTarget['position']
   degraded: boolean
   /** 最近一次收到该目标研判的时间（HH:MM:SS） */
@@ -87,14 +102,12 @@ export interface TargetSnapshot {
 interface SituationState {
   /** WS 通道状态 */
   ws: 'connecting' | 'open' | 'reconnecting'
-  /** 研判流水（P0/P1 进流水，最新在前，上限 30 条） */
+  /** 研判流水（P0/P1/P2 全进，最新在前；P0/P1 上限 30 条、P2 单独限 10 条） */
   cards: SituationCard[]
   /** 按目标归并的最新研判（P0/P1/P2 全部更新——P2 静默刷新的数据面） */
   latestByTarget: Record<string, TargetSnapshot>
-  /** 当前 P0 警报（红色，人工关闭；新 P0 顶替旧的） */
-  activeAlarm: SituationCard | null
-  /** 当前 P1 提示（黄色，人工关闭；新 P1 顶替旧的） */
-  activeP1: SituationCard | null
+  /** 中央单卡槽：最新非 P2 卡（P0 红 / P1 黄，人工关闭；新非 P2 卡替换） */
+  activeCard: SituationCard | null
   /** 各态势的方案生成状态（按 situation_id） */
   coaByUuid: Record<string, CoaStatus>
   /** 当前展示的处置方案卡（新方案顶替旧的；null=不显示） */
@@ -108,13 +121,13 @@ interface SituationState {
 }
 
 const MAX_CARDS = 30
+const MAX_P2_CARDS = 10
 
 const state = reactive<SituationState>({
   ws: 'connecting',
   cards: [],
   latestByTarget: {},
-  activeAlarm: null,
-  activeP1: null,
+  activeCard: null,
   coaByUuid: {},
   activeCoa: null,
   inspectCard: null,
@@ -134,40 +147,43 @@ function applyCard(card: SituationCard): void {
 
   // 目标归并（所有优先级都更新数据面——P2 静默刷新的实质）
   for (const t of card.targets ?? []) {
-    state.latestByTarget[t.target_id] = {
-      target_id: t.target_id,
-      flag: t.flag,
-      intent: t.intent,
-      threat_score: t.threat_score,
+    state.latestByTarget[t.tid] = {
+      tid: t.tid,
+      name: t.name,
+      iff: t.iff,
+      intent_label: t.intent_label,
+      threat_index: t.threat_index,
       threat_level: t.threat_level,
-      anomaly_tags: t.anomaly_tags ?? [],
+      threat_level_label: t.threat_level_label,
       position: t.position,
       degraded: t.status !== undefined && t.status !== 'ok',
       updated_at: state.lastCardAt,
     }
   }
 
-  if (card.priority === 'P0') {
-    state.activeAlarm = card
+  // 中央单卡槽：最新非 P2 卡替换显示（P0 降级 P1 时自然换肤、内容最新化）；
+  // P2 静默——永不占据中央卡，值班员不被常态数据打扰
+  if (card.priority !== 'P2') {
+    state.activeCard = card
   }
 
-  if (card.priority === 'P1') {
-    // 新 P1 顶替旧的（人工关闭，无自动隐藏 timer）
-    state.activeP1 = card
-  }
-
-  if (card.priority === 'P0' || card.priority === 'P1') {
-    state.cards.unshift(card)
-    if (state.cards.length > MAX_CARDS) state.cards.length = MAX_CARDS
+  // 全优先级进流水（每轮必推的完整台账）
+  state.cards.unshift(card)
+  if (state.cards.length > MAX_CARDS) state.cards.length = MAX_CARDS
+  // P2 单独限条：30s 一拍的常态心跳约 15 分钟就能挤掉全部历史态势，
+  // P0/P1 独享 30 条上限，P2 只保留最近 10 条
+  if (card.priority === 'P2') {
+    let p2Seen = 0
+    for (let i = state.cards.length - 1; i >= 0; i--) {
+      if (state.cards[i].priority === 'P2' && ++p2Seen > MAX_P2_CARDS) {
+        state.cards.splice(i, 1)
+      }
+    }
   }
 }
 
-function clearAlarm(): void {
-  state.activeAlarm = null
-}
-
-function clearP1(): void {
-  state.activeP1 = null
+function clearActiveCard(): void {
+  state.activeCard = null
 }
 
 function setCoaGenerating(situationId: string): void {
@@ -208,7 +224,7 @@ function clearCoa(): void {
   state.activeCoa = null
 }
 
-/** 流水条目回看：弹出该态势完整卡（独立于 activeAlarm/activeP1 实时通道） */
+/** 流水条目回看：弹出该态势完整卡（独立于 activeCard 实时通道） */
 function inspect(card: SituationCard): void {
   state.inspectCard = card
 }
@@ -225,8 +241,7 @@ export function useSituationStore() {
   return {
     state: readonly(state),
     applyCard,
-    clearAlarm,
-    clearP1,
+    clearActiveCard,
     setCoaGenerating,
     setCoaResult,
     showCoa,

@@ -3,7 +3,7 @@
 // + P0 警报卡（人工关闭 + 处置方案下发）+ P1 提示卡（黄色 10s 自动隐藏）
 // + 处置方案卡（含关联态势回显）
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
-import { ElMessage, ElNotification } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import AppHeader from './components/AppHeader.vue'
 import SideNav from './components/SideNav.vue'
 import StatCards from './components/StatCards.vue'
@@ -27,33 +27,13 @@ const { cardWins, cardStyle, bringToFront, onCardDown, onHeadDown, onHeadMove, o
   useCardWindows()
 
 let wsHandle: SituationStreamHandle | null = null
-let lastAlarmKey = ''
 
-// P0 到达 → 中央红闪卡（人工关闭，不自动消失）+ 右上通知（去重：同卡只弹一次）
-const alarm = computed(() => situation.state.activeAlarm)
+// 中央单卡槽：最新非 P2 卡（P0 红闪 / P1 黄静态，人工关闭；新非 P2 卡替换
+// 显示——P0 降级 P1 自然换肤、内容最新化；P2 静默只进流水不占中央卡）
+const activeCard = computed(() => situation.state.activeCard)
+const activeTargets = computed(() => activeCard.value?.targets ?? [])
 // 流水条目「显示态势」→ 回看卡（独立于实时通道，静态快照）
 const inspectCard = computed(() => situation.state.inspectCard)
-// P1 到达 → 黄色提示卡（store 10s timer 自动隐藏，新 P1 顶替旧的）
-const p1Card = computed(() => situation.state.activeP1)
-const p1Targets = computed(() => p1Card.value?.targets ?? [])
-
-function onAlarmChange(): void {
-  const card = alarm.value
-  if (!card) {
-    lastAlarmKey = ''
-    return
-  }
-  const key = `${card.generated_at}|${card.headline}`
-  if (key !== lastAlarmKey) {
-    lastAlarmKey = key
-    ElNotification({
-      title: 'P0 重大态势突变',
-      message: card.headline,
-      type: 'error',
-      duration: 10_000,
-    })
-  }
-}
 
 onMounted(() => {
   void startup()
@@ -98,8 +78,6 @@ const banner = computed<Banner>(() => {
 function reloadPage(): void {
   window.location.reload()
 }
-
-const alarmTargets = computed(() => alarm.value?.targets ?? [])
 
 // ===== 态势持续计时器（P0 主计时 / P1 hint 小计时）=====
 // 基于绝对时间差（非累加器）：浏览器后台标签节流 interval 慢跑时，回前台
@@ -146,7 +124,7 @@ function elapsedClass(card: SituationCard | null | undefined): string {
 
 const coa = computed(() => situation.state.activeCoa)
 const coaStatus = computed(() => {
-  const card = alarm.value
+  const card = activeCard.value
   return card ? (situation.state.coaByUuid[card.situation_id] ?? null) : null
 })
 
@@ -162,15 +140,15 @@ const coaButton = computed(() => {
 function adviceLines(card: SituationCard): string[] {
   const lines: string[] = []
   lines.push(
-    `综合研判：${card.synthesis?.text ?? '暂无综合结论'}（全域指数 ${card.synthesis?.global_index ?? 0}）`,
+    `综合研判：${card.synthesis?.text ?? '暂无综合结论'}（全域威胁等级「${card.synthesis?.global_level_label ?? '低'}」）`,
   )
   const high = (card.targets ?? []).filter(
-    (t) => t.threat_level === 'high' || t.threat_level === 'critical',
+    (t) => t.threat_level === 'high' || t.threat_level === 'severe',
   )
   if (high.length > 0) {
     lines.push(
       `高危目标 ${high.length} 个，建议优先处置：${high
-        .map((t) => `${t.target_id}（威胁 ${t.threat_score}/${t.threat_level}）`)
+        .map((t) => `${t.tid}（威胁指数 ${t.threat_index.toFixed(2)}/${t.threat_level_label}）`)
         .join('、')}`,
     )
   } else {
@@ -352,9 +330,15 @@ const coaMdLines = computed(() => {
     </el-container>
 
     <!-- 中央警报/方案堆叠层：P0 警报卡 + 处置方案卡 同屏共显（页面级 z-index ≤100） -->
-    <!-- 全屏红色氛围光：P0 存在期间与卡同频脉冲（不拦截交互，z 89 < 卡 90） -->
+    <!-- 全屏氛围光：跟中央单卡槽走（P0 红急促脉冲 / P1 黄缓慢呼吸），卡片之外
+         剩余视口全覆盖；不拦截交互，z 89 < 卡 90；回看卡/流水不触发 -->
     <transition name="bcd-alarm">
-      <div v-if="alarm" class="bcd-alarm-glow" aria-hidden="true" />
+      <div
+        v-if="activeCard"
+        class="bcd-alarm-glow"
+        :class="{ 'is-p1': activeCard.priority === 'P1' }"
+        aria-hidden="true"
+      />
     </transition>
     <div class="bcd-alarm-stack">
       <!-- 处置方案卡（堆叠最上层：方案生成后值班员优先读方案，态势卡退居其下；
@@ -403,18 +387,17 @@ const coaMdLines = computed(() => {
         </div>
       </transition>
 
-      <!-- P0 警报卡（半屏大卡，人工关闭；红闪由 keyframes，reduced-motion 停；
-           卡头可拖动/按下置顶） -->
+      <!-- 中央单卡槽（半屏大卡，人工关闭）：最新非 P2 卡，P0 红闪 / P1 黄静态
+           （is-p1 皮肤），新卡替换显示（P0 降级 P1 原地换肤、内容最新化）；
+           卡头可拖动/按下置顶 -->
       <transition name="bcd-alarm">
         <div
-          v-if="alarm"
+          v-if="activeCard"
           class="bcd-alarm"
-          :class="{ 'is-float': cardWins.alarm.dragged }"
+          :class="{ 'is-p1': activeCard.priority === 'P1', 'is-float': cardWins.alarm.dragged }"
           :style="cardStyle('alarm')"
-          role="alert"
+          :role="activeCard.priority === 'P0' ? 'alert' : 'status'"
           @pointerdown="onCardDown($event, 'alarm')"
-          @vue:mounted="onAlarmChange"
-          @vue:updated="onAlarmChange"
         >
           <div
             class="bcd-alarm-head"
@@ -423,64 +406,28 @@ const coaMdLines = computed(() => {
             @pointerup="onHeadUp($event)"
             @pointercancel="onHeadUp($event)"
           >
-            <span class="bcd-alarm-badge">P0</span>
-            <span class="bcd-alarm-title">{{ alarm.headline }}</span>
-            <span class="bcd-alarm-hint">态势 {{ alarm.situation_id }} · 人工关闭</span>
+            <span class="bcd-alarm-badge">{{ activeCard.priority }}</span>
+            <span class="bcd-alarm-title">{{ activeCard.headline }}</span>
+            <span class="bcd-alarm-hint">态势 {{ activeCard.situation_id }} · 人工关闭</span>
           </div>
-          <div class="bcd-alarm-elapsed" :class="elapsedClass(alarm)" role="timer">
+          <div class="bcd-alarm-elapsed" :class="elapsedClass(activeCard)" role="timer">
             <span class="bcd-alarm-elapsed-label">距离推送过去</span>
-            <span class="bcd-alarm-elapsed-time">{{ elapsedText(alarm) }}</span>
+            <span class="bcd-alarm-elapsed-time">{{ elapsedText(activeCard) }}</span>
           </div>
-          <div class="bcd-alarm-reason">{{ alarm.reason }}</div>
+          <div class="bcd-alarm-reason">{{ activeCard.reason }}</div>
           <div class="bcd-alarm-targets">
-            <CardTargetTable :targets="alarmTargets" />
+            <CardTargetTable :targets="activeTargets" />
           </div>
           <div class="bcd-alarm-actions">
             <el-button
-              type="danger"
+              :type="activeCard.priority === 'P0' ? 'danger' : 'warning'"
               effect="dark"
               :disabled="coaButton.disabled"
-              @click="alarm && openCoaDialog(alarm)"
+              @click="activeCard && openCoaDialog(activeCard)"
             >
               {{ coaButton.label }}
             </el-button>
-            <el-button @click="situation.clearAlarm()">关闭</el-button>
-          </div>
-        </div>
-      </transition>
-
-      <!-- P1 提示卡（黄=一般变化；与 P0 同规格大卡，人工关闭；
-           卡头可拖动/按下置顶） -->
-      <transition name="bcd-alarm">
-        <div
-          v-if="p1Card"
-          class="bcd-p1"
-          :class="{ 'is-float': cardWins.p1.dragged }"
-          :style="cardStyle('p1')"
-          role="status"
-          @pointerdown="onCardDown($event, 'p1')"
-        >
-          <div
-            class="bcd-p1-head"
-            @pointerdown="onHeadDown($event, 'p1')"
-            @pointermove="onHeadMove($event)"
-            @pointerup="onHeadUp($event)"
-            @pointercancel="onHeadUp($event)"
-          >
-            <span class="bcd-p1-badge">P1</span>
-            <span class="bcd-p1-title">{{ p1Card.headline }}</span>
-            <span class="bcd-p1-hint">态势 {{ p1Card.situation_id }} · 人工关闭</span>
-          </div>
-          <div class="bcd-alarm-elapsed" :class="elapsedClass(p1Card)" role="timer">
-            <span class="bcd-alarm-elapsed-label">距离推送过去</span>
-            <span class="bcd-alarm-elapsed-time">{{ elapsedText(p1Card) }}</span>
-          </div>
-          <div class="bcd-p1-reason">{{ p1Card.reason }}</div>
-          <div class="bcd-p1-targets">
-            <CardTargetTable :targets="p1Targets" />
-          </div>
-          <div class="bcd-p1-actions">
-            <el-button @click="situation.clearP1()">关闭</el-button>
+            <el-button @click="situation.clearActiveCard()">关闭</el-button>
           </div>
         </div>
       </transition>
@@ -656,19 +603,44 @@ const coaMdLines = computed(() => {
   pointer-events: none; /* 容器不吃事件，子卡恢复交互 */
 }
 
-/* ===== 全屏红色氛围光（P0 存在期间，与卡同频脉冲） ===== */
+/* ===== 全屏氛围光（跟中央单卡槽：P0 红急促 / P1 黄缓慢呼吸） =====
+   radial-gradient 中心也染色（纯 inset shadow 只有边缘 vignette，中心大片
+   无光不算「占据剩余屏幕」）；呼吸动画只动 opacity（合成层属性，动
+   background 渐变会每帧重绘）。 */
 .bcd-alarm-glow {
   position: fixed;
   inset: 0;
   pointer-events: none;
-  z-index: 89; /* P0 卡 90 之下，页面元素 ≤100 纪律内 */
+  z-index: 89; /* 卡 90 之下，页面元素 ≤100 纪律内 */
+  background: radial-gradient(
+    ellipse at center,
+    rgba(255, 92, 92, 0.08) 0%,
+    rgba(255, 92, 92, 0.26) 100%
+  );
   box-shadow: inset 0 0 22vmax rgba(255, 92, 92, 0.30);
   animation: bcd-alarm-glow 1.2s ease-in-out infinite;
 }
 
 @keyframes bcd-alarm-glow {
-  0%, 100% { box-shadow: inset 0 0 22vmax rgba(255, 92, 92, 0.22); }
-  50% { box-shadow: inset 0 0 26vmax rgba(255, 92, 92, 0.38); }
+  0%, 100% { opacity: 0.75; }
+  50% { opacity: 1; }
+}
+
+/* P1 黄光：呼吸幅度对齐可辨闪烁（0.5↔1，慢于 P0 1.2s 保持紧急度层级）；
+   色值对齐 --bcd-warn 系卡皮肤（rgba(255, 176, 32, …)） */
+.bcd-alarm-glow.is-p1 {
+  background: radial-gradient(
+    ellipse at center,
+    rgba(255, 176, 32, 0.08) 0%,
+    rgba(255, 176, 32, 0.26) 100%
+  );
+  box-shadow: inset 0 0 22vmax rgba(255, 176, 32, 0.32);
+  animation: bcd-glow-p1 1.6s ease-in-out infinite;
+}
+
+@keyframes bcd-glow-p1 {
+  0%, 100% { opacity: 0.5; }
+  50% { opacity: 1; }
 }
 
 /* ===== P0 中央警报卡（半屏大卡，指控大屏远距可读字号） ===== */
@@ -700,7 +672,6 @@ const coaMdLines = computed(() => {
 
 /* 卡头=拖动把手（窗口系统惯例）：move 光标 + 禁选中 + 禁触摸滚动劫持 */
 .bcd-alarm-head,
-.bcd-p1-head,
 .bcd-coa-head,
 .bcd-inspect-head {
   cursor: move;
@@ -710,7 +681,6 @@ const coaMdLines = computed(() => {
 
 /* 拖动出流：fixed 自由定位（width:100%/align-self 失效，须钉住宽度） */
 .bcd-alarm.is-float,
-.bcd-p1.is-float,
 .bcd-inspect.is-float {
   position: fixed;
   margin: 0;
@@ -802,70 +772,27 @@ const coaMdLines = computed(() => {
   gap: 10px;
 }
 
-/* ===== P1 提示卡（黄=一般变化；与 P0 同规格半屏大卡，人工关闭） ===== */
-.bcd-p1 {
-  pointer-events: auto;
-  position: relative; /* 流内 zIndex 生效（激活置顶需要） */
+/* ===== P1 皮肤（同一张单槽卡的黄色态；P0 降级 P1 时原地换肤） =====
+   同一 DOM 结构共用 .bcd-alarm-* 子类，is-p1 覆盖配色与去红闪动画。
+   badge 文本与处置按钮 type 由模板按 priority 动态切。 */
+.bcd-alarm.is-p1 {
   background: rgba(46, 36, 8, 0.96);
-  border: 1px solid var(--bcd-warn);
-  border-radius: 10px;
-  padding: 20px 28px;
+  border-color: var(--bcd-warn);
   box-shadow: 0 0 28px rgba(255, 176, 32, 0.3);
-  max-height: 60vh;
-  overflow-y: auto;
-  flex-shrink: 1; /* 与其它大卡同屏超高时收缩内滚 */
-  min-height: 0;
+  animation: none;
 }
 
-.bcd-p1-head {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-
-.bcd-p1-badge {
+.bcd-alarm.is-p1 .bcd-alarm-badge {
   background: var(--bcd-warn);
   color: #20160a;
-  font-weight: 700;
-  font-size: 15px;
-  border-radius: 4px;
-  padding: 3px 10px;
-  letter-spacing: 1px;
-  flex-shrink: 0;
 }
 
-.bcd-p1-title {
-  font-size: 24px;
-  font-weight: 700;
+.bcd-alarm.is-p1 .bcd-alarm-title {
   color: var(--bcd-warn);
-  letter-spacing: 1px;
 }
 
-.bcd-p1-hint {
-  margin-left: auto;
-  font-size: 13px;
-  color: var(--bcd-text-muted);
-  flex-shrink: 0;
-}
-
-.bcd-p1-reason {
-  margin-top: 10px;
-  font-size: 16px;
-  line-height: 1.7;
-  color: var(--bcd-text);
-}
-
-.bcd-p1-targets {
-  margin-top: 12px;
-}
-
-.bcd-p1-actions {
-  margin-top: 14px;
-  padding-top: 12px;
-  border-top: 1px solid rgba(255, 176, 32, 0.25);
-  display: flex;
-  justify-content: flex-end;
-  gap: 10px;
+.bcd-alarm.is-p1 .bcd-alarm-actions {
+  border-top-color: rgba(255, 176, 32, 0.25);
 }
 
 /* ===== 态势回看卡（流水「显示态势」弹出；结构与 P0/P1 大卡同规格，
@@ -893,6 +820,14 @@ const coaMdLines = computed(() => {
   box-shadow: 0 0 28px rgba(255, 176, 32, 0.28);
 }
 
+/* P2 常态信息卡：军蓝系（蓝=信息，对齐流水 P2: primary 语义色），
+   阴影弱于 P0/P1——常态不喧宾 */
+.bcd-inspect--P2 {
+  background: rgba(10, 25, 45, 0.96);
+  border: 1px solid var(--bcd-accent);
+  box-shadow: 0 0 24px rgba(47, 123, 255, 0.22);
+}
+
 .bcd-inspect-head {
   display: flex;
   align-items: center;
@@ -918,6 +853,10 @@ const coaMdLines = computed(() => {
   color: #20160a;
 }
 
+.bcd-inspect--P2 .bcd-inspect-badge {
+  background: var(--bcd-accent);
+}
+
 .bcd-inspect-title {
   font-size: 24px;
   font-weight: 700;
@@ -930,6 +869,10 @@ const coaMdLines = computed(() => {
 
 .bcd-inspect--P1 .bcd-inspect-title {
   color: var(--bcd-warn);
+}
+
+.bcd-inspect--P2 .bcd-inspect-title {
+  color: var(--bcd-accent);
 }
 
 .bcd-inspect-hint {

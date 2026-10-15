@@ -6,9 +6,10 @@ import { useSituationStore, type ThreatLevel } from '../../store/situation'
 
 const { state } = useSituationStore()
 
-// 剧本坐标系（与 tracks.ts 模拟器同域）：经度 121.52~121.72 / 纬度 31.10~31.30
-const LON_MIN = 121.52
-const LON_MAX = 121.72
+// 剧本坐标系（与 tracks.ts 模拟器同域，原点=指挥所 121.62/31.20）：
+// 经度 121.48~121.76（±13km）/ 纬度 31.10~31.30
+const LON_MIN = 121.48
+const LON_MAX = 121.76
 const LAT_MIN = 31.1
 const LAT_MAX = 31.3
 
@@ -17,11 +18,11 @@ interface MapTarget {
   x: number
   y: number
   tone: 'cyan' | 'ok' | 'warn' | 'danger'
-  score: number
+  score: string
 }
 
 const TONE_BY_LEVEL: Record<ThreatLevel, MapTarget['tone']> = {
-  low: 'cyan', medium: 'ok', high: 'warn', critical: 'danger',
+  low: 'cyan', moderate: 'ok', high: 'warn', severe: 'danger',
 }
 
 const targets = computed<MapTarget[]>(() =>
@@ -32,11 +33,11 @@ const targets = computed<MapTarget[]>(() =>
       const x = 5 + ((p.lon - LON_MIN) / (LON_MAX - LON_MIN)) * 90
       const y = 95 - ((p.lat - LAT_MIN) / (LAT_MAX - LAT_MIN)) * 90
       return {
-        id: t.target_id,
+        id: t.tid,
         x: Math.min(96, Math.max(4, x)),
         y: Math.min(94, Math.max(6, y)),
         tone: t.degraded ? 'ok' : TONE_BY_LEVEL[t.threat_level],
-        score: t.threat_score,
+        score: t.threat_index.toFixed(2),
       }
     }),
 )

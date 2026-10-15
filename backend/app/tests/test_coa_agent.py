@@ -1,6 +1,7 @@
 """方案生成智能体（coa_agent）单测：prompt 契约 / 单例缓存 / generate_coa
-@tool（成功/坏输入/算子不可达）/ generate_and_dispatch 五态（查不到 /
-成功帧+回填 / LLM 失败 / publish 失败 / DB 故障）+ 并发去重 / route_to_coa。
+@tool（成功/卡不存在/窗口过期/部分过期/算子不可达）/ generate_and_dispatch
+五态（查不到 / 成功帧+回填 / LLM 失败 / publish 失败 / DB 故障）+
+并发去重 / route_to_coa。
 
 纯内存（service 命名空间 mock，不触 MySQL/Redis/LLM）。
 """
@@ -21,7 +22,12 @@ from app.agent.subagent.coa_agent.prompts import COA_AGENT_SYSTEM_PROMPT
 pytestmark = pytest.mark.no_db_reset
 
 SID = "37"
-COA_MD = "## 全局行动\n- 启动应急预案\n\n## 分目标处置\n### T-17\n- [T-17] 前出查证\n\n## 处置约束\n- 严格执行交战规则（ROE）"
+PLAN_TEXT = (
+    "## 态势综述\n全域威胁「严重」。\n\n## 逐目标策略与分配\n### T-17\n- VHF 通告驱离\n"
+    "### T-21\n- 光电侦察取证\n\n## 统一步调时间线\n- t+60s 软杀伤先行\n\n"
+    "## 资源占用与审计\n- 海巡3102 消耗弹药 1/2\n方案须经值班指挥员确认（ROE）"
+)
+COA_MD = "## 态势综述\n全域威胁「严重」。\n\n## 逐目标策略与分配\n### T-17\n- VHF 通告驱离（值班员指令：保持 500 米距离）"
 
 CARD = {
     "situation_id": SID,
@@ -31,13 +37,35 @@ CARD = {
     "generated_at": "2026-10-13T15:00:00+08:00",
     "targets": [
         {
-            "target_id": "T-17", "flag": "black", "intent": "抵近敏感目标",
-            "intent_confidence": 0.86, "threat_score": 82, "threat_level": "high",
-            "anomaly_tags": ["geo_violation"], "position": None, "status": "ok",
+            "tid": "T-17", "name": "不明导弹快艇", "type": "missile_boat",
+            "type_label": "导弹快艇", "iff": "hostile", "intent_label": "攻击突防",
+            "intent_confidence": 0.86, "threat_index": 0.82,
+            "threat_level": "severe", "threat_level_label": "严重",
+            "position": {"x": 1.0, "y": 2.0, "lon": 121.63, "lat": 31.21,
+                         "speed": 20.0, "heading": 300.0},
+            "domain": "surface", "status": "ok",
+        },
+        {
+            "tid": "T-21", "name": "近海渔船", "type": "fishing",
+            "type_label": "渔船", "iff": "unknown", "intent_label": "徘徊",
+            "intent_confidence": 0.6, "threat_index": 0.30,
+            "threat_level": "low", "threat_level_label": "低",
+            "position": None, "domain": "surface", "status": "ok",
         },
     ],
-    "synthesis": {"global_index": 60, "text": "全域指数抬升", "focus_order": ["T-17"]},
+    "synthesis": {
+        "global_threat_level": "severe", "global_level_label": "严重",
+        "text": "全域威胁抬升", "main_attack_text": "东侧不明快艇高速抵近",
+        "priority_order": ["T-17", "T-21"],
+    },
     "degraded_targets": ["T-21"],
+}
+
+# build_target_schema 重建出的 TargetSchema（tools 命名空间 mock 用）
+SCHEMA_T17 = {
+    "id": "T-17", "name": "不明导弹快艇", "type": "missile_boat",
+    "iff": "hostile", "rcs": 0.4,
+    "track": [{"t": 1, "x": 1.0, "y": 2.0, "alt": 0.0, "speed": 20.0}] * 2,
 }
 
 
@@ -70,11 +98,9 @@ class TestPrompt:
         p = COA_AGENT_SYSTEM_PROMPT
         # 记忆使用（常驻参谋席）
         assert "历次" in p and "处置沿革" in p
-        # 工具使用（必调 + 原样传递 + 禁编造）
-        assert "generate_coa" in p and "原样传递" in p and "禁止编造" in p
-        # 三段结构 + 篇幅
-        assert "## 全局行动" in p and "## 分目标处置" in p and "## 处置约束" in p
-        assert "300 字" in p
+        # 工具使用（必调 + 底稿润色 + 禁编造）
+        assert "generate_coa" in p and "底稿" in p and "禁止编造" in p
+        assert "梯次" in p  # plan_generation 知识图谱分层梯次防御语义
         # 值班员指令采纳 + 约束遵守（人工意图闭环）
         assert "值班员处置指令" in p and "采纳体现" in p
         assert "值班员处置约束" in p and "严格遵守" in p
@@ -106,56 +132,83 @@ class TestSingleton:
 # ============ generate_coa @tool ============
 
 
-def _mock_af_coa_card(monkeypatch, result=None, exc=None):
-    calls = []
+def _install_tool_mocks(monkeypatch, *, card="unset", schemas=None, result=None, exc=None):
+    """mock tools 命名空间（查卡 / 重建窗口目标 / plan_generation）。
 
-    async def fake_af(card_brief):
-        calls.append(card_brief)
+    card："unset"→CARD；None→查不到；Exception→DB 故障。
+    schemas：{tid: schema|None}（build_target_schema 按卡内 targets 逐个调用）。
+    """
+    calls = {"plan": []}
+    the_card = CARD if card == "unset" else card
+
+    async def fake_get(sid):
+        if isinstance(the_card, Exception):
+            raise the_card
+        return the_card
+
+    async def fake_build(tid):
+        if schemas is None:
+            return dict(SCHEMA_T17, id=tid)
+        return schemas.get(tid)
+
+    async def fake_plan(targets, scenario, knowledge):
+        calls["plan"].append({"targets": len(targets),
+                              "scenario_name": scenario.get("name"),
+                              "knowledge_units": len(knowledge.get("units") or [])})
         if exc:
             raise exc
-        return result or {
-            "overall": ["态势概要", "启动应急预案"],
-            "per_target": [{"target_id": "T-17", "actions": ["[T-17] 前出查证"],
-                            "constraints": ["保持安全距离"]}],
-            "constraints": ["严格执行交战规则（ROE）"],
-        }
+        return result if result is not None else {"plan_text": PLAN_TEXT, "summary": {}}
 
-    monkeypatch.setattr(tools_mod, "af_coa_card", fake_af)
+    monkeypatch.setattr(tools_mod, "get_card_by_uuid", fake_get)
+    monkeypatch.setattr(tools_mod, "build_target_schema", fake_build)
+    monkeypatch.setattr(tools_mod, "af_plan_generation", fake_plan)
     return calls
 
 
 class TestGenerateCoaTool:
-    async def test_success_renders_three_sections(self, monkeypatch):
-        _mock_af_coa_card(monkeypatch)
-        brief = json.dumps({
-            "situation_id": SID, "priority": "P0", "headline": "h",
-            "global_index": 60,
-            "targets": [{"target_id": "T-17", "flag": "black", "intent": "x",
-                         "threat_score": 82, "threat_level": "high"}],
-        })
-        out = await tools_mod.generate_coa.ainvoke({"card_brief": brief})
-        assert "## 全局行动" in out and "## 分目标处置" in out and "## 处置约束" in out
-        assert "[T-17] 前出查证" in out and "ROE" in out
+    async def test_success_returns_plan_text(self, monkeypatch):
+        calls = _install_tool_mocks(monkeypatch)
+        out = await tools_mod.generate_coa.ainvoke({"situation_id": SID})
+        assert out == PLAN_TEXT  # 底稿原样返回（LLM 在其上润色）
+        assert calls["plan"][0]["targets"] == 2  # 卡内两目标全部重建
+        assert calls["plan"][0]["knowledge_units"] > 0  # 知识库由 backend 传入
 
-    async def test_bad_json_returns_warning(self, monkeypatch):
-        _mock_af_coa_card(monkeypatch)
-        out = await tools_mod.generate_coa.ainvoke({"card_brief": "不是json"})
-        assert out.startswith("⚠️")
+    async def test_card_not_found(self, monkeypatch):
+        _install_tool_mocks(monkeypatch, card=None)
+        out = await tools_mod.generate_coa.ainvoke({"situation_id": "99"})
+        assert out.startswith("⚠️") and "不存在" in out
 
-    async def test_missing_keys_returns_warning(self, monkeypatch):
-        _mock_af_coa_card(monkeypatch)
-        out = await tools_mod.generate_coa.ainvoke({"card_brief": '{"situation_id":"X"}'})
-        assert out.startswith("⚠️")
+    async def test_card_query_failure(self, monkeypatch):
+        _install_tool_mocks(monkeypatch, card=RuntimeError("mysql down"))
+        out = await tools_mod.generate_coa.ainvoke({"situation_id": SID})
+        assert out.startswith("⚠️") and "查询失败" in out
+
+    async def test_window_all_expired(self, monkeypatch):
+        """全部目标窗口过期（<2 点）→ 无法重建算子输入。"""
+        _install_tool_mocks(monkeypatch, schemas={"T-17": None, "T-21": None})
+        out = await tools_mod.generate_coa.ainvoke({"situation_id": SID})
+        assert out.startswith("⚠️") and "窗口已过期" in out
+
+    async def test_window_partial_expired_prefixes_warning(self, monkeypatch):
+        """部分目标过期：照常生成，底稿前附告警行且该目标不进算子。"""
+        calls = _install_tool_mocks(
+            monkeypatch, schemas={"T-17": SCHEMA_T17, "T-21": None}
+        )
+        out = await tools_mod.generate_coa.ainvoke({"situation_id": SID})
+        assert out.startswith("（注意：T-21")
+        assert PLAN_TEXT in out
+        assert calls["plan"][0]["targets"] == 1  # 仅在窗目标
 
     async def test_operator_down_returns_warning(self, monkeypatch):
         from app.agent.tool._shared.exceptions import OperatorTimeoutError
-        _mock_af_coa_card(monkeypatch, exc=OperatorTimeoutError("重试耗尽"))
-        brief = json.dumps({
-            "situation_id": SID, "priority": "P0", "headline": "",
-            "global_index": 0, "targets": [],
-        })
-        out = await tools_mod.generate_coa.ainvoke({"card_brief": brief})
+        _install_tool_mocks(monkeypatch, exc=OperatorTimeoutError("重试耗尽"))
+        out = await tools_mod.generate_coa.ainvoke({"situation_id": SID})
         assert out.startswith("⚠️") and "算子" in out
+
+    async def test_empty_plan_text_returns_warning(self, monkeypatch):
+        _install_tool_mocks(monkeypatch, result={"plan_text": "", "summary": {}})
+        out = await tools_mod.generate_coa.ainvoke({"situation_id": SID})
+        assert out.startswith("⚠️") and "未返回方案文本" in out
 
 
 # ============ 帧组装（纯函数） ============
@@ -165,44 +218,37 @@ class TestEnvelopeBuilders:
     def test_card_summary_target_keys_exact(self):
         s = svc._card_summary(CARD)
         assert s["priority"] == "P0" and s["headline"] == CARD["headline"]
+        assert s["reason"] == CARD["reason"] and s["generated_at"] == CARD["generated_at"]
+        assert {t["tid"] for t in s["targets"]} == {"T-17", "T-21"}
         assert set(s["targets"][0]) == {
-            "target_id", "flag", "intent", "threat_score", "threat_level",
+            "tid", "name", "iff", "intent_label", "threat_index", "threat_level_label",
         }
+        assert s["targets"][0]["threat_index"] == 0.82
 
-    def test_situation_md_embeds_brief_json(self):
+    def test_situation_md_renders_new_fields(self):
         md = svc._situation_md(CARD)
-        brief = svc._card_brief(CARD)
-        # 算子输入 JSON 原样内嵌（LLM 复制传递，编造面最小）
-        assert json.dumps(brief, ensure_ascii=False) in md
         assert SID in md and "研判降级" in md  # degraded 提示
+        assert "严重" in md  # global_level_label
+        assert "T-17" in md and "攻击突防" in md and "0.82" in md
+        # 工具调用指令（situation_id 提取锚点）
+        assert "generate_coa" in md and SID in md
         assert "值班员处置指令" not in md  # 无指令时无该段
 
     def test_situation_md_with_suggestion(self):
         sug = "派艇前出查证，保持 500 米安全距离"
         md = svc._situation_md(CARD, sug)
-        # 指令段存在且原文注入（LLM 采纳依据）；算子 JSON 仍在（顺序：指令在前）
         assert "值班员处置指令" in md and sug in md
-        assert json.dumps(svc._card_brief(CARD), ensure_ascii=False) in md
-        assert md.index("值班员处置指令") < md.index("处置方案算子输入")
-        # 指令不进 brief（operator CoaCardRequest extra=forbid 契约零变化）
-        assert "suggestion" not in svc._card_brief(CARD)
-        assert "派艇" not in json.dumps(svc._card_brief(CARD), ensure_ascii=False)
+        assert "generate_coa" in md
 
     def test_situation_md_with_suggestion_and_constraints(self):
-        """指令段→约束段→算子 JSON 顺序；约束原文注入且不进 brief。"""
+        """指令段→约束段顺序；约束原文注入。"""
         sug, cons = "派艇前出查证", "夜间不开探照灯"
         md = svc._situation_md(CARD, sug, cons)
         assert "值班员处置约束" in md and cons in md
-        assert (
-            md.index("值班员处置指令")
-            < md.index("值班员处置约束")
-            < md.index("处置方案算子输入")
-        )
-        brief_json = json.dumps(svc._card_brief(CARD), ensure_ascii=False)
-        assert "探照灯" not in brief_json  # 约束不进算子输入
+        assert md.index("值班员处置指令") < md.index("值班员处置约束")
 
     def test_situation_md_constraints_only(self):
-        """仅约束无指令：只有约束段（建议段不出现）。"""
+        """仅约束无指令：只有约束段（指令段不出现）。"""
         md = svc._situation_md(CARD, "", "夜间不开探照灯")
         assert "值班员处置约束" in md and "夜间不开探照灯" in md
         assert "值班员处置指令" not in md
@@ -275,9 +321,7 @@ class TestGenerateAndDispatch:
         assert frame["type"] == "coa_result" and frame["situation_id"] == SID
         assert frame["md"] == COA_MD
         assert frame["card"]["headline"] == CARD["headline"]
-        assert set(frame["card"]["targets"][0]) == {
-            "target_id", "flag", "intent", "threat_score", "threat_level",
-        }
+        assert {t["tid"] for t in frame["card"]["targets"]} == {"T-17", "T-21"}
 
     async def test_suggestion_injected_into_agent_prompt(self, monkeypatch):
         """值班员指令/约束经 _situation_md 注入智能体态势摘要（invoke 入参含双段）。"""

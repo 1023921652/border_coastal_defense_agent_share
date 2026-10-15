@@ -1,4 +1,4 @@
-"""tracks 接入链测试：TrackWindowRegistry（TTL/硬上限/坏 ts/并发）+ publish 端点（鉴权/发布/超限/校验）。"""
+"""tracks 接入链测试：TrackWindowRegistry（TTL/硬上限/乱序插入/并发）+ publish 端点（鉴权/发布/超限/校验）。"""
 from __future__ import annotations
 
 import asyncio
@@ -8,36 +8,33 @@ import time
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from app.agent.tracks.schemas import TrackPoint
-from app.agent.tracks.window import TrackWindowRegistry, ts_to_epoch
+from app.agent.tracks.schemas import UpstreamTargetIncrement
+from app.agent.tracks.window import TrackWindowRegistry
 from app.core.config import settings
 
 
-def _pt(target_id="T-1", ts=None, **kw) -> TrackPoint:
+def _pt(target_id="T-1", ts=None, **kw) -> UpstreamTargetIncrement:
     # 默认 ts 取当前时刻——写死历史日期会在跨天后被 TTL 窗口当过期点清掉（踩过的坑）
     base = dict(
-        target_id=target_id, lon=121.5, lat=31.2, sog=5.0, cog=90.0,
-        ts=ts or _iso(time.time()), flag="unknown", anomaly_tags=[],
+        target_id=target_id,
+        timestamp=int(ts if ts is not None else time.time()),
+        name="测试目标",
+        type="fishing",
+        iff="unknown",
+        rcs=0.8,
+        position={"x": 1.0, "y": 2.0, "lon": 121.63, "lat": 31.21, "alt": 0.0},
+        motion={"speed": 5.14, "heading": 90.0},
+        domain="vessel",
     )
     base.update(kw)
-    return TrackPoint(**base)
+    return UpstreamTargetIncrement(**base)
 
 
-def _iso(epoch: float) -> str:
-    from datetime import datetime, timedelta, timezone
-    bj = timezone(timedelta(hours=8))
-    return datetime.fromtimestamp(epoch, tz=bj).isoformat()
-
-
-# ============ ts 解析 ============
-
-
-def test_ts_to_epoch_valid_and_invalid():
-    assert ts_to_epoch("2026-10-08T15:00:00+08:00") is not None
-    assert ts_to_epoch("not-a-time") is None
-    assert ts_to_epoch("") is None
-    # naive ts 兜底按北京时区解释（不抛）
-    assert ts_to_epoch("2026-10-08T15:00:00") is not None
+def _stream(points: list[UpstreamTargetIncrement]) -> dict:
+    return {
+        "batch_timestamp": int(time.time()),
+        "targets": [p.model_dump() for p in points],
+    }
 
 
 # ============ TrackWindowRegistry ============
@@ -48,45 +45,47 @@ class TestWindowRegistry:
         reg = TrackWindowRegistry(window_sec=300)
         now = time.time()
         await reg.append_batch([
-            _pt(ts=_iso(now - 2)),
-            _pt(ts=_iso(now - 1)),
+            _pt(ts=int(now - 2)),
+            _pt(ts=int(now - 1)),
         ])
         snap = await reg.snapshot()
         assert len(snap["T-1"]) == 2
-        assert snap["T-1"][0]["ts"] < snap["T-1"][1]["ts"]
+        assert snap["T-1"][0]["timestamp"] < snap["T-1"][1]["timestamp"]
 
     async def test_ttl_eviction(self):
         reg = TrackWindowRegistry(window_sec=300)
         now = time.time()
         await reg.append_batch([
-            _pt(ts=_iso(now - 400)),   # 过期
-            _pt(ts=_iso(now - 100)),   # 窗口内
+            _pt(ts=int(now - 400)),   # 过期
+            _pt(ts=int(now - 100)),   # 窗口内
         ])
         snap = await reg.snapshot()
         assert len(snap["T-1"]) == 1
-        assert snap["T-1"][0]["ts"] == _iso(now - 100)
-
-    async def test_bad_ts_dropped_not_batch(self):
-        reg = TrackWindowRegistry(window_sec=300)
-        n = await reg.append_batch([
-            _pt(ts="garbage"),
-            _pt(ts=_iso(time.time())),
-        ])
-        assert n == 1
-        snap = await reg.snapshot()
-        assert len(snap["T-1"]) == 1
+        assert snap["T-1"][0]["timestamp"] == int(now - 100)
 
     async def test_hard_cap_per_target(self):
         reg = TrackWindowRegistry(window_sec=3600, max_points_per_target=5)
         now = time.time()
-        await reg.append_batch([_pt(ts=_iso(now - i)) for i in range(10)])
+        await reg.append_batch([_pt(ts=int(now - i)) for i in range(10)])
         snap = await reg.snapshot()
-        assert len(snap["T-1"]) == 5  # 留最新 5 点
+        assert len(snap["T-1"]) == 5  # 留最新 5 点（now-4 .. now-0）
+        assert snap["T-1"][0]["timestamp"] == int(now - 4)
+
+    async def test_out_of_order_insert_positioned(self):
+        """乱序点按时间升序定位插入（剧本重启等边界），快照仍时间升序。"""
+        reg = TrackWindowRegistry(window_sec=300)
+        now = time.time()
+        await reg.append_batch([_pt(ts=int(now - 1))])
+        await reg.append_batch([_pt(ts=int(now - 3))])  # 乱序旧点
+        await reg.append_batch([_pt(ts=int(now - 2))])  # 乱序中间点
+        snap = await reg.snapshot()
+        ts_list = [p["timestamp"] for p in snap["T-1"]]
+        assert ts_list == sorted(ts_list) == [int(now - 3), int(now - 2), int(now - 1)]
 
     async def test_empty_target_removed(self):
         reg = TrackWindowRegistry(window_sec=300)
         now = time.time()
-        await reg.append_batch([_pt(ts=_iso(now - 400))])
+        await reg.append_batch([_pt(ts=int(now - 400))])
         snap = await reg.snapshot()
         assert "T-1" not in snap
         assert await reg.target_ids() == []
@@ -101,19 +100,30 @@ class TestWindowRegistry:
         reg = TrackWindowRegistry(window_sec=300)
         now = time.time()
         await reg.append_batch([
-            _pt(ts=_iso(now - 2)),
-            _pt(ts=_iso(now - 1)),
+            _pt(ts=int(now - 2)),
+            _pt(ts=int(now - 1)),
         ])
         latest = await reg.latest("T-1")
-        assert latest["ts"] == _iso(now - 1)
+        assert latest["timestamp"] == int(now - 1)
         assert await reg.latest("nope") is None
+
+    async def test_target_snapshots_latest_only(self):
+        reg = TrackWindowRegistry(window_sec=300)
+        now = time.time()
+        await reg.append_batch([
+            _pt(ts=int(now - 2)),
+            _pt("T-2", ts=int(now - 1), name="渔船二号"),
+        ])
+        snaps = await reg.target_snapshots()
+        assert set(snaps.keys()) == {"T-1", "T-2"}
+        assert snaps["T-2"]["name"] == "渔船二号"
 
     async def test_concurrent_append_snapshot(self):
         """并发 append + snapshot 不炸不丢锁（30 并发混跑）。"""
         reg = TrackWindowRegistry(window_sec=300)
 
         async def writer(i: int):
-            await reg.append_batch([_pt(f"T-{i % 3}", ts=_iso(time.time() - 0.1 * i))])
+            await reg.append_batch([_pt(f"T-{i % 3}", ts=int(time.time()) - i)])
 
         async def reader():
             for _ in range(10):
@@ -149,7 +159,7 @@ class TestPublishEndpoint:
         async with AsyncClient(
             transport=ASGITransport(app=app), base_url="http://test"
         ) as c:
-            r = await c.post("/api/v3/tracks/publish", json=[])
+            r = await c.post("/api/v3/tracks/publish", json={"batch_timestamp": 0, "targets": []})
             assert r.status_code == 401
 
     async def test_publish_ok(self, monkeypatch):
@@ -167,7 +177,7 @@ class TestPublishEndpoint:
             transport=ASGITransport(app=app), base_url="http://test"
         ) as c:
             headers = await _bootstrap_headers(c)
-            body = [_pt("T-17", flag="black", anomaly_tags=["speed_surge"]).model_dump()]
+            body = _stream([_pt("T-17", iff="hostile")])
             r = await c.post("/api/v3/tracks/publish", json=body, headers=headers)
             assert r.status_code == 200, r.text
             data = r.json()
@@ -176,8 +186,9 @@ class TestPublishEndpoint:
         assert len(calls) == 1
         assert calls[0][0] == settings.tracks_channel
         parsed = json.loads(calls[0][1])
-        assert parsed[0]["target_id"] == "T-17"
-        assert parsed[0]["flag"] == "black"
+        assert parsed["batch_timestamp"] == body["batch_timestamp"]
+        assert parsed["targets"][0]["target_id"] == "T-17"
+        assert parsed["targets"][0]["iff"] == "hostile"
 
     async def test_empty_batch_no_publish(self, monkeypatch):
         from app.main import app
@@ -194,7 +205,7 @@ class TestPublishEndpoint:
             transport=ASGITransport(app=app), base_url="http://test"
         ) as c:
             headers = await _bootstrap_headers(c)
-            r = await c.post("/api/v3/tracks/publish", json=[], headers=headers)
+            r = await c.post("/api/v3/tracks/publish", json=_stream([]), headers=headers)
             assert r.status_code == 200
             assert r.json() == {"accepted": 0, "subscribers": 0}
         assert called == []
@@ -205,7 +216,7 @@ class TestPublishEndpoint:
             transport=ASGITransport(app=app), base_url="http://test"
         ) as c:
             headers = await _bootstrap_headers(c)
-            body = [_pt(f"T-{i}").model_dump() for i in range(201)]
+            body = _stream([_pt(f"T-{i}") for i in range(201)])
             r = await c.post("/api/v3/tracks/publish", json=body, headers=headers)
             assert r.status_code == 413
 
@@ -215,6 +226,7 @@ class TestPublishEndpoint:
             transport=ASGITransport(app=app), base_url="http://test"
         ) as c:
             headers = await _bootstrap_headers(c)
-            bad = _pt().model_dump() | {"lon": 999}
-            r = await c.post("/api/v3/tracks/publish", json=[bad], headers=headers)
+            bad = _pt().model_dump() | {"position": {"x": 1.0, "y": 2.0, "lon": 999, "lat": 31.21, "alt": 0.0}}
+            body = _stream([]) | {"targets": [bad]}
+            r = await c.post("/api/v3/tracks/publish", json=body, headers=headers)
             assert r.status_code == 422

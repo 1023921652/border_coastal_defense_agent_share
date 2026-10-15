@@ -7,9 +7,11 @@
 - 慢调用告警：read 耗时 > 80% 超时阈值打 WARN
 - 最终失败 areport_service_error("operator", ...) 运维通知
 
-服务层四个函数（af_intent / af_threat / af_synthesis / af_coa）供：
+服务层（build_target_schema + af_assess_intent / af_evaluate_threat /
+af_assess_situation / af_plan_generation）供：
 - 海防研判子图节点直接调用（绕过 @tool 序列化开销）
 - tool/operators.py 的 op_* @tool 包装
+- 方案智能体（plan_generation）调用
 """
 
 from __future__ import annotations
@@ -144,53 +146,89 @@ async def _acall(endpoint: str, payload: dict[str, Any]) -> dict[str, Any]:
 # ============ 服务层（子图节点 / @tool 共用） ============
 
 
-async def af_intent(
-    target_id: str,
-    track_window: list[dict],
-    context_hint: str = "",
-) -> dict:
-    """意图识别算子 → {intent, confidence, triggers, reason}。"""
-    return await _acall(
-        "/v1/operators/intent",
-        {"target_id": target_id, "track_window": track_window, "context_hint": context_hint},
-    )
+def schema_from_points(target_id: str, points: list[dict]) -> Optional[dict]:
+    """时间窗增量点列 → operator TargetSchema dict（track ≥2 点才可组）。
 
-
-async def af_threat(
-    target_id: str,
-    track_window: list[dict],
-    intent_result: dict,
-    zone_relation: str = "",
-) -> dict:
-    """威胁评估算子 → {threat_score, threat_level, factors, reason}。"""
-    return await _acall(
-        "/v1/operators/threat",
-        {
-            "target_id": target_id,
-            "track_window": track_window,
-            "intent_result": intent_result,
-            "zone_relation": zone_relation,
-        },
-    )
-
-
-async def af_synthesis(targets: list[dict]) -> dict:
-    """态势综合算子 → {global_index, summary, focus_order}。"""
-    return await _acall("/v1/operators/situation-synthesis", {"targets": targets})
-
-
-async def af_coa(target_id: str, threat_level: str, zone: str = "") -> dict:
-    """方案生成算子（规则模板）→ {actions, constraints}。"""
-    return await _acall(
-        "/v1/operators/coa",
-        {"target_id": target_id, "threat_level": threat_level, "zone": zone},
-    )
-
-
-async def af_coa_card(card_brief: dict) -> dict:
-    """态势级方案生成算子 → {overall, per_target, constraints}。
-
-    card_brief 由方案智能体组装（situation_id / priority / headline /
-    targets 摘要 / global_index），契约对齐 operator CoaCardRequest。
+    name/type/iff/rcs 取最新增量点；track 点 = {t, x, y, alt, speed}。
+    点数不足（刚出现/窗口过期）返回 None，调用方跳过该目标。
     """
-    return await _acall("/v1/operators/coa-card", card_brief)
+    if len(points) < 2:
+        return None
+    last = points[-1]
+    return {
+        "id": target_id,
+        "name": last["name"],
+        "type": last["type"],
+        "iff": last["iff"],
+        "rcs": last["rcs"],
+        "track": [
+            {
+                "t": p["timestamp"],
+                "x": p["position"]["x"],
+                "y": p["position"]["y"],
+                "alt": p["position"]["alt"],
+                "speed": p["motion"]["speed"],
+            }
+            for p in points
+        ],
+    }
+
+
+async def build_target_schema(target_id: str) -> Optional[dict]:
+    """按目标从时间窗取点列组装 TargetSchema（schema_from_points 的查窗版）。"""
+    from app.agent.tracks.window import track_registry
+
+    points = (await track_registry.snapshot([target_id])).get(target_id) or []
+    return schema_from_points(target_id, points)
+
+
+async def af_assess_intent(target: dict, scenario: dict) -> dict:
+    """意图研判算子（D-S 证据融合）。"""
+    return await _acall(
+        "/v1/operators/assess-intent", {"target": target, "scenario": scenario}
+    )
+
+
+async def af_evaluate_threat(
+    target: dict, scenario: dict, intent_result: Optional[dict] = None
+) -> dict:
+    """威胁评估算子（C1-C4 准则）。intent_result 传入可免除内部重算。"""
+    payload: dict[str, Any] = {"target": target, "scenario": scenario}
+    if intent_result is not None:
+        payload["intent_result"] = intent_result
+    return await _acall("/v1/operators/evaluate-threat", payload)
+
+
+async def af_assess_situation(
+    targets: list[dict],
+    scenario: dict,
+    intent_results: Optional[dict[str, dict]] = None,
+    threat_results: Optional[dict[str, dict]] = None,
+) -> dict:
+    """态势生成算子（多目标聚合）。预计算映射可选传入。"""
+    payload: dict[str, Any] = {"targets": targets, "scenario": scenario}
+    if intent_results is not None:
+        payload["intent_results"] = intent_results
+    if threat_results is not None:
+        payload["threat_results"] = threat_results
+    return await _acall("/v1/operators/assess-situation", payload)
+
+
+async def af_plan_generation(
+    targets: list[dict],
+    scenario: dict,
+    knowledge: dict,
+    intent_results: Optional[dict[str, dict]] = None,
+    threat_results: Optional[dict[str, dict]] = None,
+) -> dict:
+    """防御筹划算子（知识图谱梯次方案）。knowledge 由 backend 定义传入。"""
+    payload: dict[str, Any] = {
+        "targets": targets,
+        "scenario": scenario,
+        "knowledge": knowledge,
+    }
+    if intent_results is not None:
+        payload["intent_results"] = intent_results
+    if threat_results is not None:
+        payload["threat_results"] = threat_results
+    return await _acall("/v1/operators/plan-generation", payload)

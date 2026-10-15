@@ -8,10 +8,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 | 目录 | 角色 | 技术栈 | 工具链 |
 |---|---|---|---|
-| `backend/` | FastAPI 服务，把 LangChain Agent 包装成 OpenAI 兼容 `/v1/chat/completions` 接口，含 RAG / MinerU / MCP 工具 / RBAC / 1Hz 航迹研判链（tracks→maritime→三通道推送，见其 CLAUDE.md「1Hz 航迹研判链」） | Python 3.13，FastAPI，LangGraph，pymilvus，FastMCP | `uv`（见 `backend/pyproject.toml`） |
+| `backend/` | FastAPI 服务，把 LangChain Agent 包装成 OpenAI 兼容 `/v1/chat/completions` 接口，含 RAG / MinerU / MCP 工具 / RBAC / 航迹研判链（tracks→定时器激活 maritime 图→海防智能体分级→每轮推送，见其 CLAUDE.md「航迹研判链」） | Python 3.13，FastAPI，LangGraph，pymilvus，FastMCP | `uv`（见 `backend/pyproject.toml`） |
 | `operator/` | 独立算子服务（:8005，模拟「其他系统提供的 http 算子」）：意图识别 / 威胁评估 / 态势综合三个确定性规则算子端点（纯函数、毫秒级、无 LLM 依赖）+ 方案生成规则模板；backend 只 httpx 调用不 import 其代码 | Python，FastAPI | `uv`（见 `operator/pyproject.toml`） |
 | `frontend/` | 边海防智能助手 V3 前端，**双形态构建**：SPA demo + UMD library（`new DefenseAssistant(opts)`）供宿主平台嵌入 | Vue 3 + TypeScript + Vite 8 | npm（见 `frontend/package.json`） |
-| `BorderCoastalDefense/` | 宿主平台演示主页（边海防智能指控平台，军事深蓝风格），以 UMD Library 形态嵌入 frontend 助手（页面上只有 FAB 悬浮球 + Panel，**无 SPA demo 页与登录页**）；兼指控平台模拟器 + 三通道态势大屏（1Hz 剧本推航迹 / P0 中央警报 / P1 研判流水 / P2 静默刷新，见其 README「AI 协同作战」节） | Vue 3 + TypeScript + Element Plus + Vite 8 | npm（见 `BorderCoastalDefense/package.json`） |
+| `BorderCoastalDefense/` | 宿主平台演示主页（边海防智能指控平台，军事深蓝风格），以 UMD Library 形态嵌入 frontend 助手（页面上只有 FAB 悬浮球 + Panel，**无 SPA demo 页与登录页**）；兼指控平台模拟器 + 三通道态势大屏（剧本推航迹 / 中央单卡槽显示最新 P0/P1 / 研判流水全记录 / P2 静默刷新，见其 README「AI 协同作战」节） | Vue 3 + TypeScript + Element Plus + Vite 8 | npm（见 `BorderCoastalDefense/package.json`） |
 
 根目录只有 `.idea/`（JetBrains 工作区）、`.claude/` 和这四个子目录，**没有顶层 package.json / pyproject.toml**。所有命令必须在对应子目录里执行。
 
