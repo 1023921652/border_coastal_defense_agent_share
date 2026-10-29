@@ -199,7 +199,12 @@
       "Bash(pnpm dev:ele)",
       "Bash(reg query *)",
       "Bash(MSYS_NO_PATHCONV=1 reg query *)",
-      "Bash(MSYS_NO_PATHCONV=1 reg add \"HKCU\\\\Environment\" /v Path /t REG_EXPAND_SZ /d \"C:\\\\Users\\\\th\\\\.local\\\\bin;C:\\\\Users\\\\th\\\\AppData\\\\Local\\\\Programs\\\\Python\\\\Python311\\\\Scripts\\\\;C:\\\\Users\\\\th\\\\AppData\\\\Local\\\\Programs\\\\Python\\\\Python311\\\\;C:\\\\Users\\\\th\\\\AppData\\\\Local\\\\Programs\\\\Python\\\\Python314\\\\Scripts\\\\;C:\\\\Users\\\\th\\\\AppData\\\\Local\\\\Programs\\\\Python\\\\Python314\\\\;%USERPROFILE%\\\\AppData\\\\Local\\\\Microsoft\\\\WindowsApps;C:\\\\Users\\\\th\\\\AppData\\\\Local\\\\Programs\\\\Microsoft VS Code\\\\bin;%PyCharm%;C:\\\\Users\\\\th\\\\AppData\\\\Roaming\\\\npm;C:\\\\Users\\\\th\\\\AppData\\\\Local\\\\Programs\\\\DockerDesktop\\\\resources\\\\bin;C:\\\\Users\\\\th\\\\.corepack-bin\" /f)"
+      "Bash(MSYS_NO_PATHCONV=1 reg add \"HKCU\\\\Environment\" /v Path /t REG_EXPAND_SZ /d \"C:\\\\Users\\\\th\\\\.local\\\\bin;C:\\\\Users\\\\th\\\\AppData\\\\Local\\\\Programs\\\\Python\\\\Python311\\\\Scripts\\\\;C:\\\\Users\\\\th\\\\AppData\\\\Local\\\\Programs\\\\Python\\\\Python311\\\\;C:\\\\Users\\\\th\\\\AppData\\\\Local\\\\Programs\\\\Python\\\\Python314\\\\Scripts\\\\;C:\\\\Users\\\\th\\\\AppData\\\\Local\\\\Programs\\\\Python\\\\Python314\\\\;%USERPROFILE%\\\\AppData\\\\Local\\\\Microsoft\\\\WindowsApps;C:\\\\Users\\\\th\\\\AppData\\\\Local\\\\Programs\\\\Microsoft VS Code\\\\bin;%PyCharm%;C:\\\\Users\\\\th\\\\AppData\\\\Roaming\\\\npm;C:\\\\Users\\\\th\\\\AppData\\\\Local\\\\Programs\\\\DockerDesktop\\\\resources\\\\bin;C:\\\\Users\\\\th\\\\.corepack-bin\" /f)",
+      "Bash(ls views *)",
+      "Bash(ls locales/langs/zh-CN)",
+      "Bash(tail -5 \"C:\\\\Users\\\\th\\\\AppData\\\\Local\\\\Temp\\\\claude\\\\E-----border-coastal-defense-agent\\\\ca6a9b11-c9ab-4c07-ae95-5dfeaa01a893\\\\tasks\\\\b3zza8hoy.output\")",
+      "Bash(rm -f hs_err_pid21524.log hs_err_pid34904.log hs_err_pid35580.log)",
+      "Bash(ls hs_err_pid*.log)"
     ]
   }
 }
