@@ -177,10 +177,11 @@ async def _find_user_by_identifier(session: AsyncSession, identifier: str) -> Op
     ).scalar_one_or_none()
 
 
-async def login(
+async def verify_login_user(
     session: AsyncSession, *, identifier: str, password: str
-) -> tuple[AuthUser, list[tuple[AuthEnterprise, Optional[str]]]]:
-    """返回用户 + 该用户加入的所有企业（含每个企业的首个角色名）。"""
+) -> AuthUser:
+    """密码身份核验（login / login_enterprise / 自助注册企业 共用语义）：
+    用户存在 + 密码正确 + 状态正常 +（可选）邮箱已验证。"""
     user = await _find_user_by_identifier(session, identifier)
     if not user or not verify_password(password, user.pwd_hash):
         raise AuthError("invalid_credentials", "invalid username or password", 401)
@@ -189,6 +190,14 @@ async def login(
     # 此处如何开启email_verification_required，需要验证邮箱
     if settings.email_verification_required and user.email_verified_at is None:
         raise AuthError("email_not_verified", "email verification required", 403)
+    return user
+
+
+async def login(
+    session: AsyncSession, *, identifier: str, password: str
+) -> tuple[AuthUser, list[tuple[AuthEnterprise, Optional[str]]]]:
+    """返回用户 + 该用户加入的所有企业（含每个企业的首个角色名）。"""
+    user = await verify_login_user(session, identifier=identifier, password=password)
 
     rows = (
         await session.execute(
@@ -200,10 +209,13 @@ async def login(
             .order_by(AuthEnterprise.id)
         )
     ).all()
-    # 同一企业可能出现多行（多角色），聚合取首个
+    # 同一企业可能出现多行（多角色 + 跨企业 user_roles join 出的 NULL 行），
+    # 聚合取首个非空角色名：其它企业的角色行 join 本企业后 role 为 NULL，
+    # 若先出现会把该企业角色误记为 None
     by_eid: dict[int, tuple[AuthEnterprise, Optional[str]]] = {}
     for ent, role_name in rows:
-        if ent.id not in by_eid:
+        prev = by_eid.get(ent.id)
+        if prev is None or (prev[1] is None and role_name is not None):
             by_eid[ent.id] = (ent, role_name)
     return user, list(by_eid.values())
 
@@ -245,13 +257,7 @@ async def login_enterprise(
 
     校验：用户存在 + 密码正确 + 用户是该企业成员 + 企业状态正常。
     """
-    user = await _find_user_by_identifier(session, identifier)
-    if not user or not verify_password(password, user.pwd_hash):
-        raise AuthError("invalid_credentials", "invalid username or password", 401)
-    if user.status != "active":
-        raise AuthError("user_disabled", "user is disabled", 403)
-    if settings.email_verification_required and user.email_verified_at is None:
-        raise AuthError("email_not_verified", "email verification required", 403)
+    user = await verify_login_user(session, identifier=identifier, password=password)
 
     ent = (
         await session.execute(

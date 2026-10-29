@@ -20,5 +20,11 @@ class Settings(BaseSettings):
     # ============ 日志 ============
     log_level: str = "INFO"
 
+    # ============ 想定/知识库数据源（knowledge.py）============
+    # 非空则启动期从文件加载（.json/.yml/.yaml），pydantic 校验失败拒绝启动；
+    # 空则用内置常量（app/knowledge.py 的 DEFAULT_*，单一真相源）
+    scenario_file: str = ""
+    knowledge_file: str = ""
+
 
 settings = Settings()

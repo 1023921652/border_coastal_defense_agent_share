@@ -336,6 +336,21 @@ class DefenseKnowledge(StrictModel):
     intent_policies: List[IntentPolicy] = Field(default_factory=list, description="意图处置行动策略映射")
 
 
+class ScenarioOut(StrictModel):
+    """GET /v1/operators/scenario 响应：版本 + 数据。
+
+    每次响应序列化产出全新对象（深拷贝语义），调用方污染不影响真相源。
+    """
+    version: str = Field(..., description="想定数据版本（backend 侧观测对齐用）")
+    data: Scenario = Field(..., description="想定数据")
+
+
+class KnowledgeOut(StrictModel):
+    """GET /v1/operators/knowledge 响应：版本 + 数据。"""
+    version: str = Field(..., description="知识库数据版本（backend 侧观测对齐用）")
+    data: DefenseKnowledge = Field(..., description="知识库数据")
+
+
 class PlanGenerationInput(StrictModel):
     """方案生成算子 输入参数 (Arguments)"""
     targets: List[TargetSchema] = Field(..., description="待处置目标列表 (TARGET_SCHEMA)")

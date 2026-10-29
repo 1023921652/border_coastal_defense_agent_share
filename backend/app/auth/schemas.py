@@ -139,6 +139,14 @@ class EnterpriseCreate(BaseModel):
     slug: str = Field(min_length=1, max_length=64, pattern=r"^[a-z0-9][a-z0-9-]*$")
 
 
+class EnterpriseSelfServeIn(EnterpriseCreate):
+    """自助注册企业：无企业用户拿不到 JWT（两步登录死锁），以第一步登录
+    已验证的 identifier+password 作为身份证明——无状态、零 token 侵入。"""
+
+    identifier: str = Field(min_length=1, description="用户名/邮箱/手机号")
+    password: str = Field(min_length=1)
+
+
 class EnterpriseOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: int

@@ -180,7 +180,26 @@
       "Bash(PYTHONIOENCODING=utf-8 PYTHONPATH=. uv run python C:/Users/th/AppData/Local/Temp/claude/e2e_coa_check.py)",
       "Bash(PYTHONPATH=. uv run python \"C:\\\\Users\\\\th\\\\AppData\\\\Local\\\\Temp\\\\claude\\\\e2e_coa_check.py\")",
       "Bash(tasklist)",
-      "Bash(tasklist //FI \"PID eq 10012\")"
+      "Bash(tasklist //FI \"PID eq 10012\")",
+      "Bash(PYTHONIOENCODING=utf-8 ./.venv/Scripts/python.exe -m uvicorn app.main:app --host 0.0.0.0 --port 8005 --no-reload)",
+      "Bash(PYTHONIOENCODING=utf-8 ./.venv/Scripts/python.exe -m uvicorn app.main:app --host 0.0.0.0 --port 8005)",
+      "Bash(OPERATOR_SCENARIO_FILE=/tmp/bad_scenario.json PYTHONIOENCODING=utf-8 timeout 15 ./.venv/Scripts/python.exe -c \" import os os.environ.setdefault\\('OPERATOR_SCENARIO_FILE', '/tmp/bad_scenario.json'\\) try: from app import knowledge print\\('UNEXPECTED-LOADED'\\) except RuntimeError as e: print\\('FAIL-FAST-OK:', e\\) \")",
+      "Bash(./.venv/Scripts/python.exe -c ' *)",
+      "Bash(OPERATOR_SCENARIO_FILE='E:\\\\程序\\\\border_coastal_defense_agent\\\\operator\\\\_bad_scenario_test.json' PYTHONIOENCODING=utf-8 ./.venv/Scripts/python.exe -c \" import os try: from app import knowledge print\\('UNEXPECTED-LOADED'\\) except RuntimeError as e: print\\('FAIL-FAST-OK:', str\\(e\\).splitlines\\(\\)[0]\\) \")",
+      "Bash(pnpm -v)",
+      "Bash(pnpm install *)",
+      "Bash(corepack enable *)",
+      "Bash(corepack pnpm *)",
+      "Read(//c/Users/th/**)",
+      "Bash(export PATH=\"/c/Users/th/.corepack-bin:$PATH\")",
+      "Bash(pnpm -r run stub --if-present)",
+      "Bash(pnpm -F @vben/web-ele run typecheck)",
+      "Bash(pnpm build:ele)",
+      "Bash(pnpm run *)",
+      "Bash(pnpm dev:ele)",
+      "Bash(reg query *)",
+      "Bash(MSYS_NO_PATHCONV=1 reg query *)",
+      "Bash(MSYS_NO_PATHCONV=1 reg add \"HKCU\\\\Environment\" /v Path /t REG_EXPAND_SZ /d \"C:\\\\Users\\\\th\\\\.local\\\\bin;C:\\\\Users\\\\th\\\\AppData\\\\Local\\\\Programs\\\\Python\\\\Python311\\\\Scripts\\\\;C:\\\\Users\\\\th\\\\AppData\\\\Local\\\\Programs\\\\Python\\\\Python311\\\\;C:\\\\Users\\\\th\\\\AppData\\\\Local\\\\Programs\\\\Python\\\\Python314\\\\Scripts\\\\;C:\\\\Users\\\\th\\\\AppData\\\\Local\\\\Programs\\\\Python\\\\Python314\\\\;%USERPROFILE%\\\\AppData\\\\Local\\\\Microsoft\\\\WindowsApps;C:\\\\Users\\\\th\\\\AppData\\\\Local\\\\Programs\\\\Microsoft VS Code\\\\bin;%PyCharm%;C:\\\\Users\\\\th\\\\AppData\\\\Roaming\\\\npm;C:\\\\Users\\\\th\\\\AppData\\\\Local\\\\Programs\\\\DockerDesktop\\\\resources\\\\bin;C:\\\\Users\\\\th\\\\.corepack-bin\" /f)"
     ]
   }
 }

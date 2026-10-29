@@ -8,7 +8,8 @@
 异常降级：OperatorError 在 @tool 内吞为「⚠️ ...」字符串（@tool 永不抛铁律）；
 TenantContextMissingError 系统 bug，re-raise 不吞。
 航迹窗口数据从 TrackWindowRegistry 取（主控的态势记忆），LLM 不传航迹原始数据；
-想定与防御知识库由 backend 常量定义（tracks/scenario.py），operator 纯无状态。
+想定与防御知识库真相源在 operator（GET 分发），tracks/scenario.py 拉取层带
+TTL 缓存与本地常量降级，operator 算子仍纯无状态（数据参数化下发）。
 """
 from __future__ import annotations
 
@@ -28,7 +29,7 @@ from app.agent.tool._shared.operators import (
     af_plan_generation,
     build_target_schema,
 )
-from app.agent.tracks.scenario import to_operator_knowledge, to_operator_scenario
+from app.agent.tracks.scenario import afetch_knowledge, afetch_scenario
 from app.agent.tracks.window import track_registry
 from app.core.config import settings
 
@@ -54,7 +55,7 @@ async def op_intent(target_id: str) -> str:
     """
     try:
         schema = await _schema_of(target_id)
-        r = await af_assess_intent(schema, to_operator_scenario())
+        r = await af_assess_intent(schema, await afetch_scenario())
         intent = r.get("intent") or {}
         feat = r.get("features_summary") or {}
         betp = intent.get("betp") or {}
@@ -83,7 +84,7 @@ async def op_threat(target_id: str) -> str:
     """对指定目标调用「威胁评估算子」（C1-C4 多准则加权），输出威胁指数（0-1）与四级等级（低/一般/重要/严重）。内部自动先完成意图研判。"""
     try:
         schema = await _schema_of(target_id)
-        r = await af_evaluate_threat(schema, to_operator_scenario())
+        r = await af_evaluate_threat(schema, await afetch_scenario())
         threat = r.get("threat") or {}
         c = threat.get("criteria") or {}
         intent = r.get("intent") or {}
@@ -123,9 +124,9 @@ async def op_situation_synthesis() -> str:
                 return tid, None, None, None
             async with sem:
                 try:
-                    ir = await af_assess_intent(schema, to_operator_scenario())
+                    ir = await af_assess_intent(schema, await afetch_scenario())
                     tr = await af_evaluate_threat(
-                        schema, to_operator_scenario(), ir.get("intent")
+                        schema, await afetch_scenario(), ir.get("intent")
                     )
                     return tid, schema, ir, tr
                 except OperatorError as e:
@@ -147,7 +148,7 @@ async def op_situation_synthesis() -> str:
             if tr and tr.get("threat")
         }
         r = await af_assess_situation(
-            schemas, to_operator_scenario(), intents, threats
+            schemas, await afetch_scenario(), intents, threats
         )
         summaries = sorted(
             r.get("target_summaries") or [],
@@ -190,7 +191,7 @@ async def op_coa(target_id: str) -> str:
     try:
         schema = await _schema_of(target_id)
         r = await af_plan_generation(
-            [schema], to_operator_scenario(), to_operator_knowledge()
+            [schema], await afetch_scenario(), await afetch_knowledge()
         )
         summary = r.get("summary") or {}
         head = (

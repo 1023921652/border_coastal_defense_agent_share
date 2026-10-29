@@ -8,10 +8,11 @@
 - 最终失败 areport_service_error("operator", ...) 运维通知
 
 服务层（build_target_schema + af_assess_intent / af_evaluate_threat /
-af_assess_situation / af_plan_generation）供：
+af_assess_situation / af_plan_generation / afetch_scenario / afetch_knowledge）供：
 - 海防研判子图节点直接调用（绕过 @tool 序列化开销）
 - tool/operators.py 的 op_* @tool 包装
 - 方案智能体（plan_generation）调用
+- tracks/scenario.py 拉取想定/知识库（GET 分发端点，缓存与降级在那边）
 """
 
 from __future__ import annotations
@@ -75,9 +76,11 @@ def _should_retry(exc: Exception, status: Optional[int]) -> bool:
     return False
 
 
-async def _acall(endpoint: str, payload: dict[str, Any]) -> dict[str, Any]:
+async def _acall(endpoint: str, payload: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """统一调用：网络错/5xx/429 重试（指数退避）→ 状态码映射 → JSON 解析 → 运维通知。
 
+    - payload=None 走 GET（想定/知识库分发端点），否则 POST（四算子）；
+      重试/慢调用告警/运维通知两条路径共用
     - 4xx 语义错误立即失败（payload 契约问题，重试无意义）
     - 5xx（含 operator 透传的 502 LLM 失败）与 429 走重试
     - 响应到手但非 JSON：OperatorParseError 不重试
@@ -90,7 +93,10 @@ async def _acall(endpoint: str, payload: dict[str, Any]) -> dict[str, Any]:
     for attempt in range(max_attempts):
         start = time.perf_counter()
         try:
-            resp = await client.post(endpoint, json=payload)
+            if payload is None:
+                resp = await client.get(endpoint)
+            else:
+                resp = await client.post(endpoint, json=payload)
         except httpx.HTTPError as e:
             if not _should_retry(e, None):
                 last_exc = e
@@ -232,3 +238,26 @@ async def af_plan_generation(
     if threat_results is not None:
         payload["threat_results"] = threat_results
     return await _acall("/v1/operators/plan-generation", payload)
+
+
+async def afetch_scenario() -> dict:
+    """拉取海防想定（GET /v1/operators/scenario，真相源在 operator 侧）。
+
+    返回响应内层 data（裸 Scenario dict）；缓存/降级在 tracks/scenario.py。
+    """
+    resp = await _acall("/v1/operators/scenario")
+    if not isinstance(resp.get("data"), dict) or not isinstance(resp.get("version"), str):
+        raise OperatorParseError(
+            f"/v1/operators/scenario 响应结构非法（须含 version/data）: {str(resp)[:200]}"
+        )
+    return resp["data"]
+
+
+async def afetch_knowledge() -> dict:
+    """拉取防御知识库（GET /v1/operators/knowledge），语义同 afetch_scenario。"""
+    resp = await _acall("/v1/operators/knowledge")
+    if not isinstance(resp.get("data"), dict) or not isinstance(resp.get("version"), str):
+        raise OperatorParseError(
+            f"/v1/operators/knowledge 响应结构非法（须含 version/data）: {str(resp)[:200]}"
+        )
+    return resp["data"]

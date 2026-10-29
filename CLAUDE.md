@@ -4,16 +4,18 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 仓库结构
 
-这是一个四项目工作区（**非 monorepo 工具链**，根目录无构建系统），包含两个 Python 服务和两个独立的前端：
+这是一个五项目工作区（**非 monorepo 工具链**，根目录无构建系统），包含两个 Python 服务和三个独立的前端：
 
 | 目录 | 角色 | 技术栈 | 工具链 |
 |---|---|---|---|
 | `backend/` | FastAPI 服务，把 LangChain Agent 包装成 OpenAI 兼容 `/v1/chat/completions` 接口，含 RAG / MinerU / MCP 工具 / RBAC / 航迹研判链（tracks→定时器激活 maritime 图→海防智能体分级→每轮推送，见其 CLAUDE.md「航迹研判链」） | Python 3.13，FastAPI，LangGraph，pymilvus，FastMCP | `uv`（见 `backend/pyproject.toml`） |
-| `operator/` | 独立算子服务（:8005，模拟「其他系统提供的 http 算子」）：意图识别 / 威胁评估 / 态势综合三个确定性规则算子端点（纯函数、毫秒级、无 LLM 依赖）+ 方案生成规则模板；backend 只 httpx 调用不 import 其代码 | Python，FastAPI | `uv`（见 `operator/pyproject.toml`） |
+| `operator/` | 独立算子服务（:8005，模拟「其他系统提供的 http 算子」）：意图识别 / 威胁评估 / 态势综合三个确定性规则算子端点（纯函数、毫秒级、无 LLM 依赖）+ 方案生成规则模板 + **想定/防御知识库真相源**（`app/knowledge.py`，经 `GET /v1/operators/scenario\|knowledge` 分发——**修改想定/知识库数据只改 operator 侧**；`OPERATOR_SCENARIO_FILE/OPERATOR_KNOWLEDGE_FILE` 可文件覆盖，坏文件启动期拒绝启动）；backend 只 httpx 调用不 import 其代码（backend 常量仅为降级 fallback） | Python，FastAPI | `uv`（见 `operator/pyproject.toml`） |
 | `frontend/` | 边海防智能助手 V3 前端，**双形态构建**：SPA demo + UMD library（`new DefenseAssistant(opts)`）供宿主平台嵌入 | Vue 3 + TypeScript + Vite 8 | npm（见 `frontend/package.json`） |
 | `BorderCoastalDefense/` | 宿主平台演示主页（边海防智能指控平台，军事深蓝风格），以 UMD Library 形态嵌入 frontend 助手（页面上只有 FAB 悬浮球 + Panel，**无 SPA demo 页与登录页**）；兼指控平台模拟器 + 三通道态势大屏（剧本推航迹 / 中央单卡槽显示最新 P0/P1 / 研判流水全记录 / P2 静默刷新，见其 README「AI 协同作战」节） | Vue 3 + TypeScript + Element Plus + Vite 8 | npm（见 `BorderCoastalDefense/package.json`） |
 
-根目录只有 `.idea/`（JetBrains 工作区）、`.claude/` 和这四个子目录，**没有顶层 package.json / pyproject.toml**。所有命令必须在对应子目录里执行。
+| `admin/` | **智能体运维管理平台**（Vben Admin 5.7 官方 monorepo 裁剪版，只保留 `apps/web-ele` Element Plus 变体；其余变体/mock/docs/playground 已删）：注册用户 → 两步登录（`/v1/auth/login` 拿企业列表；0 家→自助注册企业 `/v1/auth/enterprises/register`、1 家直进、多家→选择）→ 管理后台；proxy `/api`→`:8000 /v1`；refresh token 旋转持久化 `localStorage['ops-refresh-token']` | Vue 3 + TypeScript + Element Plus + Vite（pnpm workspace + turbo） | pnpm（corepack shim 已入用户 PATH 全局可用；build 须 `--concurrency=1` 防并行 OOM） |
+
+根目录只有 `.idea/`（JetBrains 工作区）、`.claude/` 和这五个子目录，**没有顶层 package.json / pyproject.toml**。所有命令必须在对应子目录里执行。
 
 ## 子模块详细文档（必读）
 
@@ -34,7 +36,7 @@ backend 与 frontend 各有详尽的 `CLAUDE.md`，BorderCoastalDefense 的文�
 - **SSE 流式**：frontend 用 fetch + ReadableStream + AbortController（**不用 EventSource**，为了能主动中断），双换行分块；backend `stream_chat` 必须 `Cache-Control: no-cache` + `X-Accel-Buffering: no`，否则反代会缓冲。LLM 异常时后端发 SSE error chunk（`[stream error] ...`）+ 正常 stop + `[DONE]` 收尾，前端 chat store 把它当成 assistant 消息文本渲染。
 - **宿主嵌入链（BorderCoastalDefense ↔ frontend）**：frontend lib 产物（`dist/defense-assistant.{js,css}`）经 `BorderCoastalDefense/scripts/sync-assistant.mjs` 同步到其 `public/`（`predev` / `prebuild` 钩子自动执行）——**frontend 业务代码变更后须重跑 lib 构建**，宿主才会拿到新 SDK。宿主的 `vite.config.ts` 同样把 `/v1` 与 `/api`（`ws: true`）反代到 `:8000`。
 - **宿主独占 token 生命周期**：embed 形态无登录页，认证由宿主 `silentAuth` 状态机持有（静默认证 → `postMessage setToken` 注入 SDK → access 到期前 120s 旋转刷新）；宿主在 SDK 构造**之前**删除 `localStorage['v3_refresh_token']`，防止与 SDK 自带的 `tryAutoLogin` 并发旋转互相作废 refresh token。
-- **并行开发**：backend / operator / frontend / BorderCoastalDefense 是独立进程，分别 `cd backend && uv run fastapi dev`（:8000，**无热重载——改代码后须手动重启**）、`cd operator && uv run fastapi dev --port 8005`（算子服务）、`cd frontend && npm run dev`（:5173 SPA demo）、`cd BorderCoastalDefense && npm run dev`（:5174 宿主页，须先完成上述 SDK 构建同步）。AI 协同作战全链路须 backend + operator + redis/mysql/milvus 同时在线。
+- **并行开发**：backend / operator / frontend / BorderCoastalDefense / admin 是独立进程，分别 `cd backend && uv run fastapi dev`（:8000，**无热重载——改代码后须手动重启**）、`cd operator && uv run fastapi dev --port 8005`（算子服务）、`cd frontend && npm run dev`（:5173 SPA demo）、`cd BorderCoastalDefense && npm run dev`（:5174 宿主页，须先完成上述 SDK 构建同步）、`cd admin && pnpm dev:ele`（:5777 运维管理平台，依赖 backend :8000 在线）。AI 协同作战全链路须 backend + operator + redis/mysql/milvus 同时在线。
 
 ## 通用约定
 

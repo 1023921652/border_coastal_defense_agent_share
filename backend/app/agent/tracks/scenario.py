@@ -1,19 +1,35 @@
-"""海防想定与防御知识库常量（backend 单一真相源，operator 纯无状态）。
+"""海防想定与防御知识库获取层（真相源在 operator，本地常量仅降级 fallback）。
 
 坐标系：以指挥所 (lon 121.62, lat 31.20) 为原点的局部笛卡尔平面，
 x 向东、y 向北，单位 km；速度 m/s。经纬度仅前端展示层使用，
 operator 侧一律消费 x/y。前端模拟器的 x/y 换算基准（ORIGIN_LON/LAT）
-须与本模块保持一致。
+须与 operator app/knowledge.py 的数据保持一致。
+
+**修改想定/知识库只改 operator 侧**（app/knowledge.py 或其数据文件）；
+本模块常量已不是真相源，仅 operator 不可达时应急，防双份漂移。
+
+获取链（afetch_scenario / afetch_knowledge）：
+远端开关 → TTL 缓存（单飞锁防击穿）→ GET operator → 失败 WARN 降级
+本地 deepcopy + 负缓存（短 TTL 内不再发 HTTP，防研判 30s 节拍每拍吃
+connect timeout）。
 """
 from __future__ import annotations
 
+import asyncio
 import copy
+import logging
+import time
+from typing import Optional
 
-# 指挥所原点经纬度（模拟器 x/y 换算基准）
+from app.core.config import settings
+
+logger = logging.getLogger(__name__)
+
+# 指挥所原点经纬度（模拟器 x/y 换算基准；与 operator knowledge.py 数据一致）
 ORIGIN_LON = 121.62
 ORIGIN_LAT = 31.20
 
-# ---- 海防想定（operator Scenario 契约）----
+# ---- 降级 fallback（与 operator app/knowledge.py 的 DEFAULT_* 同源拷贝）----
 
 DEFAULT_SCENARIO: dict = {
     "center": [0.0, 0.0],
@@ -33,8 +49,6 @@ DEFAULT_SCENARIO: dict = {
         {"name": "外围警戒带", "baseline": [[-22.0, 6.0], [22.0, 6.0]], "band_width": 5.0},
     ],
 }
-
-# ---- 防御知识图谱（operator DefenseKnowledge 契约）----
 
 DEFAULT_DEFENSE_KNOWLEDGE: dict = {
     "units": [
@@ -91,11 +105,68 @@ DEFAULT_DEFENSE_KNOWLEDGE: dict = {
 }
 
 
-def to_operator_scenario() -> dict:
-    """想定深拷贝（防调用方污染常量）。"""
-    return copy.deepcopy(DEFAULT_SCENARIO)
+# ============ 拉取层（缓存 + 单飞 + 降级 + 负缓存）============
 
 
-def to_operator_knowledge() -> dict:
-    """知识库深拷贝（防调用方污染常量）。"""
-    return copy.deepcopy(DEFAULT_DEFENSE_KNOWLEDGE)
+class _ScenarioCache:
+    """单份数据（scenario 或 knowledge）的拉取缓存。
+
+    状态三态：成功缓存（值 + 到期时刻）/ 负缓存（仅到期时刻，期间直接走本地）/
+    空（下次调用发起 HTTP）。单飞锁保证并发未命中时只放一个 HTTP（防击穿）。
+    """
+
+    def __init__(self, label: str, fallback: dict) -> None:
+        self._label = label
+        self._fallback = fallback
+        self._lock = asyncio.Lock()
+        self._value: Optional[dict] = None
+        self._ok_until: float = 0.0
+        self._fail_until: float = 0.0
+
+    async def get(self, remote_fetch) -> dict:
+        """remote_fetch：无参 async 工厂（operators.afetch_scenario 等），便于测试注入。"""
+        now = time.monotonic()
+        if not settings.tracks_scenario_remote_enabled:
+            return copy.deepcopy(self._fallback)
+        if self._value is not None and now < self._ok_until:
+            return copy.deepcopy(self._value)
+        if now < self._fail_until:
+            return copy.deepcopy(self._fallback)
+
+        async with self._lock:  # 双检：等锁期间别的协程可能已刷新
+            now = time.monotonic()
+            if self._value is not None and now < self._ok_until:
+                return copy.deepcopy(self._value)
+            if now < self._fail_until:
+                return copy.deepcopy(self._fallback)
+            try:
+                data = await remote_fetch()
+            except Exception as e:  # noqa: BLE001 —— 降级路径：任何失败都不阻断研判链
+                self._fail_until = now + settings.tracks_scenario_fail_ttl_sec
+                logger.warning(
+                    "[scenario] %s 拉取失败，%.0fs 内降级本地常量: %r",
+                    self._label, settings.tracks_scenario_fail_ttl_sec, e,
+                )
+                return copy.deepcopy(self._fallback)
+            self._value = copy.deepcopy(data)  # 存拷贝：返回体与缓存体互不污染
+            self._ok_until = now + settings.tracks_scenario_cache_ttl_sec
+            self._fail_until = 0.0
+            return copy.deepcopy(self._value)
+
+
+_scenario_cache = _ScenarioCache("想定", DEFAULT_SCENARIO)
+_knowledge_cache = _ScenarioCache("知识库", DEFAULT_DEFENSE_KNOWLEDGE)
+
+
+async def afetch_scenario() -> dict:
+    """当前想定（operator 真相源；不可达时本地 fallback）。返回全新深拷贝。"""
+    from app.agent.tool._shared import operators
+
+    return await _scenario_cache.get(operators.afetch_scenario)
+
+
+async def afetch_knowledge() -> dict:
+    """当前防御知识库（operator 真相源；不可达时本地 fallback）。返回全新深拷贝。"""
+    from app.agent.tool._shared import operators
+
+    return await _knowledge_cache.get(operators.afetch_knowledge)

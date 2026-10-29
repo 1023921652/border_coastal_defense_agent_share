@@ -34,7 +34,7 @@ from app.situation.models import SituationCardRecord
 logger = logging.getLogger(__name__)
 
 _HEADLINE_MAX = 128
-_SID_MAX = 999
+_SID_MAX = 99999
 
 
 async def new_situation_id() -> str:
