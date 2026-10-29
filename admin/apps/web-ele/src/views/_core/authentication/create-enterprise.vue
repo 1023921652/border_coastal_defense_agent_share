@@ -14,10 +14,15 @@ import { registerEnterpriseApi } from '#/api';
  */
 defineOptions({ name: 'CreateEnterprise' });
 
-const props = defineProps<{
-  identifier: string;
-  password: string;
-}>();
+const props = withDefaults(
+  defineProps<{
+    /** 返回链接文案：从选择页进入时传「返回选择企业」 */
+    backText?: string;
+    identifier: string;
+    password: string;
+  }>(),
+  { backText: '返回重新登录' },
+);
 
 const emit = defineEmits<{
   back: [];
@@ -102,7 +107,9 @@ async function handleSubmit() {
       创建企业并进入
     </ElButton>
     <div class="mt-3 text-center text-sm">
-      <span class="vben-link font-normal" @click="emit('back')">返回重新登录</span>
+      <span class="vben-link font-normal" @click="emit('back')">{{
+        props.backText
+      }}</span>
     </div>
   </div>
 </template>

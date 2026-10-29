@@ -12,6 +12,7 @@ defineProps<{
 
 const emit = defineEmits<{
   back: [];
+  create: [];
   select: [enterprise: AuthApi.EnterpriseItem];
 }>();
 </script>
@@ -37,6 +38,13 @@ const emit = defineEmits<{
         </div>
       </button>
     </div>
+    <button
+      class="hover:border-primary mt-4 w-full cursor-pointer rounded-lg border border-dashed p-3 text-sm transition-colors"
+      type="button"
+      @click="emit('create')"
+    >
+      + 创建新企业
+    </button>
     <div class="mt-3 text-center text-sm">
       <span class="vben-link font-normal" @click="emit('back')">返回重新登录</span>
     </div>

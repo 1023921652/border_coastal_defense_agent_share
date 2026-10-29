@@ -73,13 +73,8 @@ async function handleLogin(value: Record<string, any>) {
     if (result.enterprises.length === 0) {
       // 新用户未关联任何企业 → 引导自助注册企业
       step.value = 'create';
-    } else if (result.enterprises.length === 1) {
-      await authStore.authLogin({
-        enterprise_id: result.enterprises[0]!.id,
-        identifier: idf,
-        password: pwd,
-      });
     } else {
+      // 已有企业（含仅 1 家）→ 统一进入选择页，可进入既有企业或另建新企业
       enterprises.value = result.enterprises;
       step.value = 'select';
     }
@@ -112,6 +107,17 @@ async function handleEnterpriseSelected(enterprise: AuthApi.EnterpriseItem) {
   }
 }
 
+/** 由选择页「创建新企业」入口进入创建步（保留企业列表供返回） */
+function handleGoCreate() {
+  step.value = 'create';
+}
+
+/** 创建页返回：有既有企业回选择页，否则回登录 */
+function handleCreateBack() {
+  step.value = enterprises.value.length > 0 ? 'select' : 'login';
+}
+
+/** 选择页返回登录（同时清空企业列表） */
 function handleBackToLogin() {
   enterprises.value = [];
   step.value = 'login';
@@ -121,15 +127,17 @@ function handleBackToLogin() {
 <template>
   <CreateEnterprise
     v-if="step === 'create'"
+    :back-text="enterprises.length > 0 ? '返回选择企业' : '返回重新登录'"
     :identifier="identifier"
     :password="password"
-    @back="handleBackToLogin"
+    @back="handleCreateBack"
     @created="handleEnterpriseCreated"
   />
   <EnterpriseSelect
     v-else-if="step === 'select'"
     :enterprises="enterprises"
     @back="handleBackToLogin"
+    @create="handleGoCreate"
     @select="handleEnterpriseSelected"
   />
   <AuthenticationLogin
