@@ -674,8 +674,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
             yield
 
-            # 关闭后台任务（subscriber/timer 最前：先停增量消费与研判节拍，
-            # 防关闭期还在触发主控 LLM）
+            # 关闭后台任务（仿真剧本最前：先停剧本推流，防关闭期继续推仿真
+            # 航迹触发研判链 LLM；随后 tracks subscriber/timer 同理）
+            from app.simulation.publisher import cancel_publisher
+            await cancel_publisher()
             tracks_task.cancel()
             maritime_timer_task.cancel()
             gc_task.cancel()
@@ -685,8 +687,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             mineru_doc_gc_task.cancel()
             if token_flush_task is not None:
                 token_flush_task.cancel()
-            for t in (tracks_task, maritime_timer_task, gc_task, retry_task,
-                      ttl_task, notif_gc_task, mineru_doc_gc_task, token_flush_task):
+            for t in (tracks_task, maritime_timer_task,
+                      gc_task, retry_task, ttl_task, notif_gc_task,
+                      mineru_doc_gc_task, token_flush_task):
                 if t is None:
                     continue
                 try:
@@ -774,3 +777,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         logger.info("operator httpx client closed")
     except Exception:
         logger.exception("operator httpx client close failed")
+
+    # 关闭指控平台 C2 接口 httpx.AsyncClient
+    try:
+        from app.agent.tool._shared.c2 import close_c2_client
+        await close_c2_client()
+        logger.info("c2 httpx client closed")
+    except Exception:
+        logger.exception("c2 httpx client close failed")

@@ -33,7 +33,7 @@ from app.agent.tool._shared.operators import (
     af_evaluate_threat,
     schema_from_points,
 )
-from app.agent.tracks.scenario import afetch_scenario
+from app.agent.tool._shared.c2 import aget_scenario
 from app.agent.tracks.window import track_registry
 from app.core.config import settings
 
@@ -119,7 +119,7 @@ async def refresh_maritime_assessment() -> str:
                 if r.get("status") != "failed" and r.get("threat")
             }
             synthesis = await af_assess_situation(
-                schemas, await afetch_scenario(), intents, threats
+                schemas, await aget_scenario(), intents, threats
             )
         except OperatorError as e:
             logger.warning("[maritime-assessment] 态势算子降级（规则估算）：%s", e)
@@ -137,7 +137,7 @@ async def _intent_one(target: dict) -> dict:
     tid = target["target_id"]
     async with _operator_sem:
         try:
-            return await af_assess_intent(target["schema"], await afetch_scenario())
+            return await af_assess_intent(target["schema"], await aget_scenario())
         except OperatorError as e:
             logger.warning("[maritime-assessment] %s 意图算子降级：%s", tid, e)
             return {"status": "failed"}
@@ -153,7 +153,7 @@ async def _threat_one(target: dict, intent_result: dict) -> dict:
                 else None
             )
             return await af_evaluate_threat(
-                target["schema"], await afetch_scenario(), intent
+                target["schema"], await aget_scenario(), intent
             )
         except OperatorError as e:
             logger.warning("[maritime-assessment] %s 威胁算子降级：%s", tid, e)

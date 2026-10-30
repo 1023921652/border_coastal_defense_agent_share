@@ -92,7 +92,19 @@ function setupAccessGuard(router: Router) {
 
     // 生成路由表
     // 当前登录用户拥有的角色标识列表
-    const userInfo = userStore.userInfo || (await authStore.fetchUserInfo());
+    let userInfo = userStore.userInfo;
+    try {
+      userInfo = userInfo || (await authStore.fetchUserInfo());
+    } catch {
+      // 用户信息拉取失败（凭证失效/用户已删/网络故障）：清凭证回登录页，
+      // 勿让守卫内未捕获异常中止导航（白屏卡死）
+      await authStore.logout();
+      return {
+        path: LOGIN_PATH,
+        query: { redirect: encodeURIComponent(to.fullPath) },
+        replace: true,
+      };
+    }
     const userRoles = userInfo.roles ?? [];
 
     // 生成菜单和路由

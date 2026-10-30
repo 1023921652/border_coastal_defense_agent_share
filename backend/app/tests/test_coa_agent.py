@@ -1,14 +1,13 @@
 """方案生成智能体（coa_agent）单测：prompt 契约 / 单例缓存 / generate_coa
 @tool（成功/卡不存在/窗口过期/部分过期/算子不可达）/ generate_and_dispatch
-五态（查不到 / 成功帧+回填 / LLM 失败 / publish 失败 / DB 故障）+
+五态（查不到 / 成功帧+回填 / LLM 失败 / 推送失败 / DB 故障）+
 并发去重 / route_to_coa。
 
-纯内存（service 命名空间 mock，不触 MySQL/Redis/LLM）。
+纯内存（service 命名空间 mock，不触 MySQL/Redis/LLM/HTTP）。
 """
 from __future__ import annotations
 
 import asyncio
-import json
 
 import pytest
 
@@ -18,6 +17,7 @@ from app.agent.subagent.coa_agent import tools as tools_mod
 from app.agent.subagent.coa_agent.agent import reset_coa_agent
 from app.agent.subagent.coa_agent.exceptions import CoaAgentError
 from app.agent.subagent.coa_agent.prompts import COA_AGENT_SYSTEM_PROMPT
+from app.agent.tool._shared import c2 as c2_mod
 
 pytestmark = pytest.mark.no_db_reset
 
@@ -258,10 +258,11 @@ class TestEnvelopeBuilders:
 
 
 def _install_service_mocks(monkeypatch, *, card="unset", invoke="ok", fail_publish=False):
-    """mock service 命名空间（get_card_by_uuid / update_coa / publish / invoke）。
+    """mock service 命名空间（get_card_by_uuid / update_coa / c2 推送 / invoke）。
 
     card："unset"→CARD；None→查不到；Exception→DB 故障。
     invoke："ok"→COA_MD；Exception→抛；callable→自定义 async。
+    fail_publish：推送返 False（c2 客户端永不抛，失败以返回值承载）。
     """
     published = []
     updates = []
@@ -277,10 +278,11 @@ def _install_service_mocks(monkeypatch, *, card="unset", invoke="ok", fail_publi
         updates.append((sid, md))
         return True
 
-    async def fake_publish(channel, payload):
+    async def fake_push(envelope):
         if fail_publish:
-            raise RuntimeError("redis down")
-        published.append((channel, json.loads(payload)))
+            return False
+        published.append(dict(envelope))
+        return True
 
     if invoke == "ok":
         async def fake_invoke(md):
@@ -293,8 +295,7 @@ def _install_service_mocks(monkeypatch, *, card="unset", invoke="ok", fail_publi
 
     monkeypatch.setattr(svc, "get_card_by_uuid", fake_get)
     monkeypatch.setattr(svc, "update_coa", fake_update)
-    monkeypatch.setattr(svc, "str_redis_client",
-                        type("F", (), {"publish": staticmethod(fake_publish)}))
+    monkeypatch.setattr(c2_mod, "push_coa_result", fake_push)
     monkeypatch.setattr(svc, "invoke_coa_agent", fake_invoke)
     return published, updates
 
@@ -305,7 +306,7 @@ class TestGenerateAndDispatch:
         r = await svc.generate_and_dispatch(SID)
         assert r.startswith("⚠️") and "不存在" in r
         assert len(published) == 1
-        frame = published[0][1]
+        frame = published[0]
         assert frame["type"] == "coa_result" and frame["situation_id"] == SID
         assert frame.get("error") and "md" not in frame and "card" not in frame
         assert updates == []  # 未回填
@@ -317,7 +318,7 @@ class TestGenerateAndDispatch:
         # 回填（方案与态势关联）
         assert updates == [(SID, COA_MD)]
         # 帧：md + 关联态势卡摘要（后端组装）
-        frame = published[0][1]
+        frame = published[0]
         assert frame["type"] == "coa_result" and frame["situation_id"] == SID
         assert frame["md"] == COA_MD
         assert frame["card"]["headline"] == CARD["headline"]
@@ -357,7 +358,7 @@ class TestGenerateAndDispatch:
         published, _ = _install_service_mocks(monkeypatch, invoke=RuntimeError("LLM 超时"))
         r = await svc.generate_and_dispatch(SID)
         assert r.startswith("⚠️") and "方案生成失败" in r
-        frame = published[0][1]
+        frame = published[0]
         assert frame["type"] == "coa_result" and frame.get("error")
 
     async def test_publish_failure_returns_md_anyway(self, monkeypatch):
@@ -369,7 +370,7 @@ class TestGenerateAndDispatch:
     async def test_db_failure_degrades(self, monkeypatch):
         published, _ = _install_service_mocks(monkeypatch, card=RuntimeError("mysql down"))
         r = await svc.generate_and_dispatch(SID)
-        assert r.startswith("⚠️") and published[0][1].get("error")
+        assert r.startswith("⚠️") and published[0].get("error")
 
     async def test_concurrent_second_request_returns_inflight(self, monkeypatch):
         started, release = asyncio.Event(), asyncio.Event()

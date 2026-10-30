@@ -97,41 +97,6 @@ async def _reset_db(request):
     yield
 
 
-@pytest.fixture(autouse=True)
-def _local_scenario_source(monkeypatch):
-    """全测试隔离：想定/知识库拉取层打本地桩，杜绝单测真打 operator。
-
-    maritime/coa/tracks 单测虽 mock 算子函数（af_assess_* 等），但
-    afetch_scenario()/afetch_knowledge() 作为调用参数仍会求值并发起真 HTTP
-    （operator 不可达时吃 connect timeout）。这里把 operators.afetch_* 替换为
-    本地 deepcopy 并重置模块级缓存单例——生产代码路径零 HTTP、确定性。
-
-    test_scenario_fetch.py 直测缓存类与装配链，其测试内 monkeypatch 晚于
-    本 fixture 生效（同实例按序覆盖），不受影响。
-    """
-    import copy as _copy
-
-    from app.agent.tool._shared import operators as _ops
-    from app.agent.tracks import scenario as _scn
-
-    async def _fake_scenario() -> dict:
-        return _copy.deepcopy(_scn.DEFAULT_SCENARIO)
-
-    async def _fake_knowledge() -> dict:
-        return _copy.deepcopy(_scn.DEFAULT_DEFENSE_KNOWLEDGE)
-
-    monkeypatch.setattr(_ops, "afetch_scenario", _fake_scenario)
-    monkeypatch.setattr(_ops, "afetch_knowledge", _fake_knowledge)
-    monkeypatch.setattr(
-        _scn, "_scenario_cache",
-        _scn._ScenarioCache("想定", _scn.DEFAULT_SCENARIO),
-    )
-    monkeypatch.setattr(
-        _scn, "_knowledge_cache",
-        _scn._ScenarioCache("知识库", _scn.DEFAULT_DEFENSE_KNOWLEDGE),
-    )
-
-
 @pytest_asyncio.fixture
 async def async_client():
     from app.main import app
@@ -139,6 +104,26 @@ async def async_client():
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://testserver", timeout=10) as client:
         yield client
+
+
+@pytest.fixture(autouse=True)
+def _isolate_c2(monkeypatch: pytest.MonkeyPatch):
+    """隔离指控平台 c2 客户端（零真网）。
+
+    - push 打桩 AsyncMock(返 True)：生产者（assembly/coa service）经模块
+      属性访问调用，打桩即全链路生效；测试可断言 call_args_list 捕获帧；
+    - GET 缓存预填本地真相源：aget_* 缓存命中直接返回，绝不发 HTTP。
+    """
+    from unittest.mock import AsyncMock
+
+    from app.agent.tool._shared import c2
+    from app.simulation import knowledge
+
+    monkeypatch.setattr(c2, "push_situation_card", AsyncMock(return_value=True))
+    monkeypatch.setattr(c2, "push_coa_result", AsyncMock(return_value=True))
+    monkeypatch.setattr(c2, "_scenario_cache", knowledge.get_scenario())
+    monkeypatch.setattr(c2, "_knowledge_cache", knowledge.get_knowledge())
+    yield
 
 
 @contextlib.asynccontextmanager

@@ -42,7 +42,9 @@
     "@vben/utils": "workspace:*",
     "@vueuse/core": "catalog:",
     "dayjs": "catalog:",
+    "dompurify": "^3.4.17",
     "element-plus": "catalog:",
+    "marked": "^18.1.2",
     "pinia": "catalog:",
     "vue": "catalog:",
     "vue-router": "catalog:"

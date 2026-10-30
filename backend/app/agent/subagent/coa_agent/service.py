@@ -1,12 +1,13 @@
-"""方案生成服务核心（双入口共用）：查态势 → 注入智能体 → 回填 MySQL → WS 下行。
+"""方案生成服务核心（双入口共用）：查态势 → 注入智能体 → 回填 MySQL → 推送方案帧。
 
 双入口：
-- 入口1（大屏按钮）：situation WS 上行 coa_request → api 层 create_task 调本模块
+- 入口1（大屏按钮）：HTTP ``POST /api/v3/situation/coa-request`` → api 层
+  create_task 调本模块
 - 入口2（值班员对话）：主控 route_to_coa(situation_id) @tool → 同一核心
 
 铁律：generate_and_dispatch **永不抛**——任何失败降级为 ⚠️ 文案返回调用方，
-同时向 situation:cards 频道 publish error 帧（大屏方案卡显示错误态）。
-对话入口也 publish（大屏同步弹方案卡）。
+同时推送 coa_result error 帧（大屏方案卡显示错误态）。对话入口也推
+（大屏同步弹方案卡）。
 
 并发去重：同一态势生成中时，后续请求直接返回「生成中」文案——防值班员
 连点触发双算子双 LLM。
@@ -14,13 +15,11 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 
 from app.agent.subagent.coa_agent.agent import invoke_coa_agent
 from app.agent.subagent.coa_agent.exceptions import CoaAgentError
-from app.core.config import settings
-from app.db.redis.clients import str_redis_client
+from app.agent.tool._shared import c2
 from app.situation.repository import get_card_by_uuid, update_coa
 
 logger = logging.getLogger(__name__)
@@ -89,10 +88,9 @@ def _situation_md(card: dict, suggestion: str = "", constraints: str = "") -> st
     return "\n".join(lines)
 
 
-async def _publish(envelope: dict) -> None:
-    await str_redis_client.publish(
-        settings.situation_channel, json.dumps(envelope, ensure_ascii=False)
-    )
+async def _publish(envelope: dict) -> bool:
+    """coa_result 帧经 c2 客户端推送（零重试永不抛；成功 True/失败 False）。"""
+    return await c2.push_coa_result(envelope)
 
 
 async def generate_and_dispatch(
@@ -147,25 +145,23 @@ async def _generate(situation_id: str, suggestion: str, constraints: str) -> str
     except Exception:  # noqa: BLE001
         logger.warning("[coa] 方案回填失败 sid=%s（不影响下发）", situation_id, exc_info=True)
 
-    # 4. publish coa_result 帧（含关联态势卡摘要）——对话入口也推，大屏同步弹方案卡
+    # 4. 推送 coa_result 帧（含关联态势卡摘要）——对话入口也推，大屏同步弹方案卡
     envelope = {
         "type": "coa_result",
         "situation_id": situation_id,
         "md": md,
         "card": _card_summary(card),
     }
-    try:
-        await _publish(envelope)
-    except Exception:  # noqa: BLE001
-        logger.warning("[coa] 方案帧 publish 失败（方案内容仍返回调用方）", exc_info=True)
+    if not await _publish(envelope):
+        logger.warning("[coa] 方案帧推送失败（方案内容仍返回调用方）sid=%s", situation_id)
 
     logger.info("[coa] 方案已生成下发 sid=%s len=%d", situation_id, len(md))
     return md
 
 
 async def _try_publish_error(situation_id: str, error: str) -> None:
-    """error 帧尽力而为（Redis 故障不能掩盖业务失败文案）。"""
-    try:
-        await _publish({"type": "coa_result", "situation_id": situation_id, "error": error})
-    except Exception:  # noqa: BLE001
-        logger.warning("[coa] error 帧 publish 失败 sid=%s", situation_id, exc_info=True)
+    """error 帧尽力而为（推送故障不能掩盖业务失败文案）。"""
+    if not await _publish(
+        {"type": "coa_result", "situation_id": situation_id, "error": error}
+    ):
+        logger.warning("[coa] error 帧推送失败 sid=%s", situation_id)

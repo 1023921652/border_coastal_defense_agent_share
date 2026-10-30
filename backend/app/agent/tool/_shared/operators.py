@@ -8,11 +8,13 @@
 - 最终失败 areport_service_error("operator", ...) 运维通知
 
 服务层（build_target_schema + af_assess_intent / af_evaluate_threat /
-af_assess_situation / af_plan_generation / afetch_scenario / afetch_knowledge）供：
+af_assess_situation / af_plan_generation）供：
 - 海防研判子图节点直接调用（绕过 @tool 序列化开销）
 - tool/operators.py 的 op_* @tool 包装
 - 方案智能体（plan_generation）调用
-- tracks/scenario.py 拉取想定/知识库（GET 分发端点，缓存与降级在那边）
+
+想定/知识库真相源已迁入 backend（app/simulation/knowledge.py，本地直读），
+本客户端只承担四算子调用。
 """
 
 from __future__ import annotations
@@ -239,25 +241,3 @@ async def af_plan_generation(
         payload["threat_results"] = threat_results
     return await _acall("/v1/operators/plan-generation", payload)
 
-
-async def afetch_scenario() -> dict:
-    """拉取海防想定（GET /v1/operators/scenario，真相源在 operator 侧）。
-
-    返回响应内层 data（裸 Scenario dict）；缓存/降级在 tracks/scenario.py。
-    """
-    resp = await _acall("/v1/operators/scenario")
-    if not isinstance(resp.get("data"), dict) or not isinstance(resp.get("version"), str):
-        raise OperatorParseError(
-            f"/v1/operators/scenario 响应结构非法（须含 version/data）: {str(resp)[:200]}"
-        )
-    return resp["data"]
-
-
-async def afetch_knowledge() -> dict:
-    """拉取防御知识库（GET /v1/operators/knowledge），语义同 afetch_scenario。"""
-    resp = await _acall("/v1/operators/knowledge")
-    if not isinstance(resp.get("data"), dict) or not isinstance(resp.get("version"), str):
-        raise OperatorParseError(
-            f"/v1/operators/knowledge 响应结构非法（须含 version/data）: {str(resp)[:200]}"
-        )
-    return resp["data"]

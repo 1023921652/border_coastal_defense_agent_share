@@ -1,26 +1,24 @@
-"""态势装配：研判矩阵构建 + 卡片装配（海防智能体文案层）+ Redis 推送 + 降级模板。
+"""态势装配：研判矩阵构建 + 卡片装配（海防智能体文案层）+ HTTP 推送 + 降级模板。
 
 对应架构图「多模态态势装配智能体」。职责拆分（配合图节点 assemble → analyze）：
 - build_matrix：意图/威胁算子结果 → 研判矩阵（graph 与 tool/maritime.py 共用）
 - build_card_targets：矩阵 + 态势算子逐目标摘要 → 卡片 targets 数组（新契约）
 - fallback_synthesis / fallback_headline：两层降级模板（对齐 operator
   AssessSituationOutput 字段面，前端消费口唯一）
-- assemble_and_publish：海防智能体输出（agent_result）+ 算子数据 → 最终卡片 → publish
+- assemble_and_publish：海防智能体输出（agent_result）+ 算子数据 → 最终卡片 → 推送
 
 降级链（任何一层失败 card 必推）：
 - 态势算子失败（assemble 节点处理）→ 规则估算降级版 synthesis + 模板文案
 - 海防智能体失败/超时（agent_result=None）→ headline/synthesis 文案用模板
 - 落库失败 → WARN（situation_cards 是审计增强，不影响推卡）
-- publish 失败 → WARN 丢一轮（30s P2 心跳兜底刷新）
+- 推送失败 → WARN 丢一轮（30s P2 心跳兜底刷新）
 """
 from __future__ import annotations
 
-import json
 import logging
 
-from app.core.config import settings
+from app.agent.tool._shared import c2
 from app.core.time import now_bj_aware
-from app.db.redis.clients import str_redis_client
 from app.situation.repository import new_situation_id, save_card
 
 logger = logging.getLogger(__name__)
@@ -210,11 +208,11 @@ async def assemble_and_publish(
     reason: str,
     agent_result: dict | None,
 ) -> tuple[dict, str]:
-    """构建最终研判卡片并 publish 到 situation:cards。
+    """构建最终研判卡片并推送到指控平台（c2.push_situation_card）。
 
     文案层优先取海防智能体输出（agent_result），失败/缺失走模板降级；
     数据字段（threat_index/level/position）一律来自算子确定性结果。
-    返回 (card, analysis_md)——publish 失败也返回（P2 心跳兜底）。
+    返回 (card, analysis_md)——推送失败也返回（P2 心跳兜底）。
     """
     headline = (agent_result or {}).get("headline") or fallback_headline(matrix)
     synth_text = (agent_result or {}).get("synthesis_text") or synthesis.get("main_attack_text", "")
@@ -256,12 +254,14 @@ async def assemble_and_publish(
         logger.warning("[maritime] 卡片落库失败 sid=%s", card["situation_id"], exc_info=True)
 
     try:
-        await str_redis_client.publish(
-            settings.situation_channel, json.dumps(card, ensure_ascii=False)
-        )
-        logger.info("[maritime] 卡片已推送 %s：%s", priority, headline)
+        # 经 c2 客户端模块属性访问：conftest/单测 patch c2.push_situation_card 全局生效
+        ok = await c2.push_situation_card(card)
+        if ok:
+            logger.info("[maritime] 卡片已推送 %s：%s", priority, headline)
+        else:
+            logger.warning("[maritime] 卡片推送返回失败（P2 心跳兜底）sid=%s", card["situation_id"])
     except Exception:  # noqa: BLE001
-        logger.warning("[maritime] 卡片 publish 失败（P2 心跳兜底）", exc_info=True)
+        logger.warning("[maritime] 卡片推送异常（P2 心跳兜底）", exc_info=True)
 
     analysis_md = (agent_result or {}).get("analysis_md") or _fallback_analysis_md(
         headline, matrix, synthesis

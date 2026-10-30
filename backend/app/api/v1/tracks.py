@@ -1,4 +1,4 @@
-"""增量航迹发布端点（指控平台 BorderCoastalDefense → backend）。
+"""增量航迹发布端点（指控平台仿真（app/simulation 剧本）→ backend）。
 
 数据流：POST /api/v3/tracks/publish → Redis pubsub（tracks:incremental）
 → lifespan subscriber（app/agent/tracks/subscriber.py）入队 TrackWindowRegistry。

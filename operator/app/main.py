@@ -1,12 +1,14 @@
-"""算子服务入口：FastAPI app + 四算子端点 + 想定/知识库分发端点（全部确定性，无外部依赖）。
+"""算子服务入口：FastAPI app + 四算子端点（全部确定性，无外部依赖）。
 
-端点契约（算子全部 POST，schema 校验失败 422；分发端点 GET）：
+端点契约（算子全部 POST，schema 校验失败 422）：
 - POST /v1/operators/assess-intent     意图研判（D-S 证据融合）
 - POST /v1/operators/evaluate-threat   威胁评估（C1-C4 多准则加权）
 - POST /v1/operators/assess-situation  态势生成（多目标聚合 + 主攻方向聚类）
 - POST /v1/operators/plan-generation   防御筹划（知识图谱分层梯次方案）
-- GET  /v1/operators/scenario          海防想定分发（真相源在 app/knowledge.py）
-- GET  /v1/operators/knowledge         防御知识库分发（同上）
+
+想定/知识库真相源已迁至 backend（app/simulation/knowledge.py，GET
+/api/v3/simulation/scenario|knowledge 分发）；算子端点仍收 scenario/knowledge
+参数——纯无状态参数化设计不变，由 backend 调用时传入。
 """
 
 from __future__ import annotations
@@ -17,7 +19,6 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from app import knowledge
 from app.config import settings
 from app.operators import (
     assess_intent,
@@ -33,10 +34,8 @@ from app.schemas import (
     AssessSituationOutput,
     EvaluateThreatInput,
     EvaluateThreatOutput,
-    KnowledgeOut,
     PlanGenerationInput,
     PlanGenerationOutput,
-    ScenarioOut,
 )
 
 logging.basicConfig(
@@ -48,11 +47,7 @@ logger = logging.getLogger("operator")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logger.info(
-        "算子服务启动：deterministic-v2（四算子新契约，无 LLM 依赖；"
-        "scenario=%s knowledge=%s）",
-        knowledge.SCENARIO_VERSION, knowledge.KNOWLEDGE_VERSION,
-    )
+    logger.info("算子服务启动：deterministic-v2（四算子契约，无 LLM 依赖）")
     yield
     logger.info("算子服务关闭")
 
@@ -76,13 +71,10 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
 
 @app.get("/health")
 async def health() -> dict:
-    # model 字段保留：探测方（backend /health 联动脚本）依赖字段存在；
-    # *_version 便于运维对齐当前生效数据版本（常量 vs 文件模式）
+    # model 字段保留：探测方（backend /health 联动脚本）依赖字段存在
     return {
         "status": "ok",
         "model": "deterministic-v2",
-        "scenario_version": knowledge.SCENARIO_VERSION,
-        "knowledge_version": knowledge.KNOWLEDGE_VERSION,
     }
 
 
@@ -111,19 +103,3 @@ async def plan_generation_endpoint(req: PlanGenerationInput) -> PlanGenerationOu
     except ValueError as e:
         # 知识库缺失 / 目录非法——调用方契约错误
         raise HTTPException(status_code=422, detail=str(e)) from e
-
-
-@app.get("/v1/operators/scenario", response_model=ScenarioOut)
-async def get_scenario_endpoint() -> ScenarioOut:
-    """海防想定分发（真相源 app/knowledge.py）。
-
-    响应序列化天然深拷贝（原 backend to_operator_scenario 的防污染语义），
-    算子端点仍收 scenario 参数——无状态设计不变，仅数据来源改为拉取。
-    """
-    return ScenarioOut(version=knowledge.SCENARIO_VERSION, data=knowledge.get_scenario())
-
-
-@app.get("/v1/operators/knowledge", response_model=KnowledgeOut)
-async def get_knowledge_endpoint() -> KnowledgeOut:
-    """防御知识库分发（真相源 app/knowledge.py），语义同 scenario 端点。"""
-    return KnowledgeOut(version=knowledge.KNOWLEDGE_VERSION, data=knowledge.get_knowledge())

@@ -17,11 +17,11 @@ import logging
 from langchain_core.tools import tool
 
 from app.agent.subagent.coa_agent.exceptions import CoaAgentError
+from app.agent.tool._shared.c2 import aget_knowledge, aget_scenario
 from app.agent.tool._shared.operators import (
     af_plan_generation,
     build_target_schema,
 )
-from app.agent.tracks.scenario import afetch_knowledge, afetch_scenario
 from app.situation.repository import get_card_by_uuid
 
 logger = logging.getLogger(__name__)
@@ -72,7 +72,7 @@ async def generate_coa(situation_id: str) -> str:
 
     try:
         r = await af_plan_generation(
-            schemas, await afetch_scenario(), await afetch_knowledge()
+            schemas, await aget_scenario(), await aget_knowledge()
         )
     except Exception as e:  # noqa: BLE001 —— @tool 永不抛
         logger.warning("[coa-tool] 方案算子不可达 sid=%s: %r", situation_id, e)

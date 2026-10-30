@@ -1,4 +1,4 @@
-"""指控平台秒级事件流契约（BorderCoastalDefense → backend，表1-1~1-4）。
+"""指控平台秒级事件流契约（指控平台仿真 → backend，表1-1~1-4）。
 
 与 operator/app/schemas.py 的 TargetSchema 分工：这里收「单目标增量航迹项」
 （每目标每秒一条，name/type/iff/rcs 随点携带），backend 时间窗累积后组装成

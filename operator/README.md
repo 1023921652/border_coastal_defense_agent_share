@@ -7,13 +7,14 @@
 
 | 端点（POST） | 实现 | 输入 → 输出 |
 |---|---|---|
-| `/v1/operators/intent` | 有序决策表 | 航迹窗口 → `{intent: 枚举, confidence, triggers, reason}` |
-| `/v1/operators/threat` | 五因子加权评分 | 航迹 + 意图结果 + 区域关系 → `{threat_score: 0~100, threat_level, factors, reason}` |
-| `/v1/operators/situation-synthesis` | 统计聚合 + 模板文案 | 多目标研判矩阵 → `{global_index, summary(≤80字简报), focus_order}` |
-| `/v1/operators/coa` | 规则模板 | 威胁等级 → `{actions, constraints}` |
+| `/v1/operators/assess-intent` | D-S 证据融合 | TargetSchema + 想定 → `{intent, features_summary, …}` |
+| `/v1/operators/evaluate-threat` | C1-C4 多准则加权 | TargetSchema + 想定（+意图） → `{threat, intent, features_summary, …}` |
+| `/v1/operators/assess-situation` | 多目标聚合 + 主攻方向聚类 | 全量目标 + 预计算意图/威胁 → `{global_level, target_summaries, alerts, …}` |
+| `/v1/operators/plan-generation` | 知识图谱分层梯次方案 | 目标 + 想定 + 知识库 → `{plan_text, summary, intercept_plan, …}` |
 
-意图枚举（与 backend 推送门禁「意图突变」判定共享语义）：`正常过境 / 常规巡逻 / 抵近敏感目标 /
-侦察嫌疑 / 逃逸对抗 / 关AIS静默 / 群组协同`。
+四算子纯无状态参数化：想定（scenario）与知识库（knowledge）由调用方（backend）随请求传入。
+**想定/知识库真相源已迁至 backend**（`backend/app/simulation/knowledge.py`，经
+`GET /api/v3/simulation/scenario|knowledge` 分发）——本项目不再持有数据，只提供算子。
 
 ## 算法速览
 
@@ -44,7 +45,7 @@ uv run fastapi dev --port 8005
 - 配置：`.env`（从 `.env.example` 复制；env 变量统一 `OPERATOR_ 前缀`，与 backend 互不干扰；
   仅日志级别一项）
 - 失败语义：请求 schema 校验失败 422（全部 `extra="forbid"`）；`/health` 返回
-  `{"status": "ok", "model": "deterministic-v1"}`（model 字段保留防探测方破坏）
+  `{"status": "ok", "model": "deterministic-v2"}`（model 字段保留防探测方破坏）
 
 ## 结构
 

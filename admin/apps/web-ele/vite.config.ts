@@ -13,6 +13,12 @@ export default defineConfig(async () => {
       ],
       server: {
         proxy: {
+          // 指控平台仿真直连 backend 业务端点（/api/v3/* 不重写）：
+          // 正则键须列在 '/api' 之前——vite proxy 取首个匹配命中即止
+          '^/api/v3': {
+            changeOrigin: true,
+            target: 'http://localhost:8000',
+          },
           // 反代到 backend（FastAPI :8000），/api 前缀重写为 /v1：
           // 前端 /api/auth/login → 后端 /v1/auth/login
           '/api': {

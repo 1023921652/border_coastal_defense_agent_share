@@ -45,7 +45,7 @@ from app.agent.tool._shared.operators import (
     af_evaluate_threat,
     schema_from_points,
 )
-from app.agent.tracks.scenario import afetch_scenario
+from app.agent.tool._shared.c2 import aget_scenario
 from app.agent.tracks.window import track_registry
 from app.core.config import settings
 
@@ -82,7 +82,7 @@ async def intent_node(payload: dict) -> dict:
     tid = t["target_id"]
     async with _operator_sem:
         try:
-            result = await af_assess_intent(t["schema"], await afetch_scenario())
+            result = await af_assess_intent(t["schema"], await aget_scenario())
             return {"intent_results": {tid: result}}
         except OperatorError as e:
             logger.warning("[maritime] %s 意图算子降级：%s", tid, e)
@@ -110,7 +110,7 @@ async def threat_node(payload: dict) -> dict:
     async with _operator_sem:
         try:
             result = await af_evaluate_threat(
-                t["schema"], await afetch_scenario(), intent
+                t["schema"], await aget_scenario(), intent
             )
             return {"threat_results": {tid: result}}
         except OperatorError as e:
@@ -151,7 +151,7 @@ async def assemble_node(state: MaritimeState) -> dict:
             if r.get("status") != "failed" and r.get("threat")
         }
         synthesis = await af_assess_situation(
-            schemas, await afetch_scenario(), intents, threats
+            schemas, await aget_scenario(), intents, threats
         )
         summaries = synthesis.get("target_summaries") or []
     except OperatorError as e:

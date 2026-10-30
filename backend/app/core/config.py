@@ -412,6 +412,13 @@ class Settings(BaseSettings):
     operator_max_retries: int = 2
     operator_backoff_initial_sec: float = 0.5
 
+
+    # ============ 指控平台 C2（Command and Control，C2） 接口客户端（app/agent/tool/_shared/c2.py）============
+    # 当前指向本服务的指控平台模拟（app/simulation）；真实指控系统对接时只改 base_url
+    c2_base_url: str = "http://127.0.0.1:8000"
+    c2_connect_timeout_sec: float = 3.0   # 连不上快速失败（回环 localhost 近乎即时）
+    c2_request_timeout_sec: float = 10.0  # read：模拟端点纯内存写，放宽防偶发抖动
+
     # ============ 增量航迹接入链（app/agent/tracks/）============
     tracks_channel: str = "tracks:incremental"  # 指控平台增量航迹 Redis 频道
     tracks_window_sec: int = 300                # 时间窗 TTL：过时航迹点自动淘汰
@@ -426,15 +433,12 @@ class Settings(BaseSettings):
     # 系统 AuthContext 身份（后台自动激活不走 JWT 链；token 用量记到该用户名下）
     tracks_system_tenant_id: int = 1
     tracks_system_user_id: int = 1
-    # 想定/知识库拉取（真相源已迁 operator GET /v1/operators/scenario|knowledge）：
-    # False=纯本地常量零 HTTP（单测/应急）；True=HTTP 拉取+TTL 缓存+失败降级本地
-    tracks_scenario_remote_enabled: bool = True
-    tracks_scenario_cache_ttl_sec: float = 60.0   # 成功缓存 TTL（数据常量级，60s 足够）
-    tracks_scenario_fail_ttl_sec: float = 10.0    # 失败负缓存：窗口内直接走本地，防每拍重击超时
 
-    # ============ 态势推送（situation WS 三通道 P0/P1/P2）============
-    situation_channel: str = "situation:cards"  # 研判卡片 Redis 频道
-    situation_ws_max_connections: int = 20      # WS Semaphore 并发上限
+    # ============ 指控平台仿真数据源（app/simulation/knowledge.py）============
+    # 想定/知识库真相源的文件覆盖：非空则启动期加载 .json/.yml/.yaml，
+    # pydantic 校验失败拒绝启动（fail-fast）；空则用内置常量 DEFAULT_*
+    simulation_scenario_file: str = ""
+    simulation_knowledge_file: str = ""
 
     # ============ 海防研判子图（app/agent/subagent/maritime/）============
     # 整图墙钟（N 目标 × 2 算子 + 海防智能体 LLM + 主控回写的最坏路径）

@@ -499,6 +499,13 @@ async def me_endpoint(session: SessionDep, ctx: CurrentUser):
             session, user_id=ctx.user_id, tenant_id=ctx.tenant_id
         )
     except service.AuthError as e:
+        # 用户/企业已不存在（被删）＝凭证实质失效，按鉴权失败返 401；
+        # 资源 404 语义会让前端 401 专属的 refresh/re-auth 拦截链失配（卡死）
+        if e.code in ("user_not_found", "enterprise_not_found"):
+            raise HTTPException(
+                status_code=401,
+                detail={"code": e.code, "message": "identity no longer exists"},
+            ) from e
         _raise_from_auth_error(e)
     return MeOut(
         user_id=user.id,

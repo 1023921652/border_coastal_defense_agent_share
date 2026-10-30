@@ -22,6 +22,7 @@ from app.agent.tool._shared.exceptions import (
     OperatorError,
     TenantContextMissingError,
 )
+from app.agent.tool._shared.c2 import aget_knowledge, aget_scenario
 from app.agent.tool._shared.operators import (
     af_assess_intent,
     af_assess_situation,
@@ -29,7 +30,6 @@ from app.agent.tool._shared.operators import (
     af_plan_generation,
     build_target_schema,
 )
-from app.agent.tracks.scenario import afetch_knowledge, afetch_scenario
 from app.agent.tracks.window import track_registry
 from app.core.config import settings
 
@@ -55,7 +55,7 @@ async def op_intent(target_id: str) -> str:
     """
     try:
         schema = await _schema_of(target_id)
-        r = await af_assess_intent(schema, await afetch_scenario())
+        r = await af_assess_intent(schema, await aget_scenario())
         intent = r.get("intent") or {}
         feat = r.get("features_summary") or {}
         betp = intent.get("betp") or {}
@@ -84,7 +84,7 @@ async def op_threat(target_id: str) -> str:
     """对指定目标调用「威胁评估算子」（C1-C4 多准则加权），输出威胁指数（0-1）与四级等级（低/一般/重要/严重）。内部自动先完成意图研判。"""
     try:
         schema = await _schema_of(target_id)
-        r = await af_evaluate_threat(schema, await afetch_scenario())
+        r = await af_evaluate_threat(schema, await aget_scenario())
         threat = r.get("threat") or {}
         c = threat.get("criteria") or {}
         intent = r.get("intent") or {}
@@ -124,9 +124,9 @@ async def op_situation_synthesis() -> str:
                 return tid, None, None, None
             async with sem:
                 try:
-                    ir = await af_assess_intent(schema, await afetch_scenario())
+                    ir = await af_assess_intent(schema, await aget_scenario())
                     tr = await af_evaluate_threat(
-                        schema, await afetch_scenario(), ir.get("intent")
+                        schema, await aget_scenario(), ir.get("intent")
                     )
                     return tid, schema, ir, tr
                 except OperatorError as e:
@@ -148,7 +148,7 @@ async def op_situation_synthesis() -> str:
             if tr and tr.get("threat")
         }
         r = await af_assess_situation(
-            schemas, await afetch_scenario(), intents, threats
+            schemas, await aget_scenario(), intents, threats
         )
         summaries = sorted(
             r.get("target_summaries") or [],
@@ -191,7 +191,7 @@ async def op_coa(target_id: str) -> str:
     try:
         schema = await _schema_of(target_id)
         r = await af_plan_generation(
-            [schema], await afetch_scenario(), await afetch_knowledge()
+            [schema], await aget_scenario(), await aget_knowledge()
         )
         summary = r.get("summary") or {}
         head = (

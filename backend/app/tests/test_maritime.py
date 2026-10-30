@@ -16,6 +16,7 @@ from app.agent.subagent.maritime.classify import (
     classify_priority,
 )
 from app.agent.subagent.maritime.state import merge_dicts
+from app.agent.tool._shared import c2 as c2_mod
 from app.agent.tool._shared.exceptions import OperatorError
 
 pytestmark = pytest.mark.no_db_reset
@@ -222,8 +223,9 @@ class TestMaritimeGraph:
         saved_cards = []
         sid_counter = iter(str(i) for i in range(1, 1000))
 
-        async def fake_publish(channel, payload):
-            published.append((channel, payload))
+        async def fake_push_card(card):
+            published.append(card)
+            return True
 
         async def fake_save_card(card):
             saved_cards.append(dict(card))
@@ -237,7 +239,7 @@ class TestMaritimeGraph:
         monkeypatch.setattr(graph_mod, "af_assess_situation", fake_af_situation)
         monkeypatch.setattr(graph_mod, "ainvoke_maritime_agent", fake_ainvoke_maritime_agent)
         monkeypatch.setattr(graph_mod, "writeback_to_supervisor", fake_writeback)
-        monkeypatch.setattr(asm_mod, "str_redis_client", type("F", (), {"publish": staticmethod(fake_publish)}))
+        monkeypatch.setattr(c2_mod, "push_situation_card", fake_push_card)
         monkeypatch.setattr(asm_mod, "save_card", fake_save_card)
         monkeypatch.setattr(asm_mod, "new_situation_id", fake_new_sid)
         return obs, published, saved_cards
@@ -256,7 +258,7 @@ class TestMaritimeGraph:
         # 每轮必推：智能体降级（None）→ 规则兜底分级（T-0 hostile+0.82 → P0）
         assert result["priority"] == "P0"
         assert result["card"] is not None
-        assert published and published[0][0]  # situation_channel
+        assert published  # 每轮必推（c2.push_situation_card 被调）
         # 推卡携带态势 id（1~999 纯数字）且 publish/落库同一张卡
         sid = result["card"]["situation_id"]
         assert sid.isdigit() and 1 <= int(sid) <= 999
