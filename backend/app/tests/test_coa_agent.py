@@ -1,13 +1,14 @@
-"""方案生成智能体（coa_agent）单测：prompt 契约 / 单例缓存 / generate_coa
-@tool（成功/卡不存在/窗口过期/部分过期/算子不可达）/ generate_and_dispatch
-五态（查不到 / 成功帧+回填 / LLM 失败 / 推送失败 / DB 故障）+
-并发去重 / route_to_coa。
+"""方案生成智能体（coa_agent）单测：prompt 契约 / 单例缓存 / 结构化解析链 /
+generate_coa @tool（成功/卡不存在/窗口过期/部分过期/算子不可达）/
+generate_and_dispatch 五态（查不到 / 成功帧+回填 / LLM 失败 / 推送失败 /
+DB 故障）+ 智能体结构化输出入库与帧透传 / 并发去重 / route_to_coa。
 
-纯内存（service 命名空间 mock，不触 MySQL/Redis/LLM/HTTP）。
+纯内存（service/tools 命名空间 mock，不触 MySQL/Redis/LLM/HTTP）。
 """
 from __future__ import annotations
 
 import asyncio
+import json
 
 import pytest
 
@@ -68,6 +69,57 @@ SCHEMA_T17 = {
     "track": [{"t": 1, "x": 1.0, "y": 2.0, "alt": 0.0, "speed": 20.0}] * 2,
 }
 
+# af_plan_generation 返回体（operator PlanGenerationOutput 契约；plan_text
+# 应被工具层剔除——LLM 直接在结构化底稿上调整）
+OPERATOR_RESULT = {
+    "summary": {"n_targets": 2},
+    "target_plans": [
+        {
+            "tid": "T-17", "policy_note": "包夹管控", "monitor_only": False,
+            "soft_kill": {"unit": "海巡3102执法艇", "capability": "VHF安全通告",
+                          "effective_pk": 0.5, "execution_time": 60},
+            "intercept_layers": [
+                {"layer": "middle", "unit": "海巡3108执法艇",
+                 "capability": "舰艇抵近查证", "quantity": 1,
+                 "launch_time_offset": 60, "intercept_time_offset": 300,
+                 "effective_pk": 0.75},
+            ],
+            "actions": [],
+        }
+    ],
+    "timeline": [{"tid": "T-17", "t_offset_s": 60, "actor": "海巡3102执法艇",
+                  "action": "VHF 通告"}],
+    "resource_usage": [{"uid": "U-01", "name": "海巡3102执法艇", "kind": "patrol_boat",
+                        "asset": "母港A", "magazine": 2, "used": 1}],
+    "plan_text": PLAN_TEXT,
+}
+
+# 智能体结构化输出（CoaStructuredOutput.model_dump 契约样本）
+STRUCTURED_OUT = {
+    "overview": "底稿包夹管控；采纳值班员指令保持 500 米距离。",
+    "summary": {"n_targets": 2},
+    "target_plans": [
+        {"tid": "T-17", "tactics": "VHF通告驱离+双艇协同管控",
+         "soft_kills": [], "intercept_layers": [], "actions": [],
+         "monitor_only": False, "policy_note": "", "skip_reason": None},
+    ],
+    "timeline": [],
+    "resource_usage": [],
+}
+
+# aget_knowledge 返回体样本（service 层 _knowledge_md 格式化源）
+KNOWLEDGE = {
+    "units": [{"uid": "U-01", "name": "海巡3102执法艇", "kind": "patrol_boat",
+               "asset": "母港A", "magazine": 2}],
+    "capabilities": [{"unit_uid": "U-01", "capability_name": "VHF安全通告",
+                      "soft": True, "layer": "middle", "pk": 0.5,
+                      "engages": ["fishing", "cargo"]}],
+    "feature_rules": [{"condition": "浪高>1.5m", "affected_capability": "舰艇抵近查证",
+                       "degrade_factor": 0.85}],
+    "intent_policies": [{"intent_type": "attack", "policy_description": "全梯次拦截",
+                         "allowed_max_force": "hard"}],
+}
+
 
 class FakeAgent:
     def __init__(self):
@@ -98,14 +150,18 @@ class TestPrompt:
         p = COA_AGENT_SYSTEM_PROMPT
         # 记忆使用（常驻参谋席）
         assert "历次" in p and "处置沿革" in p
-        # 工具使用（必调 + 底稿润色 + 禁编造）
+        # 工具使用（必调 + 结构化底稿 + 禁编造）
         assert "generate_coa" in p and "底稿" in p and "禁止编造" in p
         assert "梯次" in p  # plan_generation 知识图谱分层梯次防御语义
-        # 值班员指令采纳 + 约束遵守（人工意图闭环）
-        assert "值班员处置指令" in p and "采纳体现" in p
-        assert "值班员处置约束" in p and "严格遵守" in p
-        # ROE 提示保留
-        assert "ROE" in p
+        # 输出契约 schema 嵌入（CoaStructuredOutput 单一真相源）
+        assert '"overview"' in p and '"tactics"' in p and '"target_plans"' in p
+        assert "只输出一个 JSON 代码块" in p
+        # 值班员指令/约束最高优先级（与算子底稿冲突以指令为准）
+        assert "最高优先级" in p and "以指令和约束为准" in p
+        # 战术库选取铁律（tactics 字段来源约束）
+        assert "【战术库】" in p and "tactics" in p
+        # 弹药上限铁律
+        assert "magazine" in p
 
 
 # ============ 单例缓存 ============
@@ -127,6 +183,38 @@ class TestSingleton:
     async def test_thread_id_no_colon(self):
         # 无冒号铁律（chat history 文件名兼容）
         assert ":" not in agent_mod.COA_AGENT_THREAD_ID
+
+
+# ============ 结构化输出解析链（剥围栏→loads→正则提块→validate） ============
+
+_VALID_OBJ = {"overview": "综述", "target_plans": [{"tid": "T-17"}]}
+
+
+class TestParseStructured:
+    def test_plain_json(self):
+        out = agent_mod._parse_structured(json.dumps(_VALID_OBJ, ensure_ascii=False))
+        assert out is not None and out.overview == "综述"
+
+    def test_fenced_json(self):
+        text = f"```json\n{json.dumps(_VALID_OBJ, ensure_ascii=False)}\n```"
+        out = agent_mod._parse_structured(text)
+        assert out is not None and out.target_plans[0].tid == "T-17"
+
+    def test_json_embedded_in_text(self):
+        """loads 失败后正则提取首个大括号块再 loads。"""
+        text = f"方案如下：\n{json.dumps(_VALID_OBJ, ensure_ascii=False)}\n以上。"
+        out = agent_mod._parse_structured(text)
+        assert out is not None and out.overview == "综述"
+
+    def test_invalid_json_returns_none(self):
+        assert agent_mod._parse_structured("这不是 JSON") is None
+
+    def test_non_dict_json_returns_none(self):
+        assert agent_mod._parse_structured("[1, 2, 3]") is None
+
+    def test_contract_violation_returns_none(self):
+        """target_plan 缺 tid 必填字段 → 契约校验失败 → None（降级 md-only）。"""
+        assert agent_mod._parse_structured('{"overview": "x", "target_plans": [{}]}') is None
 
 
 # ============ generate_coa @tool ============
@@ -157,7 +245,7 @@ def _install_tool_mocks(monkeypatch, *, card="unset", schemas=None, result=None,
                               "knowledge_units": len(knowledge.get("units") or [])})
         if exc:
             raise exc
-        return result if result is not None else {"plan_text": PLAN_TEXT, "summary": {}}
+        return result if result is not None else OPERATOR_RESULT
 
     monkeypatch.setattr(tools_mod, "get_card_by_uuid", fake_get)
     monkeypatch.setattr(tools_mod, "build_target_schema", fake_build)
@@ -166,10 +254,13 @@ def _install_tool_mocks(monkeypatch, *, card="unset", schemas=None, result=None,
 
 
 class TestGenerateCoaTool:
-    async def test_success_returns_plan_text(self, monkeypatch):
+    async def test_success_returns_structured_draft(self, monkeypatch):
         calls = _install_tool_mocks(monkeypatch)
         out = await tools_mod.generate_coa.ainvoke({"situation_id": SID})
-        assert out == PLAN_TEXT  # 底稿原样返回（LLM 在其上润色）
+        payload = json.loads(out)
+        # 结构化底稿四键（plan_text 剔除——LLM 直接在底稿上调整）
+        assert set(payload) == {"summary", "target_plans", "timeline", "resource_usage"}
+        assert payload["target_plans"][0]["tid"] == "T-17"
         assert calls["plan"][0]["targets"] == 2  # 卡内两目标全部重建
         assert calls["plan"][0]["knowledge_units"] > 0  # 知识库由 backend 传入
 
@@ -195,9 +286,11 @@ class TestGenerateCoaTool:
             monkeypatch, schemas={"T-17": SCHEMA_T17, "T-21": None}
         )
         out = await tools_mod.generate_coa.ainvoke({"situation_id": SID})
-        assert out.startswith("（注意：T-21")
-        assert PLAN_TEXT in out
-        assert calls["plan"][0]["targets"] == 1  # 仅在窗目标
+        prefix, _, draft = out.partition("\n\n")
+        assert prefix.startswith("（注意：T-21")
+        payload = json.loads(draft)
+        assert len(payload["target_plans"]) == 1  # 仅在窗目标
+        assert calls["plan"][0]["targets"] == 1
 
     async def test_operator_down_returns_warning(self, monkeypatch):
         from app.agent.tool._shared.exceptions import OperatorTimeoutError
@@ -205,10 +298,10 @@ class TestGenerateCoaTool:
         out = await tools_mod.generate_coa.ainvoke({"situation_id": SID})
         assert out.startswith("⚠️") and "算子" in out
 
-    async def test_empty_plan_text_returns_warning(self, monkeypatch):
-        _install_tool_mocks(monkeypatch, result={"plan_text": "", "summary": {}})
+    async def test_empty_target_plans_returns_warning(self, monkeypatch):
+        _install_tool_mocks(monkeypatch, result={"summary": {}, "target_plans": []})
         out = await tools_mod.generate_coa.ainvoke({"situation_id": SID})
-        assert out.startswith("⚠️") and "未返回方案文本" in out
+        assert out.startswith("⚠️") and "未返回逐目标方案" in out
 
 
 # ============ 帧组装（纯函数） ============
@@ -258,10 +351,12 @@ class TestEnvelopeBuilders:
 
 
 def _install_service_mocks(monkeypatch, *, card="unset", invoke="ok", fail_publish=False):
-    """mock service 命名空间（get_card_by_uuid / update_coa / c2 推送 / invoke）。
+    """mock service 命名空间（get_card_by_uuid / update_coa / c2 推送 /
+    invoke_coa_agent / aget_knowledge / get_coa_record）。
 
     card："unset"→CARD；None→查不到；Exception→DB 故障。
-    invoke："ok"→COA_MD；Exception→抛；callable→自定义 async。
+    invoke："ok"→(COA_MD, None)（解析失败降级）；Exception→抛；
+    callable→自定义 async（签名 (md, knowledge_md)）。
     fail_publish：推送返 False（c2 客户端永不抛，失败以返回值承载）。
     """
     published = []
@@ -274,8 +369,8 @@ def _install_service_mocks(monkeypatch, *, card="unset", invoke="ok", fail_publi
             raise the_card
         return the_card
 
-    async def fake_update(sid, md):
-        updates.append((sid, md))
+    async def fake_update(sid, md, structured=None):
+        updates.append((sid, md, structured))
         return True
 
     async def fake_push(envelope):
@@ -285,18 +380,26 @@ def _install_service_mocks(monkeypatch, *, card="unset", invoke="ok", fail_publi
         return True
 
     if invoke == "ok":
-        async def fake_invoke(md):
-            return COA_MD
+        async def fake_invoke(md, knowledge_md=""):
+            return COA_MD, None
     elif isinstance(invoke, Exception):
-        async def fake_invoke(md):
+        async def fake_invoke(md, knowledge_md=""):
             raise CoaAgentError(f"invoke failed: {invoke}")
     else:
         fake_invoke = invoke
+
+    async def fake_knowledge():
+        return KNOWLEDGE
+
+    async def fake_record(sid):
+        return None
 
     monkeypatch.setattr(svc, "get_card_by_uuid", fake_get)
     monkeypatch.setattr(svc, "update_coa", fake_update)
     monkeypatch.setattr(c2_mod, "push_coa_result", fake_push)
     monkeypatch.setattr(svc, "invoke_coa_agent", fake_invoke)
+    monkeypatch.setattr(svc, "aget_knowledge", fake_knowledge)
+    monkeypatch.setattr(svc, "get_coa_record", fake_record)
     return published, updates
 
 
@@ -315,38 +418,44 @@ class TestGenerateAndDispatch:
         published, updates = _install_service_mocks(monkeypatch)
         r = await svc.generate_and_dispatch(SID)
         assert r == COA_MD
-        # 回填（方案与态势关联）
-        assert updates == [(SID, COA_MD)]
-        # 帧：md + 关联态势卡摘要（后端组装）
+        # 回填（方案与态势关联；structured=None——默认 mock 解析失败降级）
+        assert updates == [(SID, COA_MD, None)]
+        # 帧：md + 关联态势卡摘要（后端组装）+ structured/override 字段
         frame = published[0]
         assert frame["type"] == "coa_result" and frame["situation_id"] == SID
         assert frame["md"] == COA_MD
         assert frame["card"]["headline"] == CARD["headline"]
         assert {t["tid"] for t in frame["card"]["targets"]} == {"T-17", "T-21"}
+        assert frame["structured"] is None and frame["override"] is None
+        assert frame["source"] == "generate"  # 新生成帧 → 前端自动弹框
 
     async def test_suggestion_injected_into_agent_prompt(self, monkeypatch):
-        """值班员指令/约束经 _situation_md 注入智能体态势摘要（invoke 入参含双段）。"""
+        """指令/约束注入态势摘要 + 知识库实时注入第二参（both 传 invoke）。"""
         received = []
 
-        async def capture_invoke(md):
-            received.append(md)
-            return COA_MD
+        async def capture_invoke(md, knowledge_md=""):
+            received.append((md, knowledge_md))
+            return COA_MD, None
 
         _install_service_mocks(monkeypatch, invoke=capture_invoke)
         sug, cons = "派艇前出查证，保持 500 米安全距离", "夜间不开探照灯"
         r = await svc.generate_and_dispatch(SID, sug, cons)
         assert r == COA_MD
         assert len(received) == 1
-        assert "值班员处置指令" in received[0] and sug in received[0]
-        assert "值班员处置约束" in received[0] and cons in received[0]
+        md, knowledge_md = received[0]
+        assert "值班员处置指令" in md and sug in md
+        assert "值班员处置约束" in md and cons in md
+        # 知识库条目式格式化注入（装备/能力事实源）
+        assert "【防御知识库】" in knowledge_md and "海巡3102执法艇" in knowledge_md
+        assert "VHF安全通告" in knowledge_md and "浪高>1.5m" in knowledge_md
 
     async def test_empty_suggestion_generates_plainly(self, monkeypatch):
         """留空兼容：不注入指令/约束段，按态势数据直接生成。"""
         received = []
 
-        async def capture_invoke(md):
+        async def capture_invoke(md, knowledge_md=""):
             received.append(md)
-            return COA_MD
+            return COA_MD, None
 
         _install_service_mocks(monkeypatch, invoke=capture_invoke)
         r = await svc.generate_and_dispatch(SID, "", "")
@@ -365,20 +474,103 @@ class TestGenerateAndDispatch:
         published, updates = _install_service_mocks(monkeypatch, fail_publish=True)
         r = await svc.generate_and_dispatch(SID)  # 不抛
         assert r == COA_MD
-        assert updates == [(SID, COA_MD)]  # 回填先于 publish，不受影响
+        assert updates == [(SID, COA_MD, None)]  # 回填先于 publish，不受影响
 
     async def test_db_failure_degrades(self, monkeypatch):
         published, _ = _install_service_mocks(monkeypatch, card=RuntimeError("mysql down"))
         r = await svc.generate_and_dispatch(SID)
         assert r.startswith("⚠️") and published[0].get("error")
 
+
+class TestStructuredSnapshot:
+    """智能体结构化输出链：structured 入库 + override 随帧透传 + 解析失败降级。"""
+
+    async def test_agent_structured_in_frame(self, monkeypatch):
+        """智能体输出结构化 → 回填入库 + structured/override 随帧透传。"""
+        override_out = {"target_plans": [{"tid": "T-17", "intercept_layers": [], "actions": []}]}
+
+        async def fake_invoke(md, knowledge_md=""):
+            return STRUCTURED_OUT["overview"], STRUCTURED_OUT
+
+        async def fake_record(sid):
+            return {
+                "situation_id": sid, "coa_md": COA_MD,
+                "coa_structured_json": STRUCTURED_OUT,
+                "coa_override_json": override_out,
+                "coa_override_at": None, "card_json": CARD,
+            }
+
+        published, updates = _install_service_mocks(monkeypatch, invoke=fake_invoke)
+        monkeypatch.setattr(svc, "get_coa_record", fake_record)
+
+        r = await svc.generate_and_dispatch(SID)
+        assert r == STRUCTURED_OUT["overview"]  # overview 综述作 md 返回
+        assert updates == [(SID, STRUCTURED_OUT["overview"], STRUCTURED_OUT)]
+        frame = published[0]
+        assert frame["structured"] == STRUCTURED_OUT
+        assert frame["override"] == override_out
+        assert frame["source"] == "generate"
+
+    async def test_agent_parse_failure_degrades_md_only(self, monkeypatch):
+        """解析失败降级 (raw_md, None)：md 主链路正常，structured=None 入库。"""
+        raw_md = "方案纯文本叙述（LLM 未按契约输出 JSON）"
+
+        async def fake_invoke(md, knowledge_md=""):
+            return raw_md, None
+
+        published, updates = _install_service_mocks(monkeypatch, invoke=fake_invoke)
+        r = await svc.generate_and_dispatch(SID)
+        assert r == raw_md
+        assert updates == [(SID, raw_md, None)]
+        frame = published[0]
+        assert frame["md"] == raw_md and frame["structured"] is None
+
+    async def test_refresh_override_publishes_full_envelope(self, monkeypatch):
+        """PUT 回写后的帧刷新：取整行组装 envelope（md + card + structured + 新 override）。"""
+        published = []
+
+        async def fake_push(envelope):
+            published.append(dict(envelope))
+            return True
+
+        record = {
+            "situation_id": SID, "coa_md": COA_MD,
+            "coa_structured_json": {"target_plans": []},
+            "coa_override_json": {"target_plans": [{"tid": "T-17"}]},
+            "coa_override_at": None, "card_json": CARD,
+        }
+
+        async def fake_record(sid):
+            return record
+
+        monkeypatch.setattr(c2_mod, "push_coa_result", fake_push)
+        monkeypatch.setattr(svc, "get_coa_record", fake_record)
+
+        ok = await svc.refresh_override_and_publish(SID)
+        assert ok is True
+        frame = published[0]
+        assert frame["type"] == "coa_result" and frame["situation_id"] == SID
+        assert frame["md"] == COA_MD
+        assert frame["structured"] == {"target_plans": []}
+        assert frame["override"] == {"target_plans": [{"tid": "T-17"}]}
+        assert frame["source"] == "override"  # 回写刷新帧 → 前端不重弹
+        assert frame["card"]["headline"] == CARD["headline"]
+
+    async def test_refresh_override_missing_row(self, monkeypatch):
+        """行不存在返 False 不抛（404 语义由 api 层承担）。"""
+        async def fake_record(sid):
+            return None
+
+        monkeypatch.setattr(svc, "get_coa_record", fake_record)
+        assert await svc.refresh_override_and_publish(SID) is False
+
     async def test_concurrent_second_request_returns_inflight(self, monkeypatch):
         started, release = asyncio.Event(), asyncio.Event()
 
-        async def slow_invoke(md):
+        async def slow_invoke(md, knowledge_md=""):
             started.set()
             await release.wait()
-            return COA_MD
+            return COA_MD, None
 
         published, _ = _install_service_mocks(monkeypatch, invoke=slow_invoke)
         t1 = asyncio.create_task(svc.generate_and_dispatch(SID))

@@ -68,8 +68,117 @@ export namespace SimulationApi {
     card?: SituationCard;
     error?: string;
     md?: string;
+    /** 方案智能体结构化输出（NULL=解析失败降级 md-only） */
+    structured?: CoaStructuredPlan;
+    /** 指挥员修改后方案（NULL=未修改） */
+    override?: CoaStructuredPlan;
+    /** 帧来源："generate" 新生成（自动弹框）| "override" PUT 回写刷新（不重弹） */
+    source?: string;
     situation_id: string;
     type: 'coa_result';
+  }
+
+  // ============ 方案结构化数据（契约对齐 operator PlanGenerationOutput 去 plan_text） ============
+
+  /** 软杀伤分配（unit/capability 下拉编辑 + execution_time 秒） */
+  export interface SoftKillAllocation {
+    capability: string;
+    effective_pk: number;
+    execution_time: number;
+    unit: string;
+  }
+
+  /** 硬拦截梯次行（单目标多装备：层+装备+战术+数量+时间；quantity 为编辑新增字段） */
+  export interface InterceptLayerItem {
+    capability: string;
+    intercept_time_offset: number;
+    launch_time_offset: number;
+    layer: 'inner' | 'middle' | 'outer' | 'terminal';
+    quantity?: number;
+    unit: string;
+    [key: string]: any;
+  }
+
+  /** 单目标行动指令 */
+  export interface SingleTargetAction {
+    action_id: string;
+    actor: string;
+    instruction: string;
+    time_offset: number;
+  }
+
+  /** 逐目标方案项（operator TargetPlanItem 契约；soft_kills/intercept_layers 可编辑） */
+  export interface TargetPlanItem {
+    actions: SingleTargetAction[];
+    assigned?: boolean;
+    cumulative_pk?: number;
+    intent_label?: string;
+    intercept_layers: InterceptLayerItem[];
+    monitor_only?: boolean;
+    name?: string;
+    policy_note?: string;
+    skip_reason?: null | string;
+    /** operator 原方案单条（structured 帧语义，可为 null） */
+    soft_kill?: null | SoftKillAllocation;
+    /** 指挥员编辑多条模型（override 帧专属；编辑/提交全程用它） */
+    soft_kills?: SoftKillAllocation[];
+    /** 方案智能体从战术库为该目标选取的战术（多条用「+」连接） */
+    tactics?: string;
+    target_threat_level_label?: string;
+    tcpa_s?: number;
+    threat_index?: number;
+    threat_level_label?: string;
+    tid: string;
+    [key: string]: any;
+  }
+
+  /** 全场行动时间轴事件 */
+  export interface TimelineEvent {
+    action: string;
+    actor: string;
+    t_offset_s: number;
+    tid: string;
+  }
+
+  /** 防御资源占用审计项 */
+  export interface ResourceUsageItem {
+    asset: string;
+    kind: string;
+    magazine: number;
+    name: string;
+    uid: string;
+    used: number;
+  }
+
+  /** 方案结构化整体（智能体结构化输出契约；override 同构） */
+  export interface CoaStructuredPlan {
+    /** 方案综述（算子底稿结果 + 战术选择依据 + 值班员指令/约束采纳说明） */
+    overview?: string;
+    resource_usage?: ResourceUsageItem[];
+    summary?: Record<string, any>;
+    target_plans: TargetPlanItem[];
+    timeline?: TimelineEvent[];
+    [key: string]: any;
+  }
+
+  /** 知识库（GET /v3/simulation/knowledge 下拉选项来源） */
+  export interface DefenseKnowledge {
+    capabilities: Array<{
+      capability_name: string;
+      engages: string[];
+      layer: string;
+      pk: number;
+      soft: boolean;
+      unit_uid: string;
+    }>;
+    units: Array<{
+      asset: string;
+      kind: string;
+      magazine: number;
+      name: string;
+      uid: string;
+    }>;
+    [key: string]: any;
   }
 
   /** 归一化帧：card 包装帧 | 方案帧 | 其他（向前兼容） */
@@ -160,4 +269,23 @@ export async function requestCoaApi(params: SimulationApi.CoaRequestParams) {
     '/v3/situation/coa-request',
     params,
   );
+}
+
+/** 指挥员修改后方案回写（同行覆盖 coa_override_json + 推帧刷新大屏） */
+export async function updateCoaApi(
+  sid: string,
+  override: SimulationApi.CoaStructuredPlan,
+) {
+  return requestClient.put<{ dispatched: boolean; situation_id: string }>(
+    `/v3/situation/${sid}/coa`,
+    { situation_id: sid, ...override },
+  );
+}
+
+/** 拉取防御知识库（装备/能力清单，方案编辑下拉选项来源） */
+export async function fetchKnowledgeApi() {
+  return requestClient.get<{
+    data: SimulationApi.DefenseKnowledge;
+    version: string;
+  }>('/v3/simulation/knowledge');
 }

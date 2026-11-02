@@ -242,7 +242,7 @@ async def assemble_and_publish(
         # text 由 agent_result.synthesis_text 或 main_attack_text 兜底覆盖。
         # synthesis 恒为 plain dict（af_assess_situation / fallback_synthesis 均返 dict），
         # spread 安全；空 dict 时仅 text 字段。
-        "synthesis": {**synthesis, "text": synth_text},
+        "synthesis": {**synthesis, "ai_assess": synth_text},
     }
     if degraded:
         card["degraded_targets"] = degraded

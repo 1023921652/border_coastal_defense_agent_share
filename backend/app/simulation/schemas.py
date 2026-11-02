@@ -23,7 +23,17 @@ class SituationCardPush(BaseModel):
 
 
 class CoaResultPush(BaseModel):
-    """方案结果推送体：成功帧含 md（card 摘要可选），error 帧含 error。"""
+    """方案结果推送体：成功帧含 md（card 摘要可选），error 帧含 error。
+
+    structured / override 为结构化方案透传字段（指挥员编辑链路用）：
+    - structured：operator 原方案结构化快照（PlanGenerationOutput 去 plan_text）
+    - override：指挥员修改后方案（同行覆盖 coa_override_json 后随帧刷新大屏）
+    两者均可空（error 帧 / 降级 md-only / 未修改时）；extra=allow 容忍字段演进。
+
+    source 标识帧来源，前端据此决定是否自动弹方案模态框：
+    - "generate"：新生成（admin 按钮 / 值班员对话入口）→ 自动弹
+    - "override"：PUT 回写后的刷新帧 → 不重弹（用户刚主动关框）
+    """
 
     model_config = ConfigDict(extra="allow")
 
@@ -31,6 +41,9 @@ class CoaResultPush(BaseModel):
     md: Optional[str] = None
     error: Optional[str] = None
     card: Optional[dict] = None
+    structured: Optional[dict] = None
+    override: Optional[dict] = None
+    source: Optional[str] = None
 
     @model_validator(mode="after")
     def _md_or_error(self) -> "CoaResultPush":

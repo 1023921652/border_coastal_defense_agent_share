@@ -39,8 +39,8 @@ from app.core.config import settings
 logger = logging.getLogger(__name__)
 
 # 数据版本（人工递增；GET 分发信封与日志观测对齐用）
-SCENARIO_VERSION = "2026.10.29-1"
-KNOWLEDGE_VERSION = "2026.10.29-1"
+SCENARIO_VERSION = "2026.11.04-1"
+KNOWLEDGE_VERSION = "2026.11.04-1"
 
 
 # ============ 数据契约模型（extra=forbid，自 operator schemas 平移）============
@@ -164,76 +164,108 @@ class DefenseKnowledge(_StrictModel):
 
 # ============ 内置常量（默认数据；文件模式可覆盖）============
 
+# 场景依据《无人装备跨域协同典型场景与年底演示方案》：南海重点管辖海域，
+# 海警「1+1+1」编成（执法艇指挥母船 + M300 UAV + L30 USV）凌晨查缉无 AIS
+# 走私快艇。时空压缩声明：文档初距 20km/流程 45min → 画布 ±20km/300 拍，
+# 目标初距压缩至 ~8km、UAV 前出 ~10km（文档 15km）。
 DEFAULT_SCENARIO: dict = {
     "center": [0.0, 0.0],
-    "name": "东海指挥区海防想定",
-    "border_label": "领海基线",
-    "enemy_side": "east",
+    "name": "南海重点管辖海域·无人装备跨域协同想定",
+    "border_label": "领海线",
+    # 海上执法场景无固定敌对方（目标是走私/违规船只），威胁方向不预设
+    "enemy_side": None,
     "assets": [
-        {"name": "指挥中心", "x": 0.0, "y": 0.0, "importance": 1.0, "alert_radius": 12.0},
-        {"name": "海底光缆禁锚区", "x": -6.0, "y": 9.0, "importance": 0.8, "alert_radius": 8.0},
-        {"name": "港口", "x": 8.0, "y": -6.0, "importance": 0.6, "alert_radius": 8.0},
+        # 执法艇指挥位/被保护核心——「1+1+1」编成的指挥母船锚泊点
+        {"name": "值班警戒锚地", "x": 0.0, "y": 0.0, "importance": 1.0, "alert_radius": 12.0},
+        {"name": "海上油气平台", "x": -7.0, "y": 8.0, "importance": 0.8, "alert_radius": 8.0},
+        {"name": "重点管辖航路枢纽", "x": 9.0, "y": 5.0, "importance": 0.6, "alert_radius": 8.0},
     ],
+    # 领海线置于画布南缘：走私快艇自线外侧（南）向内侧（北）突防的叙事基准
     "border": [
         [-20.0, -10.0], [-8.0, -7.0], [0.0, -6.0], [8.0, -7.0], [20.0, -10.0],
     ],
     "zones": [
-        {"name": "核心禁区", "center": [0.0, 0.0], "radius": 10.0},
-        {"name": "外围警戒带", "baseline": [[-22.0, 6.0], [22.0, 6.0]], "band_width": 5.0},
+        # 名称含「禁航」→ 命中意图区域证据核心区关键词（operator 零改动达成
+        # 闯区攻击证据）；覆盖要地群与锚地，目标航线穿越其南缘
+        {"name": "领海禁航区", "center": [0.0, 4.0], "radius": 9.0},
+        # 巡逻警戒带在禁航区南侧：目标航迹先穿带再入区，证据递进
+        {"name": "海上巡逻警戒带", "baseline": [[-22.0, -4.0], [22.0, -4.0]], "band_width": 4.0},
     ],
 }
 
+# 「1+1+1」编成三装备（对齐文档平台编成表）：执法艇=指挥/通告/登检，
+# UAV=红外搜索/成像查证/照明取证，USV=警告驱离/封堵/压缩/引导停船。
+# magazine 语义重定义为「处置批次额度」（海上执法禁用武力，无弹药概念；
+# 硬杀伤=直接处置行动：物理封堵/压缩/登检）。
 DEFAULT_DEFENSE_KNOWLEDGE: dict = {
     "units": [
-        {"uid": "UNIT-CG-3102", "name": "海巡3102执法艇", "kind": "执法艇",
-         "asset": "港口", "max_speed": 18.0, "magazine": 2},
-        {"uid": "UNIT-CG-3108", "name": "海巡3108执法艇", "kind": "执法艇",
-         "asset": "港口", "max_speed": 18.0, "magazine": 2},
-        {"uid": "UNIT-UAV-01", "name": "侦察无人机分队", "kind": "无人机",
-         "asset": "指挥中心", "max_speed": 30.0, "magazine": 6},
-        {"uid": "UNIT-EW-01", "name": "电子干扰分队", "kind": "电子对抗",
-         "asset": "指挥中心", "magazine": 4},
-        {"uid": "UNIT-HQ9", "name": "红旗-9防空连", "kind": "防空单元",
-         "asset": "指挥中心", "magazine": 8},
+        # 海警执法艇（指挥母船）：23kn≈12m/s，4 个登检/通告处置批次
+        {"uid": "UNIT-CG-01", "name": "海警执法艇", "kind": "执法艇",
+         "asset": "值班警戒锚地", "max_speed": 12.0, "magazine": 4},
+        # 舰载侦察无人机（大疆 M300 RTK·H20T 吊舱）：~82km/h≈23m/s
+        {"uid": "UNIT-UAV-01", "name": "舰载侦察无人机", "kind": "无人机",
+         "asset": "值班警戒锚地", "max_speed": 23.0, "magazine": 6},
+        # 无人拦截艇（云洲 L30·光电转塔+声光警告器）：30kn≈15m/s
+        {"uid": "UNIT-USV-01", "name": "无人拦截艇", "kind": "无人艇",
+         "asset": "值班警戒锚地", "max_speed": 15.0, "magazine": 4},
     ],
     "capabilities": [
-        {"unit_uid": "UNIT-CG-3102", "capability_name": "VHF安全通告",
-         "engages": ["fishing", "cargo", "tanker", "patrol", "missile_boat", "warship"],
-         "pk": 0.5, "soft": True, "layer": "middle"},
-        {"unit_uid": "UNIT-CG-3108", "capability_name": "舰艇抵近查证",
-         "engages": ["fishing", "cargo", "tanker", "patrol", "missile_boat", "warship"],
-         "pk": 0.75, "soft": True, "layer": "middle"},
-        {"unit_uid": "UNIT-UAV-01", "capability_name": "光电侦察取证",
-         "engages": ["fishing", "cargo", "tanker", "patrol", "missile_boat", "warship",
-                     "uav", "fighter", "aircraft", "missile", "submarine", "unknown"],
-         "pk": 0.7, "soft": True, "layer": "outer"},
-        {"unit_uid": "UNIT-EW-01", "capability_name": "电子干扰压制",
-         "engages": ["uav", "fighter", "aircraft", "missile"],
-         "pk": 0.65, "soft": True, "layer": "outer"},
-        {"unit_uid": "UNIT-HQ9", "capability_name": "中程防空拦截",
-         "engages": ["uav", "fighter", "aircraft", "missile"],
-         "pk": 0.9, "soft": False, "layer": "outer"},
-        {"unit_uid": "UNIT-HQ9", "capability_name": "近程防空拦截",
-         "engages": ["uav", "fighter", "aircraft", "missile", "missile_boat"],
-         "pk": 0.8, "soft": False, "layer": "middle"},
+        # ---- 软杀伤（警告/查证/侦察，不扣批次额度）----
+        # layer 语义执法化：outer 预警圈 / middle 处置圈 / inner 拦截圈 / terminal 接触圈
+        {"unit_uid": "UNIT-UAV-01", "capability_name": "红外广域搜索",
+         "engages": ["fishing", "cargo", "tanker", "patrol", "smuggling_boat"],
+         "pk": 0.70, "soft": True, "layer": "outer"},
+        {"unit_uid": "UNIT-UAV-01", "capability_name": "抵近成像侦察",
+         "engages": ["smuggling_boat", "fishing", "cargo", "tanker", "patrol"],
+         "pk": 0.80, "soft": True, "layer": "middle"},
+        {"unit_uid": "UNIT-UAV-01", "capability_name": "LED照明警告",
+         "engages": ["smuggling_boat", "fishing"],
+         "pk": 0.60, "soft": True, "layer": "middle"},
+        {"unit_uid": "UNIT-USV-01", "capability_name": "声光警告驱离",
+         "engages": ["fishing", "cargo", "tanker", "patrol", "smuggling_boat"],
+         "pk": 0.55, "soft": True, "layer": "middle"},
+        {"unit_uid": "UNIT-CG-01", "capability_name": "VHF双语通告",
+         "engages": ["fishing", "cargo", "tanker", "patrol", "smuggling_boat"],
+         "pk": 0.50, "soft": True, "layer": "middle"},
+        # ---- 硬杀伤=直接处置行动（物理封堵/压缩/登检，扣批次额度）----
+        {"unit_uid": "UNIT-USV-01", "capability_name": "航线封堵拦截",
+         "engages": ["smuggling_boat", "fishing", "missile_boat"],
+         "pk": 0.85, "soft": False, "layer": "middle"},
+        {"unit_uid": "UNIT-USV-01", "capability_name": "S形航线压缩截停",
+         "engages": ["smuggling_boat", "fishing"],
+         "pk": 0.75, "soft": False, "layer": "inner"},
+        {"unit_uid": "UNIT-USV-01", "capability_name": "引导停船管控",
+         "engages": ["smuggling_boat", "fishing"],
+         "pk": 0.80, "soft": False, "layer": "terminal"},
+        {"unit_uid": "UNIT-CG-01", "capability_name": "登临检查",
+         "engages": ["smuggling_boat", "fishing", "cargo"],
+         "pk": 0.90, "soft": False, "layer": "terminal"},
     ],
     "feature_rules": [
-        {"condition": "rcs < 0.1", "degrade_factor": 0.8,
-         "affected_capability": "中程防空拦截"},
-        {"condition": "rcs < 0.1", "degrade_factor": 0.85,
-         "affected_capability": "近程防空拦截"},
-        {"condition": "wave_height > 1.5", "degrade_factor": 0.85,
-         "affected_capability": "舰艇抵近查证"},
+        # 32 节≈16.5m/s 高速目标封堵难；小目标（15m 快艇 rcs 0.3）红外发现难
+        {"condition": "speed > 15", "degrade_factor": 0.8,
+         "affected_capability": "航线封堵拦截"},
+        {"condition": "rcs < 0.5", "degrade_factor": 0.9,
+         "affected_capability": "红外广域搜索"},
+        {"condition": "speed > 10", "degrade_factor": 0.85,
+         "affected_capability": "S形航线压缩截停"},
     ],
     "intent_policies": [
-        {"intent_type": "benign", "policy_description": "保持例行跟踪监视，不做处置",
-         "allowed_max_force": "跟踪监视"},
-        {"intent_type": "recon", "policy_description": "先软杀伤警告驱离，视情升级查证",
-         "allowed_max_force": "警告驱离"},
-        {"intent_type": "feint", "policy_description": "保持戒备，预留拦截窗口不轻易开火",
-         "allowed_max_force": "火力锁定"},
-        {"intent_type": "attack", "policy_description": "全梯次拦截处置，软硬杀伤协同",
-         "allowed_max_force": "硬杀伤"},
+        # ROE 对齐文档：仅侦察警告、禁用武力、USV 保持 50m 安全距离——
+        # allowed_max_force 为文案约束（不抑制算子硬处置），禁武语义由战术库
+        # 与 coa 智能体 prompt 在 LLM 层承接
+        {"intent_type": "benign",
+         "policy_description": "跟踪监视取证，不升级处置",
+         "allowed_max_force": "仅取证监视"},
+        {"intent_type": "recon",
+         "policy_description": "抵近查证+警告驱离（VHF 通告/声光警告），视情升级拦截",
+         "allowed_max_force": "仅侦察警告"},
+        {"intent_type": "feint",
+         "policy_description": "航线封堵拦截，USV 保持 50m 安全距离，严禁碰撞",
+         "allowed_max_force": "物理处置·禁用武力"},
+        {"intent_type": "attack",
+         "policy_description": "全面拦截引导停船+登临检查+通知增援，全程严禁使用武力",
+         "allowed_max_force": "物理处置·禁用武力"},
     ],
 }
 

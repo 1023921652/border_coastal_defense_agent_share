@@ -7,11 +7,14 @@ service，模块顶层不 import，环即断。
 
 generate_coa（plan_generation 适配）：查态势卡 → 按卡内 targets 重建航迹
 窗口目标（build_target_schema）→ 调防御筹划算子（想定 + 知识库由 backend
-常量传入，operator 无状态）→ 返回 plan_text 底稿。值班员指令/约束不进
-算子（契约无此参数）——由 LLM 拿底稿后在智能体层润色遵循（见 prompts.py）。
+常量传入，operator 无状态）→ 返回**结构化底稿 JSON**（summary/target_plans/
+timeline/resource_usage，plan_text 不再返回——LLM 直接在结构化底稿上调整）。
+值班员指令/约束不进算子（契约无此参数）——由 LLM 拿底稿后在智能体层
+结合指令/约束调整（见 prompts.py）。
 """
 from __future__ import annotations
 
+import json
 import logging
 
 from langchain_core.tools import tool
@@ -30,16 +33,17 @@ logger = logging.getLogger(__name__)
 @tool
 async def generate_coa(situation_id: str) -> str:
     """方案生成算子（plan_generation）：按态势 id 从航迹时间窗重建目标，
-    调用知识图谱分层梯次防御算子，返回确定性处置方案底稿（markdown）。
+    调用知识图谱分层梯次防御算子，返回确定性处置方案**结构化底稿 JSON**。
 
-    底稿为成品四段结构（态势综述 / 逐目标策略与分配 / 统一步调时间线 /
-    资源占用与审计），行动条目、拦截梯次与弹药审计均由规则算子确定。
+    底稿含 summary / target_plans（逐目标 soft_kill 单条 + intercept_layers
+    梯次 + actions）/ timeline / resource_usage（弹药审计），装备分配由
+    规则算子确定，作为智能体结合值班员指令/约束调整的基础。
 
     Args:
         situation_id: 态势 id（态势摘要中 [态势 N] 的 N，原样传递）。
 
     Returns:
-        方案底稿 markdown，或 ⚠️ 开头的失败说明（态势不存在 /
+        结构化底稿 JSON 字符串，或 ⚠️ 开头的失败说明（态势不存在 /
         航迹窗口过期 / 算子不可达）。
     """
     try:
@@ -78,15 +82,16 @@ async def generate_coa(situation_id: str) -> str:
         logger.warning("[coa-tool] 方案算子不可达 sid=%s: %r", situation_id, e)
         return f"⚠️ 方案算子不可达（{type(e).__name__}），本次无法生成规则方案，请如实告知值班员"
 
-    plan_text = r.get("plan_text") or ""
-    if not plan_text:
-        return "⚠️ 方案算子未返回方案文本，请如实告知值班员"
+    payload = {k: r.get(k) for k in ("summary", "target_plans", "timeline", "resource_usage")}
+    if not payload.get("target_plans"):
+        return "⚠️ 方案算子未返回逐目标方案，请如实告知值班员"
+    draft = json.dumps(payload, ensure_ascii=False)
     if missing:
         return (
             f"（注意：{','.join(missing)} 航迹窗口已过期未参与本轮方案，"
-            f"方案仅覆盖在窗目标）\n\n{plan_text}"
+            f"方案仅覆盖在窗目标）\n\n{draft}"
         )
-    return plan_text
+    return draft
 
 
 @tool

@@ -225,7 +225,10 @@
       "Bash(pnpm -F @vben/web-ele exec eslint \"src/views/simulation/**/*.vue\")",
       "Bash(printf '{\"situation_id\":\"9\",\"priority\":\"P0\",\"headline\":\"smoke-card\",\"targets\":[{\"tid\":\"T-17\"}]}')",
       "Bash(printf '{\"type\":\"coa_result\",\"situation_id\":\"9\",\"md\":\"## smoke plan\"}')",
-      "Bash(pnpm --filter @vben/web-ele typecheck)"
+      "Bash(pnpm --filter @vben/web-ele typecheck)",
+      "Bash(tasklist /FI \"PID eq 18272\" /FO LIST)",
+      "Bash(tasklist /FI \"PID eq 24332\" /FO LIST)",
+      "Bash(echo \" exit=$?\")"
     ]
   }
 }

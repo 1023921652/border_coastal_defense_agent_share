@@ -1,18 +1,25 @@
-"""方案生成智能体（coa agent）——常驻记忆型单实例。
+"""方案生成智能体（coa agent）——常驻记忆型单实例，结构化输出版。
 
 - thread=coa-auto（无冒号铁律）+ checkpointer namespace "coa_agent"：
   历次处置方案沉淀在同一 thread，同类目标处置沿革可参考（参谋席记忆）
-- 工具：generate_coa（确定性方案算子，必调）
+- 工具：generate_coa（确定性方案算子，返回结构化底稿 JSON，必调）
+- 调用期动态数据（战术库 + 知识库）经 user 消息注入（system_prompt 静态，
+  单例懒加载不重建；效果等同系统提示词注入）
+- 输出解析：LLM 最终输出 JSON（CoaStructuredOutput 契约）→ 剥围栏→loads→
+  正则提块→model_validate（maritime _parse_card_text 范式）；解析失败降级
+  返回 (原始文本, None)——md 保底叙述，前端降级 md-only
 - 记忆滑窗：按完整轮删最老消息（实现精简自 maritime/agent.py::_prune_memory，
   轮边界语义与其一致：Human 起、下一 Human 前，覆盖 tool_call 轮）
-- 降级铁律：invoke_coa_agent 失败抛 CoaAgentError，由 service 层转 ⚠️ 文案
-  与 error 帧（generate_and_dispatch 永不抛）
+- 降级铁律：invoke_coa_agent 失败（构建/LLM/超时/空输出）抛 CoaAgentError，
+  由 service 层转 ⚠️ 文案与 error 帧（generate_and_dispatch 永不抛）
 """
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
-from typing import Any
+import re
+from typing import Any, Optional, Tuple
 
 from langchain.agents import create_agent
 from langchain_core.messages import HumanMessage, RemoveMessage
@@ -28,6 +35,8 @@ from app.agent.middleware import (
 from app.agent.subagent._shared import propagate_tenant_context_from_config
 from app.agent.subagent.coa_agent.exceptions import CoaAgentError
 from app.agent.subagent.coa_agent.prompts import COA_AGENT_SYSTEM_PROMPT
+from app.agent.subagent.coa_agent.schemas import CoaStructuredOutput
+from app.agent.subagent.coa_agent.tactics import format_tactics_md
 from app.agent.subagent.coa_agent.tools import generate_coa
 from app.core.config import settings
 
@@ -150,18 +159,59 @@ async def _prune_memory(agent) -> None:
         logger.warning("[coa-agent] 记忆滑窗裁剪失败（忽略）", exc_info=True)
 
 
-async def invoke_coa_agent(situation_md: str) -> str:
-    """态势摘要 markdown → 处置方案 markdown。
+_FENCE_RE = re.compile(r"```(?:json)?\s*(.+?)```", re.DOTALL)
+_OBJ_RE = re.compile(r"\{.*\}", re.DOTALL)
 
+
+def _parse_structured(text: str) -> Optional[CoaStructuredOutput]:
+    """LLM 输出 → 契约对象（maritime _parse_card_text 范式降级链）。
+
+    剥围栏 → json.loads → 失败后正则提取首个大括号块再 loads →
+    CoaStructuredOutput.model_validate；任何失败返 None（调用方降级 md-only）。
+    """
+    stripped = text.strip()
+    m = _FENCE_RE.search(stripped)
+    candidate = m.group(1).strip() if m else stripped
+    try:
+        obj = json.loads(candidate)
+    except (json.JSONDecodeError, ValueError):
+        m2 = _OBJ_RE.search(stripped)
+        if not m2:
+            return None
+        try:
+            obj = json.loads(m2.group(0))
+        except (json.JSONDecodeError, ValueError):
+            return None
+    if not isinstance(obj, dict):
+        return None
+    try:
+        return CoaStructuredOutput.model_validate(obj)
+    except Exception:  # noqa: BLE001 —— 契约校验失败同解析失败降级
+        return None
+
+
+async def invoke_coa_agent(
+    situation_md: str, knowledge_md: str = ""
+) -> Tuple[str, Optional[dict]]:
+    """态势摘要 → (方案综述 md, 结构化方案 dict | None)。
+
+    user 消息组装：战术库（静态）+ 知识库（实时参数，弹药量需最新）+ 态势摘要。
+    结构化解析失败降级 (原始文本, None)——md 保底叙述，前端 md-only；
     失败（构建/LLM/超时/空输出）抛 CoaAgentError；成功后走记忆滑窗。
     """
+    # 战术格式化
+    parts = [format_tactics_md()]
+    if knowledge_md:
+        parts.append(knowledge_md)
+    parts.append(situation_md)
+    user_content = "\n\n".join(parts)
     try:
         agent = await get_coa_agent()
         config = _agent_config()
         async with propagate_tenant_context_from_config(config):
             final = await asyncio.wait_for(
                 agent.ainvoke(
-                    {"messages": [HumanMessage(content=situation_md)]}, config=config
+                    {"messages": [HumanMessage(content=user_content)]}, config=config
                 ),
                 timeout=settings.coa_agent_timeout_sec,
             )
@@ -172,4 +222,8 @@ async def invoke_coa_agent(situation_md: str) -> str:
         raise CoaAgentError("invoke returned empty answer")
     # thread 记忆滑窗：按完整轮删最老消息
     await _prune_memory(agent)
-    return text
+    parsed = _parse_structured(text)
+    if parsed is None:
+        logger.warning("[coa-agent] 结构化输出解析失败（降级 md-only）")
+        return text, None
+    return parsed.overview or text, parsed.model_dump()

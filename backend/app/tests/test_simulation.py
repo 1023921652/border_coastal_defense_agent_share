@@ -1,7 +1,8 @@
 """指控平台仿真（app/simulation + HTTP 端点）测试——纯内存，不起 Redis/MySQL。
 
 覆盖：
-- script.py 剧本数学：tick=0 起点、T-17 t=40 切 hostile/40kn、T-21 rcs 窗口、
+- script.py 剧本数学（海警跨域协同五目标）：tick=0 起点、T-02 t=60 发现降高
+  转向、T-03 t=120 前出占位、T-17 t=180 警告生效减速、T-21 背景恒速、
   全程 payload 可过 UpstreamEventStream 校验（extra=forbid 等边界）
 - state.py：seq 单调、环形淘汰 truncated、since=-1 尾部窗口、coa_by_sid 只保 50
 - card/coa-result 推送端点（免鉴权）：入 state 分流、extra 透传、md|error
@@ -47,50 +48,94 @@ def _target(payload: UpstreamEventStream, tid: str):
 
 def test_script_tick0_is_start_position():
     p = build_tick_payload(0, int(time.time()))
-    t09 = _target(p, "T-09")
-    assert t09.position.x == -12.0
-    assert t09.position.y == 6.0
-    assert t09.iff == "friendly"
+    t01 = _target(p, "T-01")
+    assert t01.position.x == -2.0
+    assert t01.position.y == 2.0
+    assert t01.iff == "friendly"
+    assert t01.rcs == 5.5
     t17 = _target(p, "T-17")
-    assert t17.position.x == 9.5
-    assert t17.position.y == -5.0
+    assert t17.position.x == 4.0
+    assert t17.position.y == -7.0
     assert t17.iff == "unknown"
-    assert t17.motion.speed == round(12 * KN_MS, 2)
+    assert t17.motion.speed == round(32 * KN_MS, 2)
+    assert t17.motion.heading == 315.0
+    assert t17.rcs == 0.3
+    t21 = _target(p, "T-21")
+    assert t21.iff == "unknown"
+    assert t21.rcs == 8.0
 
 
-def test_script_t17_switches_at_tick40():
-    p39 = build_tick_payload(39, int(time.time()))
-    t39 = _target(p39, "T-17")
-    assert t39.iff == "unknown"
-    assert t39.motion.speed == round(12 * KN_MS, 2)
+def test_script_t02_detect_switches_at_tick60():
+    """UAV 红外发现断点：t<60 盘旋搜索 alt250；t≥60 转向 270°、降高 150m。"""
+    p59 = build_tick_payload(59, int(time.time()))
+    t59 = _target(p59, "T-02")
+    assert t59.domain == "air"
+    assert t59.position.alt == 250.0
+    assert t59.motion.speed == round(40 * KN_MS, 2)
 
-    p40 = build_tick_payload(40, int(time.time()))
-    t40 = _target(p40, "T-17")
-    assert t40.iff == "hostile"
-    assert t40.motion.speed == round(40 * KN_MS, 2)
-    assert t40.motion.heading == 300.0
-    # 恒 300°（西偏北）：x 随拍单调递减、y 递增
-    assert t40.position.x < t39.position.x
-    assert t40.position.y > t39.position.y
+    p60 = build_tick_payload(60, int(time.time()))
+    t60 = _target(p60, "T-02")
+    assert t60.domain == "air"
+    assert t60.position.alt == 150.0
+    assert t60.motion.heading == 270.0
+    assert t60.motion.speed == round(30 * KN_MS, 2)
 
 
-def test_script_t21_rcs_window():
-    for tick, expected in [(29, 0.8), (30, 0.05), (44, 0.05), (45, 0.8)]:
+def test_script_t03_intercept_switches_at_tick120():
+    """USV 占位断点：t<120 环形警戒 12kn；t≥120 加速 25kn 朝 230° 前出。"""
+    p119 = build_tick_payload(119, int(time.time()))
+    t119 = _target(p119, "T-03")
+    assert t119.motion.speed == round(12 * KN_MS, 2)
+    assert t119.iff == "friendly"
+
+    p120 = build_tick_payload(120, int(time.time()))
+    t120 = _target(p120, "T-03")
+    assert t120.motion.speed == round(25 * KN_MS, 2)
+    assert t120.motion.heading == 230.0
+
+
+def test_script_t17_decelerates_at_tick180():
+    """声光警告生效断点：t<180 32kn 直线突防；t≥180 减速 8kn（iff 恒 unknown）。"""
+    p179 = build_tick_payload(179, int(time.time()))
+    t179 = _target(p179, "T-17")
+    assert t179.iff == "unknown"
+    assert t179.motion.speed == round(32 * KN_MS, 2)
+    assert t179.motion.heading == 315.0
+
+    p180 = build_tick_payload(180, int(time.time()))
+    t180 = _target(p180, "T-17")
+    assert t180.iff == "unknown"
+    assert t180.motion.speed == round(8 * KN_MS, 2)
+    # 315°（西北）：x 递减、y 递增（朝锚地/领海线内侧）
+    assert t180.position.x < t179.position.x
+    assert t180.position.y > t179.position.y
+
+
+def test_script_t21_background_constant():
+    """背景商船恒 60° 12kn 直航。"""
+    for tick in (0, 100, 200, SCRIPT_MAX_TICKS - 1):
         p = build_tick_payload(tick, int(time.time()))
-        assert _target(p, "T-21").rcs == expected
+        t21 = _target(p, "T-21")
+        assert t21.motion.heading == 60.0
+        assert t21.motion.speed == round(12 * KN_MS, 2)
 
 
 def test_script_payload_validates_all_ticks():
-    # 全程抽查（含安全阀末拍）：round trip 过 pydantic 契约
-    for tick in (0, 1, 39, 40, 44, 45, 100, SCRIPT_MAX_TICKS - 1):
+    # 全程抽查（含三个阶段断点与安全阀末拍）：round trip 过 pydantic 契约
+    for tick in (0, 1, 59, 60, 119, 120, 179, 180, 299, SCRIPT_MAX_TICKS - 1):
         payload = build_tick_payload(tick, 1790000000)
         stream = UpstreamEventStream.model_validate_json(payload.model_dump_json())
-        assert len(stream.targets) == 3
+        assert len(stream.targets) == 5
         for t in stream.targets:
             assert 0.0 <= t.motion.heading <= 360.0
             assert t.motion.speed > 0.0
             assert t.rcs > 0.0
-            assert t.domain == "vessel"
+            if t.target_id == "T-02":
+                assert t.domain == "air"
+                assert t.position.alt > 0.0
+            else:
+                assert t.domain == "vessel"
+                assert t.position.alt == 0.0
             assert 121.4 < t.position.lon < 121.9
             assert 31.0 < t.position.lat < 31.4
 
@@ -159,7 +204,7 @@ def test_state_apply_tracks_flattens():
     st = state_mod.SimulationState()
     payload = build_tick_payload(5, 1790000000)
     st.apply_tracks(payload.targets)
-    assert set(st.tracks) == {"T-09", "T-17", "T-21"}
+    assert set(st.tracks) == {"T-01", "T-02", "T-03", "T-17", "T-21"}
     t17 = st.tracks["T-17"]
     assert t17["x"] == _target(payload, "T-17").position.x
     assert t17["speed"] == _target(payload, "T-17").motion.speed
@@ -278,7 +323,7 @@ async def test_router_state_shape(auth_client):
         "running", "tick", "started_at", "tracks", "latest_card",
         "coa_by_sid", "events", "next_cursor", "truncated",
     }
-    assert len(body["tracks"]) == 3
+    assert len(body["tracks"]) == 5
     assert body["latest_card"]["situation_id"] == "1"
     assert body["next_cursor"] == 1
     assert body["truncated"] is False
@@ -379,6 +424,121 @@ async def test_coa_request_requires_auth(async_client):
     assert r.status_code == 401
 
 
+# ============ PUT /api/v3/situation/{sid}/coa（指挥员修改后方案回写） ============
+
+
+def _override_body(sid: str = "42") -> dict:
+    return {
+        "situation_id": sid,
+        "target_plans": [
+            {
+                "tid": "T-17",
+                "soft_kills": [
+                    {"unit": "舰载侦察无人机", "capability": "抵近成像侦察",
+                     "execution_time": 20, "effective_pk": 0.8},
+                ],
+                "intercept_layers": [
+                    {"layer": "middle", "unit": "无人拦截艇",
+                     "capability": "航线封堵拦截", "quantity": 1,
+                     "launch_time_offset": 30, "intercept_time_offset": 90},
+                ],
+                "actions": [],
+            }
+        ],
+        "timeline": [],
+        "resource_usage": [],
+    }
+
+
+async def test_coa_override_requires_auth(async_client):
+    r = await async_client.put(
+        "/api/v3/situation/42/coa", json=_override_body()
+    )
+    assert r.status_code == 401
+
+
+async def test_coa_override_mismatch_sid_422(async_client):
+    from app.auth.deps import get_current_user
+    from app.main import app
+
+    app.dependency_overrides[get_current_user] = _ctx
+    try:
+        r = await async_client.put(
+            "/api/v3/situation/41/coa", json=_override_body("42")
+        )
+        assert r.status_code == 422
+    finally:
+        app.dependency_overrides.pop(get_current_user, None)
+
+
+async def test_coa_override_not_found_404(async_client, monkeypatch):
+    from app.api.v1 import situation as situation_api
+    from app.auth.deps import get_current_user
+    from app.main import app
+
+    async def _none(sid):
+        return None
+
+    monkeypatch.setattr(situation_api, "get_coa_record", _none)
+    app.dependency_overrides[get_current_user] = _ctx
+    try:
+        r = await async_client.put(
+            "/api/v3/situation/42/coa", json=_override_body()
+        )
+        assert r.status_code == 404
+        assert "不存在" in r.json()["detail"]
+    finally:
+        app.dependency_overrides.pop(get_current_user, None)
+
+
+async def test_coa_override_success_writes_and_pushes(async_client, monkeypatch):
+    """成功路径：写库 + 推帧刷新大屏（structured/override 随帧透传）。"""
+    from app.agent.subagent.coa_agent import service as coa_service
+    from app.api.v1 import situation as situation_api
+    from app.auth.deps import get_current_user
+    from app.main import app
+
+    record = {
+        "situation_id": "42", "coa_md": "原 md",
+        "coa_structured_json": {"target_plans": []},
+        "coa_override_json": None, "coa_override_at": None,
+        "card_json": {"headline": "h", "targets": [], "priority": "P0"},
+    }
+    written: list[tuple[str, dict]] = []
+
+    async def _get(sid):
+        return record
+
+    async def _update(sid, override):
+        written.append((sid, override))
+        return True
+
+    pushed: list[dict] = []
+
+    async def _refresh(sid):
+        pushed.append(sid)
+        return True
+
+    monkeypatch.setattr(situation_api, "get_coa_record", _get)
+    monkeypatch.setattr(situation_api, "update_coa_override", _update)
+    monkeypatch.setattr(coa_service, "refresh_override_and_publish", _refresh)
+    app.dependency_overrides[get_current_user] = _ctx
+    try:
+        r = await async_client.put(
+            "/api/v3/situation/42/coa", json=_override_body()
+        )
+        assert r.status_code == 200
+        assert r.json() == {"dispatched": True, "situation_id": "42"}
+        # 写库收到完整 override（target_plans 透传）
+        assert len(written) == 1 and written[0][0] == "42"
+        assert written[0][1]["target_plans"][0]["tid"] == "T-17"
+        assert written[0][1]["target_plans"][0]["soft_kills"][0]["unit"] == "舰载侦察无人机"
+        assert written[0][1]["target_plans"][0]["intercept_layers"][0]["quantity"] == 1
+        assert pushed == ["42"]
+    finally:
+        app.dependency_overrides.pop(get_current_user, None)
+
+
 # ============ publisher.py ============
 
 
@@ -417,11 +577,11 @@ async def test_publisher_publishes_valid_payload(monkeypatch):
     channel, message = fake.calls[0]
     assert channel == settings.tracks_channel
     stream = UpstreamEventStream.model_validate_json(message)
-    assert len(stream.targets) == 3
+    assert len(stream.targets) == 5
     # 本地航迹快照同步推进（两拍后 tick=2）
     assert simulation_state.tick == 2
     assert simulation_state.running is False   # 结束自动置停
-    assert set(simulation_state.tracks) == {"T-09", "T-17", "T-21"}
+    assert set(simulation_state.tracks) == {"T-01", "T-02", "T-03", "T-17", "T-21"}
 
 
 async def test_publisher_skips_failed_tick(monkeypatch, caplog):

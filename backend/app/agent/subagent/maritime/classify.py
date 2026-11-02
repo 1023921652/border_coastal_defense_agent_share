@@ -23,10 +23,11 @@ P0_INDEX = 0.75   # 威胁指数达此线且敌性 → P0（operator severe 档�
 P1_INDEX = 0.60   # 威胁指数达此线 → P1（operator high 档）
 P1_TCPA_S = 300.0  # 会遇剩余时间低于此线 → P1（紧迫抵近）
 
-# 核心禁区关键词（与 operator intent._CORE_ZONE_KEYWORDS 同语义）
-_CORE_ZONE_KEYWORDS = ("核心", "禁区", "禁飞", "禁航")
+# 核心禁区关键词（与 operator intent._CORE_ZONE_KEYWORDS 同语义；「领海」
+# 对齐领海禁航区/领海线命名）
+_CORE_ZONE_KEYWORDS = ("核心", "禁区", "禁飞", "禁航", "领海")
 # P1 级机动模式关键词（operator classify_maneuver 输出子串）
-_MOTION_WARN_KEYWORDS = ("突防", "急转", "加速")
+_MOTION_WARN_KEYWORDS = ("突防", "急转", "加速", "逃逸")
 
 
 @dataclass

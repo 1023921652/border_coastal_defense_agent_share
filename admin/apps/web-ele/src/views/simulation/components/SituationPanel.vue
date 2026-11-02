@@ -61,6 +61,17 @@ const THREAT_TAG: Record<string, TagType> = {
   severe: 'danger',
 };
 
+/** 类型中文兜底：operator TYPE_LABELS 无此键时英文原样透传，此处补海警
+ * 跨域协同场景新类型（smuggling_boat/usv）的中文映射 */
+const TYPE_LABEL_FALLBACK: Record<string, string> = {
+  smuggling_boat: '无AIS走私快艇',
+  usv: '无人拦截艇',
+};
+
+function typeLabel(t: { type?: string; type_label?: string }): string {
+  return t.type_label || TYPE_LABEL_FALLBACK[t.type || ''] || t.type || '-';
+}
+
 /** 告警等级 → ElTag 类型（红 danger / 橙 warning / 黄 info / 无前缀 info） */
 const ALERT_TAG: Record<AlertLevel, TagType> = {
   red: 'danger',
@@ -506,7 +517,7 @@ function posText(p?: SimulationApi.TargetPosition): string {
           {{ fmtText(detailTarget.name) }}
         </ElDescriptionsItem>
         <ElDescriptionsItem label="类型">
-          {{ fmtText(detailTarget.type_label || detailTarget.type) }}
+          {{ fmtText(typeLabel(detailTarget)) }}
         </ElDescriptionsItem>
         <ElDescriptionsItem label="敌我属性">
           {{ fmtText(detailTarget.iff) }}

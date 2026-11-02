@@ -335,8 +335,12 @@ class TestMaritimeGraph:
         # 每目标 alerts 字段透传（build_card_targets 新增）
         assert isinstance(card["targets"][0]["alerts"], list)
         assert card["targets"][0]["alerts"][0].startswith("【红】T-0")
-        # 回写主控当前禁用（graph.py writeback 调用注释中），断言其未发生
-        assert obs["writebacks"] == []
+        # 回写主控已启用（graph.py analyze 后 writeback_to_supervisor）：
+        # 智能体 analysis_md 以 [海防研判] 问答对入主控记忆
+        assert len(obs["writebacks"]) == 1
+        wb_headline, wb_md = obs["writebacks"][0]
+        assert wb_headline == "智能体标题：T-0 威胁抬升"
+        assert wb_md == agent_out["analysis_md"]
         await reg.clear()
 
     async def test_agent_degrades_to_template_and_rule_priority(self, monkeypatch):
@@ -351,6 +355,8 @@ class TestMaritimeGraph:
         # 模板 headline：威胁指数最高目标（T-0 severe 0.82）
         assert card["headline"] == "T-0 不明导弹快艇 威胁严重（指数 0.82）"
         assert published, "降级轮 card 必推"
-        # 回写主控当前禁用，模板 analysis_md 不再入主控记忆
-        assert obs["writebacks"] == []
+        # 回写主控已启用：降级轮模板 analysis_md 同样入主控记忆
+        assert len(obs["writebacks"]) == 1
+        wb_headline, _wb_md = obs["writebacks"][0]
+        assert wb_headline == "T-0 不明导弹快艇 威胁严重（指数 0.82）"
         await reg.clear()

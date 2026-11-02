@@ -5,6 +5,7 @@ import {
   requestCoaApi,
   startScriptApi,
   stopScriptApi,
+  updateCoaApi,
   type SimulationApi,
 } from '#/api';
 
@@ -69,8 +70,6 @@ export function useSimulationFeed() {
   const coaBySid = reactive<Record<string, SimulationApi.CoaResult>>({});
   const generatingSids = reactive<Record<string, boolean>>({});
   const lastCoaSid = ref<null | string>(null);
-  /** 本会话提交过生成请求的 sid（awaiting）：结果帧回流时触发自动弹框 */
-  const awaitingSids = reactive<Record<string, boolean>>({});
   /** 刚回流待弹框的 sid（消费后置回 null，防同帧重复触发） */
   const coaArrivedSid = ref<null | string>(null);
 
@@ -152,8 +151,9 @@ export function useSimulationFeed() {
     coaBySid[sid] = frame;
     generatingSids[sid] = false;
     lastCoaSid.value = sid;
-    if (awaitingSids[sid]) {
-      awaitingSids[sid] = false;
+    // 新生成帧（admin 按钮 / 值班员对话入口）都自动弹框；override 刷新帧不弹
+    //（PUT 提交后用户刚主动关框，重弹打扰）；首拍 coa_by_sid 恢复走合并路径不进此函数
+    if (frame.source !== 'override') {
       coaArrivedSid.value = sid;
     }
   }
@@ -163,11 +163,17 @@ export function useSimulationFeed() {
     tick.value = resp.tick;
     startedAt.value = resp.started_at;
 
+    // 首拍恢复 / 游标撕裂重放：全量合并；平时只合并本地缺失的 sid——
+    // 防每拍给已有 sid 赋新引用（下游 computed/watch 抖动）+ 旧帧误清 generating 态。
+    // 已有 sid 的更新走 events 增量回流（handleCoa，cursor 单调必达）
+    const first = cursor === -1;
     let mergedLastSid: null | string = null;
     for (const [sid, frame] of Object.entries(resp.coa_by_sid ?? {})) {
-      coaBySid[sid] = frame;
-      generatingSids[sid] = false;
-      mergedLastSid = sid;
+      if (first || resp.truncated || !(sid in coaBySid)) {
+        coaBySid[sid] = frame;
+        generatingSids[sid] = false;
+        mergedLastSid = sid;
+      }
     }
     // 首拍全量恢复：只补「显示处置方案」可用的最新位，不触发自动弹框
     if (mergedLastSid && !lastCoaSid.value) lastCoaSid.value = mergedLastSid;
@@ -266,12 +272,20 @@ export function useSimulationFeed() {
     generatingSids[params.situation_id] = true;
     try {
       await requestCoaApi(params);
-      awaitingSids[params.situation_id] = true;
       void poll();
     } catch (e) {
       generatingSids[params.situation_id] = false;
       throw e;
     }
+  }
+
+  /** 指挥员修改后方案回写（PUT 同行覆盖 override 列；帧回流刷新 coaBySid） */
+  async function submitCoaOverride(override: SimulationApi.CoaStructuredPlan) {
+    const sid = lastCoaSid.value;
+    if (!sid) return;
+    // 不立即本地应用 override——backend 推帧后下一拍轮询回流覆盖（真相源是 MySQL）
+    await updateCoaApi(sid, override);
+    void poll();
   }
 
   onUnmounted(stopPolling);
@@ -301,6 +315,7 @@ export function useSimulationFeed() {
     lockToggle,
     showCardFromTimeline,
     submitCoa,
+    submitCoaOverride,
     timeline,
   };
 }

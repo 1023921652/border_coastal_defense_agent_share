@@ -7,7 +7,9 @@
 - new_situation_id：1~999 纯数字循环取号（值班员口述友好）
 - save_card：推卡落库（upsert——槽位循环复用，新态势顶替旧行）
 - get_card_by_uuid：按态势 id 取全量卡片
-- update_coa：方案回填（同 situation_id 后写赢；不存在的行静默 0 行）
+- get_coa_record：按态势 id 取整行方案相关字段（含 structured / override）
+- update_coa：方案回填（同 situation_id 后写赢；structured 可选一并写）
+- update_coa_override：指挥员修改后方案回写（同行覆盖 override 列）
 
 态势 id 语义：1~999 纯数字（16 位 hex 对值班员口述不友好，v2 改制）。
 号池满 999 后 wrap 回 1 覆盖最旧槽位（save_card upsert 顶替）——推卡一轮
@@ -84,6 +86,9 @@ async def save_card(card: dict) -> None:
         card_json=card,
         coa_md=None,
         coa_generated_at=None,
+        coa_structured_json=None,
+        coa_override_json=None,
+        coa_override_at=None,
     )
     stmt = stmt.on_duplicate_key_update(
         priority=stmt.inserted.priority,
@@ -93,6 +98,9 @@ async def save_card(card: dict) -> None:
         card_json=stmt.inserted.card_json,
         coa_md=None,
         coa_generated_at=None,
+        coa_structured_json=None,
+        coa_override_json=None,
+        coa_override_at=None,
     )
     async with async_session_factory() as s:
         await s.execute(stmt)
@@ -111,10 +119,63 @@ async def get_card_by_uuid(situation_id: str) -> dict | None:
     return dict(row.card_json) if row else None
 
 
-async def update_coa(situation_id: str, coa_md: str) -> bool:
+async def get_coa_record(situation_id: str) -> dict | None:
+    """按态势 id 取整行方案相关字段（含 structured / override）；不存在返 None。
+
+    PUT 端点验证行存在 + envelope 推送组装 card 摘要用。
+    """
+    async with async_session_factory() as s:
+        row = await s.scalar(
+            select(SituationCardRecord).where(
+                SituationCardRecord.situation_id == situation_id,
+                SituationCardRecord.enterprise_id == settings.tracks_system_tenant_id,
+            )
+        )
+    if not row:
+        return None
+    return {
+        "situation_id": row.situation_id,
+        "coa_md": row.coa_md,
+        "coa_structured_json": (
+            dict(row.coa_structured_json) if row.coa_structured_json else None
+        ),
+        "coa_override_json": (
+            dict(row.coa_override_json) if row.coa_override_json else None
+        ),
+        "coa_override_at": row.coa_override_at,
+        "card_json": dict(row.card_json),
+    }
+
+
+async def update_coa(
+    situation_id: str, coa_md: str, structured: dict | None = None
+) -> bool:
     """方案回填（与态势记录同行，多次生成后写赢）。
 
+    structured 非 None 时一并写 coa_structured_json（operator 原方案结构化快照）；
+    None 时不改动既有 structured（用于「LLM 润色成功但算子取数失败」降级路径）。
     不存在 → rowcount 0 → 返回 False 不抛（caller 只 WARN）。
+    """
+    values: dict = {"coa_md": coa_md, "coa_generated_at": now_bj_naive()}
+    if structured is not None:
+        values["coa_structured_json"] = structured
+    async with async_session_factory() as s:
+        result = await s.execute(
+            update(SituationCardRecord)
+            .where(
+                SituationCardRecord.situation_id == situation_id,
+                SituationCardRecord.enterprise_id == settings.tracks_system_tenant_id,
+            )
+            .values(**values)
+        )
+        await s.commit()
+    return bool(result.rowcount)
+
+
+async def update_coa_override(situation_id: str, override: dict) -> bool:
+    """指挥员修改后方案回写（同行覆盖 coa_override_json / coa_override_at）。
+
+    不存在行返 False（caller 走 404）。多次提交同行覆盖（后写赢）。
     """
     async with async_session_factory() as s:
         result = await s.execute(
@@ -123,7 +184,7 @@ async def update_coa(situation_id: str, coa_md: str) -> bool:
                 SituationCardRecord.situation_id == situation_id,
                 SituationCardRecord.enterprise_id == settings.tracks_system_tenant_id,
             )
-            .values(coa_md=coa_md, coa_generated_at=now_bj_naive())
+            .values(coa_override_json=override, coa_override_at=now_bj_naive())
         )
         await s.commit()
     return bool(result.rowcount)

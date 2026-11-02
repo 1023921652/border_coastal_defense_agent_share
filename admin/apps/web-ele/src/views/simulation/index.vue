@@ -31,6 +31,9 @@ const submitting = ref(false);
 /** 处置方案模态框：生成结果回流（awaiting）自动弹、显示方案/流水回看手动开 */
 const coaDialogOpen = ref(false);
 
+/** 方案编辑「任务生成」提交中（与 submitting 互斥的独立锁） */
+const overrideSubmitting = ref(false);
+
 watch(feed.coaArrivedSid, (sid) => {
   if (!sid) return;
   coaDialogOpen.value = true;
@@ -70,6 +73,20 @@ async function onSubmitCoa(payload: SimulationApi.CoaRequestParams) {
     // 错误提示已由全局响应拦截器弹出；对话框保持打开可重试
   } finally {
     submitting.value = false;
+  }
+}
+
+/** 方案编辑「任务生成」：回写修改后方案（override 同行覆盖）；成功关框 */
+async function onSubmitCoaOverride(override: SimulationApi.CoaStructuredPlan) {
+  if (!feed.currentCoa.value) return;
+  overrideSubmitting.value = true;
+  try {
+    await feed.submitCoaOverride(override);
+    coaDialogOpen.value = false;
+  } catch {
+    // 全局响应拦截器弹错；弹框保持打开可重试
+  } finally {
+    overrideSubmitting.value = false;
   }
 }
 </script>
@@ -151,6 +168,8 @@ async function onSubmitCoa(payload: SimulationApi.CoaRequestParams) {
       v-model:open="coaDialogOpen"
       :coa="feed.currentCoa.value"
       :generating="feed.currentCoaGenerating.value"
+      :submitting="overrideSubmitting"
+      @submit="onSubmitCoaOverride"
     />
 
     <CoaRequestDialog

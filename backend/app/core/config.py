@@ -450,8 +450,12 @@ class Settings(BaseSettings):
     maritime_agent_memory_max_messages: int = 40      # thread 记忆滑窗上限（超限成对删最老轮对）
 
     # ============ 方案生成智能体（app/agent/subagent/coa_agent/）============
-    coa_agent_timeout_sec: float = 60.0         # 单次方案生成墙钟（值班员在等）
-    coa_agent_memory_max_messages: int = 30     # thread 记忆滑窗上限（按完整轮删）
+    # 墙钟须 ≥ LLM 单请求超时（token_plan.py timeout=120）：墙钟包两轮 LLM
+    # （20k+ prompt / 结构化长 JSON 输出 2~3k tokens）+ 工具 + checkpoint
+    coa_agent_timeout_sec: float = 120.0        # 单次方案生成墙钟（双入口均异步体验）
+    # ≈3 个完整轮（每轮 Human 注入战术库+知识库 ~8-10k tokens，30 条会顶到
+    # 40k+ prompt 挤爆时间预算；3 轮足以支撑处置沿革参考）
+    coa_agent_memory_max_messages: int = 12     # thread 记忆滑窗上限（按完整轮删）
 
     @model_validator(mode="after")
     def _validate_prod_secrets(self) -> "Settings":

@@ -84,3 +84,17 @@ class SituationCardRecord(Base):
     coa_generated_at: Mapped[datetime | None] = mapped_column(
         DateTime, nullable=True, comment="方案最近一次生成时间",
     )
+
+    # 方案结构化快照（operator PlanGenerationOutput 去 plan_text；生成时同行回填，
+    # 作为指挥员编辑 diff 对比的真相源；NULL=未生成或算子取数失败降级 md-only）
+    coa_structured_json: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON, nullable=True,
+        comment="方案结构化数据（operator 输出，原方案快照）",
+    )
+    # 指挥员修改后方案（同行覆盖；NULL=未修改）
+    coa_override_json: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON, nullable=True, comment="指挥员修改后方案（结构化；NULL=未修改）",
+    )
+    coa_override_at: Mapped[datetime | None] = mapped_column(
+        DateTime, nullable=True, comment="修改后方案最近一次提交时刻",
+    )
