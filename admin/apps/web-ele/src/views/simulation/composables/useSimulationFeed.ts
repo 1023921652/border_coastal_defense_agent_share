@@ -1,4 +1,4 @@
-import { computed, onUnmounted, reactive, ref } from 'vue';
+import { computed, onUnmounted, reactive, ref, watch } from 'vue';
 
 import {
   fetchSimulationState,
@@ -50,6 +50,19 @@ export function useSimulationFeed() {
   // --- 数据面 ---
   /** 单卡槽：最新卡（含 P2）原位替换，无人工关闭 */
   const activeCard = ref<null | SimulationApi.SituationCard>(null);
+  /** 锁定快照（lockToggle 锁定时拍的 activeCard 副本；解锁后保留至下次推送） */
+  const lockedCard = ref<null | SimulationApi.SituationCard>(null);
+  /** 锁定中：displayCard 显 lockedCard，忽略 activeCard 变化 */
+  const locked = ref(false);
+  /** 解锁后等下次推送的标志：解锁瞬间 displayCard 仍显 lockedCard，
+   *  下次 activeCard 变化时清零 → displayCard 切回 activeCard（按需求语义：
+   *  解锁不立即跳最新，等下一次推送） */
+  const pendingUnlock = ref(false);
+  /** 实际呈现的卡片：锁定 / 解锁等待中显 lockedCard，否则显 activeCard */
+  const displayCard = computed(() => {
+    if (locked.value || pendingUnlock.value) return lockedCard.value;
+    return activeCard.value;
+  });
   /** 流水（最新在前） */
   const timeline = ref<TimelineEntry[]>([]);
   /** situation_id → 最新方案帧 */
@@ -86,6 +99,27 @@ export function useSimulationFeed() {
     if (frame) return frame.error ? 'error' : 'done';
     return generatingSids[sid] ? 'generating' : 'none';
   }
+
+  /** 锁定/解锁切换：锁定时快照当前 displayCard；解锁时保留显示等下次推送 */
+  function lockToggle() {
+    if (locked.value) {
+      // 解锁：保留 lockedCard 显示，等下次 activeCard 变化时切换（pendingUnlock 标志）
+      locked.value = false;
+      pendingUnlock.value = true;
+    } else {
+      // 锁定：快照当前 displayCard（无卡片时不锁定，调用方应保证按钮 disabled）
+      const snap = displayCard.value;
+      if (!snap) return;
+      lockedCard.value = { ...snap };
+      locked.value = true;
+    }
+  }
+
+  // 解锁后 pendingUnlock 状态下首次 activeCard 变化（推送/流水回看/truncated 重建）
+  // → 清标志，displayCard 切回 activeCard
+  watch(activeCard, () => {
+    if (pendingUnlock.value) pendingUnlock.value = false;
+  });
 
   function handleCard(card: SimulationApi.SituationCard, seqKey: string) {
     const time = (card.generated_at ?? '').slice(11, 19) || '--:--:--';
@@ -261,7 +295,10 @@ export function useSimulationFeed() {
     coaStateFor,
     currentCoa,
     currentCoaGenerating,
+    displayCard,
     hasCoa,
+    locked,
+    lockToggle,
     showCardFromTimeline,
     submitCoa,
     timeline,

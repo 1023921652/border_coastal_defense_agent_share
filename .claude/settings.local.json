@@ -224,7 +224,8 @@
       "Bash(pnpm -F @vben/web-ele exec eslint \"src/views/simulation/**/*.vue\" \"src/api/core/simulation.ts\")",
       "Bash(pnpm -F @vben/web-ele exec eslint \"src/views/simulation/**/*.vue\")",
       "Bash(printf '{\"situation_id\":\"9\",\"priority\":\"P0\",\"headline\":\"smoke-card\",\"targets\":[{\"tid\":\"T-17\"}]}')",
-      "Bash(printf '{\"type\":\"coa_result\",\"situation_id\":\"9\",\"md\":\"## smoke plan\"}')"
+      "Bash(printf '{\"type\":\"coa_result\",\"situation_id\":\"9\",\"md\":\"## smoke plan\"}')",
+      "Bash(pnpm --filter @vben/web-ele typecheck)"
     ]
   }
 }

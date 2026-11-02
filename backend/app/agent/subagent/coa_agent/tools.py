@@ -17,7 +17,7 @@ import logging
 from langchain_core.tools import tool
 
 from app.agent.subagent.coa_agent.exceptions import CoaAgentError
-from app.agent.tool._shared.c2 import aget_knowledge, aget_scenario
+from app.c2.client import aget_knowledge, aget_scenario
 from app.agent.tool._shared.operators import (
     af_plan_generation,
     build_target_schema,

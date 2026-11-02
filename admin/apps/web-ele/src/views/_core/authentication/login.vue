@@ -8,7 +8,9 @@ import { useRoute } from 'vue-router';
 
 import { AuthenticationLogin, z } from '@vben/common-ui';
 
-import { loginGetEnterprisesApi } from '#/api';
+import { ElButton, ElNotification } from 'element-plus';
+
+import { bootstrapApi, loginGetEnterprisesApi } from '#/api';
 import { useAuthStore } from '#/store';
 
 import CreateEnterprise from './create-enterprise.vue';
@@ -22,6 +24,9 @@ defineOptions({ name: 'Login' });
  */
 type LoginStep = 'create' | 'login' | 'select';
 
+// dev 模式显示一键 bootstrap（与 frontend 同参数同端点；prod/lib 构建自动剔除）
+const isDev = import.meta.env.DEV;
+
 const route = useRoute();
 const authStore = useAuthStore();
 
@@ -30,6 +35,9 @@ const step = ref<LoginStep>('login');
 const identifier = ref('');
 const password = ref('');
 const enterprises = ref<AuthApi.EnterpriseItem[]>([]);
+
+// bootstrap 进行中（与 authStore.loginLoading 互斥，按钮 disabled 双锁）
+const bootstrapping = ref(false);
 
 // 注册成功后跳转登录页时通过 query 预填用户名
 const presetUsername =
@@ -122,6 +130,32 @@ function handleBackToLogin() {
   enterprises.value = [];
   step.value = 'login';
 }
+
+/**
+ * 一键 bootstrap：硬编码 admin/admin123/天和防务/tianhe（与 frontend 对齐），
+ * 成功 → applyBootstrapResult 直接登入主面板；失败由全局响应拦截器弹错。
+ */
+async function handleBootstrap() {
+  bootstrapping.value = true;
+  try {
+    const r = await bootstrapApi({
+      username: 'admin',
+      email: 'admin@example.com',
+      password: 'admin123',
+      enterprise_name: '天和防务',
+      enterprise_slug: 'tianhe',
+    });
+    await authStore.applyBootstrapResult({
+      accessToken: r.access_token,
+      refreshToken: r.refresh_token,
+    });
+    ElNotification({ message: 'bootstrap 成功', type: 'success' });
+  } catch {
+    // 全局响应拦截器统一弹错（rate_limit / 已有企业 / 校验失败等）
+  } finally {
+    bootstrapping.value = false;
+  }
+}
 </script>
 
 <template>
@@ -140,15 +174,40 @@ function handleBackToLogin() {
     @create="handleGoCreate"
     @select="handleEnterpriseSelected"
   />
-  <AuthenticationLogin
-    v-else
-    :form-schema="formSchema"
-    :loading="authStore.loginLoading"
-    :show-code-login="false"
-    :show-forget-password="false"
-    :show-qrcode-login="false"
-    :show-remember-me="false"
-    :show-third-party-login="false"
-    @submit="handleLogin"
-  />
+  <div v-else class="login-wrap">
+    <AuthenticationLogin
+      :form-schema="formSchema"
+      :loading="authStore.loginLoading || bootstrapping"
+      :show-code-login="false"
+      :show-forget-password="false"
+      :show-qrcode-login="false"
+      :show-remember-me="false"
+      :show-third-party-login="false"
+      @submit="handleLogin"
+    />
+    <div v-if="isDev" class="dev-bootstrap">
+      <ElButton
+        plain
+        size="small"
+        :disabled="bootstrapping || authStore.loginLoading"
+        :loading="bootstrapping"
+        @click="handleBootstrap"
+      >
+        一键 bootstrap（dev）
+      </ElButton>
+    </div>
+  </div>
 </template>
+
+<style scoped>
+.login-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+}
+
+.dev-bootstrap {
+  margin-top: 12px;
+  text-align: center;
+}
+</style>

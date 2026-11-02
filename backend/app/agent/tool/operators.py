@@ -22,7 +22,7 @@ from app.agent.tool._shared.exceptions import (
     OperatorError,
     TenantContextMissingError,
 )
-from app.agent.tool._shared.c2 import aget_knowledge, aget_scenario
+from app.c2.client import aget_knowledge, aget_scenario
 from app.agent.tool._shared.operators import (
     af_assess_intent,
     af_assess_situation,

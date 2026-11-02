@@ -20,6 +20,7 @@ export namespace SimulationApi {
 
   /** 态势卡片目标项（契约对齐 backend assembly.build_card_targets：主键 tid） */
   export interface CardTarget {
+    alerts?: string[];
     domain?: string;
     iff?: string;
     intent_confidence?: number;
@@ -33,6 +34,20 @@ export namespace SimulationApi {
     tid: string;
     type?: string;
     type_label?: string;
+    [key: string]: any;
+  }
+
+  /** 综合态势（契约对齐 backend operator AssessSituationOutput 全字段透传） */
+  export interface SituationSynthesis {
+    alerts?: string[];
+    asset_threats?: Record<string, number>;
+    global_level_label?: string;
+    global_threat_level?: 'low' | 'normal' | 'important' | 'severe';
+    main_attack_bearing?: number;
+    main_attack_text?: string;
+    priority_order?: string[];
+    text?: string;
+    [key: string]: any;
   }
 
   /** 态势卡片（subscriber 归一化前的原始卡，无 type 字段） */
@@ -43,10 +58,7 @@ export namespace SimulationApi {
     priority: 'P0' | 'P1' | 'P2';
     reason: string;
     situation_id: string;
-    synthesis?: { global_level_label?: string; text?: string } & Record<
-      string,
-      any
-    >;
+    synthesis?: SituationSynthesis;
     targets: CardTarget[];
     [key: string]: any;
   }

@@ -5,8 +5,8 @@
   （单端点合并防双请求状态撕裂），剧本启停走 POST——以上 CurrentUser 鉴权；
 - 指控平台系统接口（系统间消费，免鉴权须部署层网络隔离）：``POST /card``
   态势卡推送 / ``POST /coa-result`` 方案结果推送（真实指控系统按同契约对接，
-  agent 侧客户端在 ``app/agent/tool/_shared/c2.py``）/ ``GET /scenario|knowledge``
-  想定与知识库分发（真相源 ``app/simulation/knowledge.py``）。
+  agent 侧客户端在 ``app/c2/client.py``）/ ``GET /scenario|knowledge``
+  想定与知识库分发（真相源 ``app/c2/knowledge.py``）。
 
 薄包装约定：业务与状态在 ``app/simulation/``，本文件只做路由 + 参数钳位。
 """
@@ -17,7 +17,7 @@ import logging
 from fastapi import APIRouter, Query
 
 from app.auth.deps import CurrentUser
-from app.simulation import knowledge
+from app.c2 import knowledge
 from app.simulation.schemas import CoaResultPush, SituationCardPush
 from app.simulation.state import (
     SNAPSHOT_LIMIT_DEFAULT,

@@ -55,9 +55,9 @@ async function confirmStop() {
   await feed.stopScript();
 }
 
-/** 态势 footer「生成方案」：以当前卡打开生成确认框 */
+/** 态势 footer「生成方案」：以当前显示卡（锁定时为 lockedCard）打开生成确认框 */
 function onRequestCoaFromPanel() {
-  dialogCard.value = feed.activeCard.value;
+  dialogCard.value = feed.displayCard.value;
   dialogOpen.value = true;
 }
 
@@ -131,8 +131,10 @@ async function onSubmitCoa(payload: SimulationApi.CoaRequestParams) {
       <ElSplitter layout="vertical" class="splitter">
         <ElSplitterPanel min="120px" size="50%">
           <SituationPanel
-            :card="feed.activeCard.value"
-            :coa-state="feed.coaStateFor(feed.activeCard.value?.situation_id)"
+            :card="feed.displayCard.value"
+            :coa-state="feed.coaStateFor(feed.displayCard.value?.situation_id)"
+            :locked="feed.locked.value"
+            @lock-toggle="feed.lockToggle"
             @request-coa="onRequestCoaFromPanel"
           />
         </ElSplitterPanel>

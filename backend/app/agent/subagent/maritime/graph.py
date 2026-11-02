@@ -45,7 +45,7 @@ from app.agent.tool._shared.operators import (
     af_evaluate_threat,
     schema_from_points,
 )
-from app.agent.tool._shared.c2 import aget_scenario
+from app.c2.client import aget_scenario
 from app.agent.tracks.window import track_registry
 from app.core.config import settings
 

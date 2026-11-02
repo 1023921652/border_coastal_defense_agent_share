@@ -15,11 +15,21 @@ import {
 
 type TagType = 'danger' | 'info' | 'primary' | 'success' | 'warning';
 
+type AlertLevel = 'info' | 'orange' | 'red' | 'yellow';
+
+interface ParsedAlert {
+  level: AlertLevel;
+  text: string;
+}
+
 /**
  * 态势显示面板（单卡槽）：所有优先级新卡（含 P2）原位更新，无人工关闭。
  * P0 红色闪烁 / P1 黄色静态 / P2 蓝色静态；持续计时用绝对时间差防后台节流。
  * footer：右下角生成方案按钮（四态，done 态禁用；最新方案查看走顶部
  * 「显示处置方案」按钮）；目标行点击弹详情（快照防跳变）。
+ *
+ * 字段透传：backend assembly.assemble_and_publish 推完整 synthesis（spread），
+ * 主表格 + synthesis 综合块 + 全局告警块三区呈现全部字段，详情弹框补逐目标 alerts。
  */
 defineOptions({ name: 'SituationPanel' });
 
@@ -27,9 +37,12 @@ const props = defineProps<{
   card: null | SimulationApi.SituationCard;
   /** 当前态势卡的方案状态（四态驱动 footer 生成按钮） */
   coaState: CoaState;
+  /** 是否处于锁定态（驱动左下角锁定按钮文案与样式） */
+  locked: boolean;
 }>();
 
 const emit = defineEmits<{
+  lockToggle: [];
   requestCoa: [];
 }>();
 
@@ -48,6 +61,22 @@ const THREAT_TAG: Record<string, TagType> = {
   severe: 'danger',
 };
 
+/** 告警等级 → ElTag 类型（红 danger / 橙 warning / 黄 info / 无前缀 info） */
+const ALERT_TAG: Record<AlertLevel, TagType> = {
+  red: 'danger',
+  orange: 'warning',
+  yellow: 'info',
+  info: 'info',
+};
+
+/** 告警等级排序权重（红 > 橙 > 黄 > 无前缀），用于全局告警列表呈现 */
+const ALERT_ORDER: Record<AlertLevel, number> = {
+  red: 0,
+  orange: 1,
+  yellow: 2,
+  info: 3,
+};
+
 function iffTag(iff?: string): { label: string; type: TagType } {
   const v = (iff ?? '').trim();
   return IFF_TAG[v] ?? { label: v || '-', type: 'info' };
@@ -55,6 +84,26 @@ function iffTag(iff?: string): { label: string; type: TagType } {
 
 function threatTagType(level?: string): TagType {
   return (level && THREAT_TAG[level]) || 'info';
+}
+
+/** 解析单条告警文本：剥 【红】/【橙】/【黄】 前缀，映射等级；无前缀归 info */
+function parseAlert(raw: string): ParsedAlert {
+  const m = /^【(红|橙|黄)】\s*(.*)$/.exec(raw ?? '');
+  if (!m) return { level: 'info', text: raw ?? '' };
+  const levelMap: Record<string, AlertLevel> = {
+    红: 'red',
+    橙: 'orange',
+    黄: 'yellow',
+  };
+  return { level: levelMap[m[1]!] ?? 'info', text: m[2] ?? '' };
+}
+
+/** 全局告警按等级排序后呈现（红警优先；同级保序） */
+function sortedAlerts(alerts?: string[]): ParsedAlert[] {
+  if (!Array.isArray(alerts) || alerts.length === 0) return [];
+  return alerts
+    .map((a) => parseAlert(a))
+    .sort((a, b) => ALERT_ORDER[a.level] - ALERT_ORDER[b.level]);
 }
 
 const nowTs = ref(Date.now());
@@ -82,9 +131,59 @@ const elapsedDanger = computed(() => {
   return nowTs.value - generatedTs.value >= 60_000;
 });
 
-const timeText = computed(() => props.card?.generated_at?.slice(11, 19) || '--:--:--');
+/** 完整北京时间 YYYY-MM-DD HH:MM:SS（backend generated_at 已是 +08:00 aware ISO） */
+const fullTimeText = computed(() => formatBeijing(props.card?.generated_at));
 
-/** footer 生成按钮四态（done 禁用；none/error 点击=request-coa） */
+function formatBeijing(iso?: string): string {
+  if (!iso) return '--';
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return '--';
+  return new Date(ts).toLocaleString('zh-CN', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
+}
+
+// --- synthesis 综合块（main_attack / priority_order / asset_threats / 全局等级双显）---
+
+const synthesis = computed(() => props.card?.synthesis);
+
+const mainAttackText = computed(() => {
+  const s = synthesis.value;
+  if (!s) return '';
+  const text = s.main_attack_text?.trim();
+  if (!text) return '';
+  const bearing = s.main_attack_bearing;
+  return typeof bearing === 'number' && !Number.isNaN(bearing)
+    ? `${text}（方位 ${bearing.toFixed(0)}°）`
+    : text;
+});
+
+const priorityOrderText = computed(() => {
+  const order = synthesis.value?.priority_order;
+  if (!Array.isArray(order) || order.length === 0) return '';
+  return order.join(' → ');
+});
+
+const assetThreatsSorted = computed(() => {
+  const dict = synthesis.value?.asset_threats;
+  if (!dict || typeof dict !== 'object') return [];
+  return Object.entries(dict)
+    .filter(([, v]) => typeof v === 'number')
+    .sort((a, b) => (b[1] as number) - (a[1] as number));
+});
+
+const globalThreatCode = computed(() => synthesis.value?.global_threat_level);
+
+const globalAlerts = computed(() => sortedAlerts(synthesis.value?.alerts));
+
+// --- footer 生成按钮四态（done 禁用；none/error 点击=request-coa） ---
 const genBtn = computed(() => {
   switch (props.coaState) {
     case 'done': {
@@ -119,6 +218,7 @@ function inspect(t: SimulationApi.CardTarget) {
   detailTarget.value = {
     ...t,
     position: t.position ? { ...t.position } : undefined,
+    alerts: Array.isArray(t.alerts) ? [...t.alerts] : undefined,
   };
 }
 
@@ -165,6 +265,22 @@ const lonlatText = computed(() => {
   if (typeof p?.lon !== 'number' || typeof p.lat !== 'number') return '-';
   return `${p.lon.toFixed(6)}, ${p.lat.toFixed(6)}`;
 });
+
+const detailAlerts = computed(() => sortedAlerts(detailTarget.value?.alerts));
+
+/** 目标表「告警」列首条告警 tooltip（hover 提示） */
+function firstAlertText(t: SimulationApi.CardTarget): string {
+  const list = sortedAlerts(t.alerts);
+  return list.length === 0 ? '' : `【${list[0]!.level}】${list[0]!.text}`;
+}
+
+/** 目标位置紧凑显示（x,y km；缺失显 '-'） */
+function posText(p?: SimulationApi.TargetPosition): string {
+  if (typeof p?.x !== 'number' && typeof p?.y !== 'number') return '-';
+  const x = typeof p.x === 'number' ? p.x.toFixed(1) : '?';
+  const y = typeof p.y === 'number' ? p.y.toFixed(1) : '?';
+  return `${x},${y}`;
+}
 </script>
 
 <template>
@@ -179,9 +295,9 @@ const lonlatText = computed(() => {
         <span
           class="elapsed"
           :class="{ danger: elapsedDanger }"
-          :title="`生成于 ${ timeText}`"
+          :title="`生成于 ${fullTimeText}`"
         >
-          持续 {{ elapsedText }}
+          据推送过去 {{ elapsedText }}
         </span>
       </template>
     </div>
@@ -191,16 +307,69 @@ const lonlatText = computed(() => {
         <div class="headline" :title="card.headline">{{ card.headline }}</div>
         <div class="meta">
           <span class="mono">态势 #{{ card.situation_id }}</span>
-          <span class="mono">{{ timeText }}</span>
+          <span class="mono" :title="card.generated_at">{{ fullTimeText }}</span>
           <span
-            v-if="card.synthesis?.global_level_label"
+            v-if="synthesis?.global_level_label"
             class="level"
           >
-            {{ card.synthesis.global_level_label }}
+            {{ synthesis.global_level_label }}
           </span>
         </div>
       </div>
       <div class="reason">{{ card.reason }}</div>
+
+      <!-- synthesis 综合块：主攻方向 / 处置优先级 / 要地威胁 / 全局等级双显 -->
+      <div v-if="synthesis" class="synth-block">
+        <div v-if="mainAttackText" class="synth-row">
+          <span class="synth-label">主攻方向</span>
+          <span class="synth-val">{{ mainAttackText }}</span>
+        </div>
+        <div v-if="priorityOrderText" class="synth-row">
+          <span class="synth-label">处置优先级</span>
+          <span class="synth-val mono">{{ priorityOrderText }}</span>
+        </div>
+        <div v-if="assetThreatsSorted.length" class="synth-row">
+          <span class="synth-label">要地威胁</span>
+          <span class="synth-val asset-list">
+            <ElTag
+              v-for="[name, idx] in assetThreatsSorted"
+              :key="name"
+              size="small"
+              :type="idx >= 0.75 ? 'danger' : idx >= 0.6 ? 'warning' : 'success'"
+              disable-transitions
+            >
+              {{ name }} {{ (idx as number).toFixed(2) }}
+            </ElTag>
+          </span>
+        </div>
+        <div v-if="globalThreatCode" class="synth-row">
+          <span class="synth-label">全局等级</span>
+          <span class="synth-val">
+            {{ synthesis.global_level_label || '-' }}
+            <span class="code-suffix">{{ globalThreatCode }}</span>
+          </span>
+        </div>
+      </div>
+
+      <!-- 全局告警块：synthesis.alerts 按等级排序，红优先 -->
+      <div v-if="globalAlerts.length" class="alert-block">
+        <div class="alert-head">
+          <span class="alert-title">全局告警</span>
+          <span class="alert-count">{{ globalAlerts.length }}</span>
+        </div>
+        <div class="alert-list">
+          <ElTag
+            v-for="(a, i) in globalAlerts"
+            :key="i"
+            size="small"
+            :type="ALERT_TAG[a.level]"
+            disable-transitions
+            class="alert-item"
+          >
+            {{ a.text || a.level }}
+          </ElTag>
+        </div>
+      </div>
 
       <table v-if="card.targets?.length" class="tgt-table">
         <thead>
@@ -210,6 +379,9 @@ const lonlatText = computed(() => {
             <th>意图</th>
             <th>威胁</th>
             <th>航速</th>
+            <th>位置</th>
+            <th>告警</th>
+            <th>状态</th>
           </tr>
         </thead>
         <tbody>
@@ -232,7 +404,15 @@ const lonlatText = computed(() => {
                 {{ iffTag(t.iff).label }}
               </ElTag>
             </td>
-            <td>{{ t.intent_label || '-' }}</td>
+            <td>
+              {{ t.intent_label || '-' }}
+              <span
+                v-if="typeof t.intent_confidence === 'number'"
+                class="conf"
+              >
+                ({{ Math.round(t.intent_confidence * 100) }}%)
+              </span>
+            </td>
             <td>
               <ElTag
                 size="small"
@@ -241,13 +421,48 @@ const lonlatText = computed(() => {
               >
                 {{ t.threat_level_label || t.threat_level || '-' }}
               </ElTag>
+              <span
+                v-if="typeof t.threat_index === 'number'"
+                class="conf"
+              >
+                {{ t.threat_index.toFixed(2) }}
+              </span>
             </td>
             <td class="mono">{{ speedKn(t.position) }}</td>
+            <td class="mono">{{ posText(t.position) }}</td>
+            <td>
+              <span
+                v-if="t.alerts?.length"
+                class="alert-badge danger"
+                :title="firstAlertText(t)"
+              >
+                {{ t.alerts.length }}
+              </span>
+              <span v-else class="muted">—</span>
+            </td>
+            <td>
+              <ElTag
+                size="small"
+                :type="t.status === 'failed' ? 'danger' : 'success'"
+                disable-transitions
+              >
+                {{ t.status === 'failed' ? '降级' : '正常' }}
+              </ElTag>
+            </td>
           </tr>
         </tbody>
       </table>
       <div v-if="card.degraded_targets?.length" class="degraded">
-        数据降级目标 {{ card.degraded_targets.length }} 个，结论可靠性受限
+        数据降级目标：
+        <span
+          v-for="(id, i) in card.degraded_targets"
+          :key="id"
+          class="degraded-id mono"
+          >{{ id }}<template v-if="i < card.degraded_targets!.length - 1"
+            >、</template
+          ></span
+        >
+        （结论可靠性受限）
       </div>
     </div>
 
@@ -256,6 +471,15 @@ const lonlatText = computed(() => {
     </div>
 
     <div v-if="card" class="panel-foot">
+      <ElButton
+        size="small"
+        :type="locked ? 'warning' : 'default'"
+        :plain="!locked"
+        :disabled="!card"
+        @click="emit('lockToggle')"
+      >
+        {{ locked ? '态势已锁定' : '锁定态势' }}
+      </ElButton>
       <ElButton
         size="small"
         :type="genBtn.type"
@@ -315,6 +539,24 @@ const lonlatText = computed(() => {
           <span :class="{ failed: detailTarget.status === 'failed' }">
             {{ detailTarget.status === 'failed' ? '降级（failed）' : '正常' }}
           </span>
+        </ElDescriptionsItem>
+        <ElDescriptionsItem
+          v-if="detailAlerts.length"
+          label="目标告警"
+          :span="2"
+        >
+          <div class="alert-list detail">
+            <ElTag
+              v-for="(a, i) in detailAlerts"
+              :key="i"
+              size="small"
+              :type="ALERT_TAG[a.level]"
+              disable-transitions
+              class="alert-item"
+            >
+              {{ a.text || a.level }}
+            </ElTag>
+          </div>
         </ElDescriptionsItem>
       </ElDescriptions>
     </template>
@@ -427,6 +669,97 @@ const lonlatText = computed(() => {
   color: var(--el-text-color-primary);
 }
 
+/* synthesis 综合块 */
+.synth-block {
+  margin-top: 8px;
+  padding: 6px 8px;
+  background: var(--el-fill-color-light);
+  border-radius: 4px;
+}
+
+.synth-row {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+.synth-label {
+  flex: none;
+  width: 64px;
+  color: var(--el-text-color-secondary);
+}
+
+.synth-val {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--el-text-color-primary);
+  word-break: break-all;
+}
+
+.synth-val .code-suffix {
+  margin-left: 4px;
+  font-size: 11px;
+  color: var(--el-text-color-secondary);
+}
+
+.asset-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+/* 全局告警块 */
+.alert-block {
+  margin-top: 8px;
+  padding: 6px 8px;
+  border: 1px solid
+    color-mix(in srgb, var(--el-color-danger) 30%, transparent);
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--el-color-danger) 5%, transparent);
+}
+
+.alert-head {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin-bottom: 4px;
+  font-size: 12px;
+  color: var(--el-color-danger);
+}
+
+.alert-title {
+  font-weight: 700;
+  letter-spacing: 1px;
+}
+
+.alert-count {
+  padding: 0 6px;
+  font-size: 11px;
+  font-weight: 700;
+  color: #fff;
+  background: var(--el-color-danger);
+  border-radius: 8px;
+}
+
+.alert-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.alert-list.detail {
+  flex-direction: column;
+}
+
+.alert-item {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .tgt-table {
   width: 100%;
   margin-top: 8px;
@@ -457,6 +790,29 @@ const lonlatText = computed(() => {
   background: color-mix(in srgb, var(--el-color-primary) 8%, transparent);
 }
 
+.conf {
+  margin-left: 2px;
+  font-size: 11px;
+  color: var(--el-text-color-secondary);
+}
+
+.alert-badge {
+  display: inline-block;
+  min-width: 16px;
+  padding: 0 5px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 16px;
+  color: #fff;
+  text-align: center;
+  background: var(--el-color-danger);
+  border-radius: 8px;
+}
+
+.muted {
+  color: var(--el-text-color-secondary);
+}
+
 .mono {
   font-family: 'Consolas', monospace;
 }
@@ -467,10 +823,16 @@ const lonlatText = computed(() => {
   color: var(--el-color-warning);
 }
 
+.degraded-id {
+  margin: 0 1px;
+  color: var(--el-color-danger);
+}
+
 .panel-foot {
   display: flex;
   justify-content: flex-end;
   align-items: center;
+  gap: 8px;
   flex: none;
   padding: 8px 12px;
   background: var(--el-fill-color-light);

@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 
-from app.agent.tool._shared import c2
+from app.c2 import client as c2
 from app.core.time import now_bj_aware
 from app.situation.repository import new_situation_id, save_card
 
@@ -58,6 +58,7 @@ def build_matrix(
             or intent_res.get("features_summary")
             or {}
         )
+        # 威胁评估、意图研判都成功才返回ok
         status = (
             "failed"
             if threat_res.get("status") == "failed" or intent_res.get("status") == "failed"
@@ -126,6 +127,7 @@ def build_card_targets(
             },
             "domain": m.get("domain", "surface"),
             "status": m.get("status", "ok"),
+            "alerts": s.get("alerts") or [],
         })
     return items
 
@@ -236,13 +238,11 @@ async def assemble_and_publish(
         "headline": headline,
         "generated_at": now_bj_aware().isoformat(),
         "targets": card_targets,
-        "synthesis": {
-            "global_threat_level": synthesis.get("global_threat_level", "low"),
-            "global_level_label": synthesis.get("global_level_label", "低"),
-            "text": synth_text,
-            "main_attack_text": synthesis.get("main_attack_text", ""),
-            "priority_order": synthesis.get("priority_order", []),
-        },
+        # 透传完整 synthesis（main_attack_bearing/asset_threats/alerts 等全部字段）；
+        # text 由 agent_result.synthesis_text 或 main_attack_text 兜底覆盖。
+        # synthesis 恒为 plain dict（af_assess_situation / fallback_synthesis 均返 dict），
+        # spread 安全；空 dict 时仅 text 字段。
+        "synthesis": {**synthesis, "text": synth_text},
     }
     if degraded:
         card["degraded_targets"] = degraded

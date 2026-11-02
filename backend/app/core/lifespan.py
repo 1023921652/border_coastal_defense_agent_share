@@ -780,7 +780,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     # 关闭指控平台 C2 接口 httpx.AsyncClient
     try:
-        from app.agent.tool._shared.c2 import close_c2_client
+        from app.c2.client import close_c2_client
         await close_c2_client()
         logger.info("c2 httpx client closed")
     except Exception:

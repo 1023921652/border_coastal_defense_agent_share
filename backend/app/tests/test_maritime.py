@@ -16,7 +16,7 @@ from app.agent.subagent.maritime.classify import (
     classify_priority,
 )
 from app.agent.subagent.maritime.state import merge_dicts
-from app.agent.tool._shared import c2 as c2_mod
+from app.c2 import client as c2_mod
 from app.agent.tool._shared.exceptions import OperatorError
 
 pytestmark = pytest.mark.no_db_reset
@@ -206,7 +206,8 @@ class TestMaritimeGraph:
                 "target_summaries": [
                     {"tid": s["id"], "name": "不明导弹快艇", "type": "missile_boat",
                      "type_label": "导弹快艇", "iff": "hostile" if s["id"] == "T-0" else "unknown",
-                     "features_summary": {"position": [1.0, 2.0], "speed": 20.0, "heading": 300.0}}
+                     "features_summary": {"position": [1.0, 2.0], "speed": 20.0, "heading": 300.0},
+                     "alerts": [f"【红】{s['id']} 越入核心禁区"]}
                     for s in schemas
                 ],
             }
@@ -327,6 +328,13 @@ class TestMaritimeGraph:
         assert card["targets"][0]["tid"] == "T-0"
         assert card["targets"][0]["threat_index"] == 0.82
         assert card["targets"][0]["threat_level"] == "severe"
+        # synthesis 全字段透传（main_attack_bearing / asset_threats / 全局 alerts）
+        assert card["synthesis"]["main_attack_bearing"] == 90.0
+        assert card["synthesis"]["asset_threats"] == {"指挥中心": 0.82}
+        assert card["synthesis"]["alerts"] == ["【红】T-0 敌性目标抵近指挥中心"]
+        # 每目标 alerts 字段透传（build_card_targets 新增）
+        assert isinstance(card["targets"][0]["alerts"], list)
+        assert card["targets"][0]["alerts"][0].startswith("【红】T-0")
         # 回写主控当前禁用（graph.py writeback 调用注释中），断言其未发生
         assert obs["writebacks"] == []
         await reg.clear()

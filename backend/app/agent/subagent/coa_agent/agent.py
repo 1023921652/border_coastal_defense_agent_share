@@ -170,5 +170,6 @@ async def invoke_coa_agent(situation_md: str) -> str:
     text = _last_ai_text(final).strip()
     if not text:
         raise CoaAgentError("invoke returned empty answer")
+    # thread 记忆滑窗：按完整轮删最老消息
     await _prune_memory(agent)
     return text

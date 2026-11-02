@@ -19,7 +19,7 @@ import logging
 
 from app.agent.subagent.coa_agent.agent import invoke_coa_agent
 from app.agent.subagent.coa_agent.exceptions import CoaAgentError
-from app.agent.tool._shared import c2
+from app.c2 import client as c2
 from app.situation.repository import get_card_by_uuid, update_coa
 
 logger = logging.getLogger(__name__)

@@ -53,7 +53,7 @@ logger = logging.getLogger(__name__)
 MARITIME_AGENT_THREAD_ID = "maritime-auto"
 
 # 矩阵摘要最多列出的目标数（防 N 大撑爆 prompt / 回写消息）
-_MATRIX_MAX_LINES = 50
+_MATRIX_MAX_LINES = 200
 
 
 class AnalysisCardText(BaseModel):
@@ -361,7 +361,7 @@ async def ainvoke_maritime_agent(matrix: dict, synthesis: dict) -> dict | None:
         logger.warning("[maritime-agent] 输出未过 AnalysisCardText 校验，降级（模板兜底+规则分级）")
         return None
     parsed = {
-        "headline": sr.headline.strip()[:200],
+        "headline": sr.headline.strip()[:500],
         "synthesis_text": sr.synthesis_text.strip(),
         "priority": sr.priority,
         "reason": sr.reason.strip(),

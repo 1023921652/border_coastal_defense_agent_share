@@ -29,6 +29,51 @@ export const useAuthStore = defineStore('auth', () => {
   const loginLoading = ref(false);
 
   /**
+   * 应用 token 并加载用户信息/权限码、跳首页、弹成功通知——
+   * 第二步登录 / bootstrap 共用此路径（拿到 token 后的后续流程一致）。
+   */
+  async function applySession(
+    accessToken: string,
+    refreshToken: string,
+    onSuccess?: () => Promise<void> | void,
+  ): Promise<UserInfo | null> {
+    let userInfo: null | UserInfo = null;
+    if (!accessToken) return userInfo;
+
+    // accessToken 内存态；refresh 持久化（旋转刷新）
+    accessStore.setAccessToken(accessToken);
+    setRefreshToken(refreshToken);
+
+    // 获取用户信息并存储到 accessStore 中
+    const [fetchUserInfoResult, accessCodes] = await Promise.all([
+      fetchUserInfo(),
+      getAccessCodesApi(),
+    ]);
+    userInfo = fetchUserInfoResult;
+    userStore.setUserInfo(userInfo);
+    accessStore.setAccessCodes(accessCodes);
+
+    if (accessStore.loginExpired) {
+      accessStore.setLoginExpired(false);
+    } else {
+      onSuccess
+        ? await onSuccess?.()
+        : await router.push(
+            userInfo.homePath || preferences.app.defaultHomePath,
+          );
+    }
+
+    if (userInfo?.realName) {
+      ElNotification({
+        message: `${$t('authentication.loginSuccessDesc')}:${userInfo?.realName}`,
+        title: $t('authentication.loginSuccess'),
+        type: 'success',
+      });
+    }
+    return userInfo;
+  }
+
+  /**
    * 异步处理登录操作（第二步企业登录，签发 token）
    * @param params 企业登录表单数据
    */
@@ -36,54 +81,34 @@ export const useAuthStore = defineStore('auth', () => {
     params: AuthApi.EnterpriseLoginParams,
     onSuccess?: () => Promise<void> | void,
   ) {
-    // 异步处理用户登录操作并获取 accessToken
     let userInfo: null | UserInfo = null;
     try {
       loginLoading.value = true;
       const { accessToken, refreshToken } = await loginApi(params);
-
-      // 如果成功获取到 accessToken
-      if (accessToken) {
-        // 将 accessToken 存储到 accessStore 中；refresh 持久化（旋转刷新）
-        accessStore.setAccessToken(accessToken);
-        setRefreshToken(refreshToken);
-
-        // 获取用户信息并存储到 accessStore 中
-        const [fetchUserInfoResult, accessCodes] = await Promise.all([
-          fetchUserInfo(),
-          getAccessCodesApi(),
-        ]);
-
-        userInfo = fetchUserInfoResult;
-
-        userStore.setUserInfo(userInfo);
-        accessStore.setAccessCodes(accessCodes);
-
-        if (accessStore.loginExpired) {
-          accessStore.setLoginExpired(false);
-        } else {
-          onSuccess
-            ? await onSuccess?.()
-            : await router.push(
-                userInfo.homePath || preferences.app.defaultHomePath,
-              );
-        }
-
-        if (userInfo?.realName) {
-          ElNotification({
-            message: `${$t('authentication.loginSuccessDesc')}:${userInfo?.realName}`,
-            title: $t('authentication.loginSuccess'),
-            type: 'success',
-          });
-        }
-      }
+      userInfo = await applySession(accessToken, refreshToken, onSuccess);
     } finally {
       loginLoading.value = false;
     }
+    return { userInfo };
+  }
 
-    return {
-      userInfo,
-    };
+  /**
+   * 一键 bootstrap 直登：bootstrap 已返完整 token，跳过第二步 loginApi，
+   * 直接走 applySession 后续链路（fetchUserInfo + setAccessCodes + 跳首页）。
+   * 失败由调用方 catch（全局响应拦截器统一弹错）。
+   */
+  async function applyBootstrapResult(params: {
+    accessToken: string;
+    refreshToken: string;
+  }) {
+    let userInfo: null | UserInfo = null;
+    try {
+      loginLoading.value = true;
+      userInfo = await applySession(params.accessToken, params.refreshToken);
+    } finally {
+      loginLoading.value = false;
+    }
+    return { userInfo };
   }
 
   async function logout(redirect: boolean = true) {
@@ -119,6 +144,7 @@ export const useAuthStore = defineStore('auth', () => {
 
   return {
     $reset,
+    applyBootstrapResult,
     authLogin,
     fetchUserInfo,
     loginLoading,

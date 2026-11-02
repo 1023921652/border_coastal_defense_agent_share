@@ -1,9 +1,8 @@
-"""指控平台（C2）接口客户端（httpx，永久 agent 侧资产）。
+"""指控平台（C2）接口客户端（httpx，永久资产，与 ``app.c2.knowledge`` 同包）。
 
 当前指向本服务模拟的指控平台（app/simulation，base_url=c2_base_url）；
 未来真实指控系统按同一 HTTP 契约对接时只改 c2_base_url，本模块与全部
-调用点不动。app/simulation 整体删除时同步移除 aget_* 的本地 knowledge
-回退分支（模拟期专属，见各函数注释）。
+调用点不动。
 
 四个接口（系统间接口免鉴权，须部署层网络隔离）：
 - POST /api/v3/simulation/card        态势卡推送（maritime 研判链每轮）
@@ -13,11 +12,16 @@
 
 推送零重试：服务端 append_frame 非幂等（重复帧会重复入 events 环形缓冲），
 read-timeout 后宁丢一帧——态势卡下一拍（默认 30s）自然重推，方案结果的
-真相源是 MySQL 回填。拉取带进程级缓存（成功 GET 后缓存，无 TTL，版本
-变更随进程重启刷新）；拉取失败/未缓存回退本地 knowledge 真相源——服务端
-与本客户端同进程数据必然一致，调用方语义不变（aget_* 永不抛）。
-"""
+真相源是 MySQL 回填。
 
+拉取语义：
+- scenario 进程级缓存（成功后常驻，重启刷新；想定相对静态，高频调用每轮
+  N 目标并发拉，缓存防放大）；
+- knowledge **实时拉取（无缓存，每次 GET 最新装备弹药量等）**——防御知识库
+  数据需实时反映最新配置；
+- 两者失败均回退 ``app.c2.knowledge`` 本地兜底（真实指控故障时降级数据源），
+  永不抛：调用方（@tool / graph 节点）只 catch OperatorError/CoaAgentError。
+"""
 from __future__ import annotations
 
 import asyncio
@@ -29,15 +33,15 @@ from typing import Optional
 import httpx
 
 from app.core.config import settings
+from app.c2.knowledge import get_knowledge, get_scenario
 
 logger = logging.getLogger(__name__)
 
 _client: Optional[httpx.AsyncClient] = None
 _client_lock = asyncio.Lock()
 
-# GET 拉取缓存（None=未拉取/上次失败；成功后常驻，重启刷新）
+# scenario GET 拉取缓存（None=未拉取/上次失败；成功后常驻，重启刷新）
 _scenario_cache: Optional[dict] = None
-_knowledge_cache: Optional[dict] = None
 
 
 async def get_c2_client() -> httpx.AsyncClient:
@@ -110,7 +114,10 @@ async def push_coa_result(envelope: dict) -> bool:
 
 
 async def aget_scenario() -> dict:
-    """海防想定上下文：GET 拉取（成功缓存）→ 失败/未缓存回退本地真相源。"""
+    """海防想定上下文：GET 拉取（成功缓存）→ 失败/未缓存回退本地兜底。
+
+    想定相对静态、调用频率高（每轮 N 目标并发拉），故保留进程级缓存防放大；
+    knowledge 走实时拉取（见 aget_knowledge）。"""
     global _scenario_cache
     if _scenario_cache is None:
         try:
@@ -118,24 +125,22 @@ async def aget_scenario() -> dict:
             resp = await client.get("/api/v3/simulation/scenario")
             resp.raise_for_status()
             _scenario_cache = resp.json()["data"]
-        except Exception:  # noqa: BLE001 —— 永不抛：调用方（graph 节点/@tool）只 catch OperatorError
-            logger.warning("[c2] 想定拉取失败，回退本地真相源", exc_info=True)
+        except Exception:  # noqa: BLE001 —— 永不抛：调用方只 catch OperatorError
+            logger.warning("[c2] 想定拉取失败，回退本地兜底", exc_info=True)
     if _scenario_cache is not None:
         return copy.deepcopy(_scenario_cache)
-
+    # cache 仍 None（首次拉取失败）：回退本地兜底（同进程数据必然一致）
+    return get_scenario()
 
 
 async def aget_knowledge() -> dict:
-    """防御知识库：语义同 aget_scenario（GET 缓存 → 本地回退，永不抛）。"""
-    global _knowledge_cache
-    if _knowledge_cache is None:
-        try:
-            client = await get_c2_client()
-            resp = await client.get("/api/v3/simulation/knowledge")
-            resp.raise_for_status()
-            _knowledge_cache = resp.json()["data"]
-        except Exception:  # noqa: BLE001
-            logger.warning("[c2] 知识库拉取失败，回退本地真相源", exc_info=True)
-    if _knowledge_cache is not None:
-        return copy.deepcopy(_knowledge_cache)
-
+    """防御知识库：实时 GET 拉取（无缓存，确保装备弹药量等最新数据）。
+    失败回退 app.c2.knowledge 本地兜底（永不抛）。"""
+    try:
+        client = await get_c2_client()
+        resp = await client.get("/api/v3/simulation/knowledge")
+        resp.raise_for_status()
+        return resp.json()["data"]
+    except Exception:  # noqa: BLE001 —— 永不抛：调用方（@tool/graph 节点）只 catch OperatorError
+        logger.warning("[c2] 知识库拉取失败，回退本地兜底", exc_info=True)
+        return get_knowledge()

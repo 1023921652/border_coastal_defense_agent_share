@@ -17,7 +17,7 @@ from app.agent.subagent.coa_agent import tools as tools_mod
 from app.agent.subagent.coa_agent.agent import reset_coa_agent
 from app.agent.subagent.coa_agent.exceptions import CoaAgentError
 from app.agent.subagent.coa_agent.prompts import COA_AGENT_SYSTEM_PROMPT
-from app.agent.tool._shared import c2 as c2_mod
+from app.c2 import client as c2_mod
 
 pytestmark = pytest.mark.no_db_reset
 

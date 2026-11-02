@@ -1,4 +1,8 @@
-"""海防想定与防御知识库真相源（backend 单一真相源，本地直读 + GET 分发）。
+"""海防想定与防御知识库本地兜底数据（``app/c2`` 永久资产，不随 ``app/simulation`` 删除）。
+
+模拟期经 ``GET /api/v3/simulation/scenario|knowledge`` 分发给 ``app.c2.client``
+拉取层；真实指控系统上线后 ``c2_base_url`` 改向真实系统，本模块转为指控系统
+故障时的降级数据源（``aget_*`` 失败回退）。坐标/数据模式/历史说明段保留。
 
 坐标系：以指挥所 (lon 121.62, lat 31.20) 为原点的局部笛卡尔平面，
 x 向东、y 向北，单位 km；速度 m/s。经纬度仅前端展示层使用，算子侧一律
@@ -10,10 +14,11 @@ x 向东、y 向北，单位 km；速度 m/s。经纬度仅前端展示层使用
 - 文件模式：SIMULATION_SCENARIO_FILE / SIMULATION_KNOWLEDGE_FILE 非空时
   启动期加载 YAML/JSON 文件，pydantic 校验失败 RuntimeError 拒绝启动
   （fail-fast，防带病上线）；成功打 INFO（版本 + 路径）。
+  （配置项历史命名，由本模块消费；改名涉及 .env 迁移，保留。）
 
 历史：真相源原在 operator（GET /v1/operators/scenario|knowledge 分发，backend
-经 HTTP 拉取层消费）；现随两接口迁入 backend，拉取层（TTL 缓存/单飞/降级
-常量）已删除——修改想定/知识库只改本模块或数据文件。
+经 HTTP 拉取层消费）；后迁入 backend ``app/simulation/knowledge.py``；现随 c2
+接口层永久化迁入本包——``app/simulation`` 整体下线时本模块保留。
 
 消费契约：算子（operator plan_generation）仍收 scenario/knowledge 参数——
 无状态设计不变，数据由调用方（graph / coa 工具）从本模块取后传入。

@@ -1,8 +1,9 @@
-"""想定/知识库真相源（app/simulation/knowledge.py + GET 分发端点）测试——纯内存。
+"""想定/知识库真相源（app/c2/knowledge.py + GET 分发端点）测试——纯内存。
 
 覆盖：
 - 端点契约：免鉴权（无 token 200）、{version, data} 信封、data 等于真相源
-- c2 客户端：GET 成功缓存命中、GET 失败回退本地真相源（永不抛）
+- c2 客户端：scenario GET 缓存命中 / knowledge 实时拉取（无缓存每次 GET）、
+  GET 失败回退 app.c2.knowledge 本地兜底（永不抛）
 - getter 深拷贝隔离：污染返回值不影响真相源与后续调用
 - 常量模式：内置 DEFAULT_* 通过契约模型校验（漂移在 import 期即暴露）
 - 文件模式 fail-fast：文件缺失 / 坏 JSON / 校验失败 → import 期 RuntimeError；
@@ -15,7 +16,7 @@ import importlib
 import pytest
 import yaml
 
-from app.simulation import knowledge
+from app.c2 import knowledge
 
 pytestmark = pytest.mark.no_db_reset
 
@@ -62,8 +63,8 @@ class _FakeC2Client:
 
 
 async def test_c2_aget_success_caches(monkeypatch):
-    """GET 成功后缓存：二次调用不再发请求，且返回深拷贝。"""
-    from app.agent.tool._shared import c2
+    """scenario GET 成功后缓存：二次调用不再发请求，且返回深拷贝。"""
+    from app.c2 import client as c2
 
     fake = _FakeC2Client()
 
@@ -81,15 +82,34 @@ async def test_c2_aget_success_caches(monkeypatch):
     assert (await c2.aget_scenario())["name"] == "来自指控平台的想定"  # 深拷贝
 
 
+async def test_c2_aget_knowledge_no_cache_realtime(monkeypatch):
+    """knowledge 实时拉取（无缓存）：每次 GET 都发请求，返回值修改不影响下次。"""
+    from app.c2 import client as c2
+
+    fake = _FakeC2Client()
+
+    async def _fake_client() -> _FakeC2Client:
+        return fake
+
+    monkeypatch.setattr(c2, "get_c2_client", _fake_client)
+
+    d1 = await c2.aget_knowledge()
+    d2 = await c2.aget_knowledge()
+    assert d1 == {"name": "来自指控平台的想定"}
+    assert d2 == {"name": "来自指控平台的想定"}
+    assert fake.get_calls == 2  # 无缓存，每次都发 GET
+    d1["name"] = "污染"
+    assert (await c2.aget_knowledge())["name"] == "来自指控平台的想定"
+
+
 async def test_c2_aget_failure_falls_back_local(monkeypatch):
-    """GET 失败回退本地真相源（模拟期语义：永不抛，数据一致）。"""
-    from app.agent.tool._shared import c2
+    """GET 失败回退 app.c2.knowledge 本地兜底（永不抛，数据一致）。"""
+    from app.c2 import client as c2
 
     async def _boom():
         raise RuntimeError("no http in tests")
 
     monkeypatch.setattr(c2, "_scenario_cache", None)
-    monkeypatch.setattr(c2, "_knowledge_cache", None)
     monkeypatch.setattr(c2, "get_c2_client", _boom)
 
     assert await c2.aget_scenario() == knowledge.get_scenario()

@@ -75,6 +75,26 @@ export namespace AuthApi {
     scopes: string[];
     token_type: string;
   }
+
+  /** bootstrap 一步建账 + 企业 + owner（dev / 首次部署用，生产环境 backend 关闭端点） */
+  export interface BootstrapParams {
+    email: string;
+    enterprise_name: string;
+    enterprise_slug: string;
+    password: string;
+    phone?: string;
+    username: string;
+  }
+
+  /** bootstrap 返回同 TokenOut（与 EnterpriseLoginResult 同形状，可直接复用 applySession 链路） */
+  export interface BootstrapResult {
+    access_token: string;
+    expires_in: number;
+    refresh_token: string;
+    roles: string[];
+    scopes: string[];
+    token_type: string;
+  }
 }
 
 /** baseRequestClient 无响应拦截器，post 泛型须按原始响应形状声明 */
@@ -138,4 +158,9 @@ export async function logoutApi(refreshToken?: null | string) {
 /** 按钮级权限码：本期无，后续可由 scopes 派生 */
 export async function getAccessCodesApi() {
   return [];
+}
+
+/** 一键 bootstrap：注册账号 + 创建企业 + 签发 token，一步完成（dev / 首次部署） */
+export async function bootstrapApi(data: AuthApi.BootstrapParams) {
+  return requestClient.post<AuthApi.BootstrapResult>('/auth/bootstrap', data);
 }
