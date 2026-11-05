@@ -78,6 +78,19 @@ def _should_retry(exc: Exception, status: Optional[int]) -> bool:
     return False
 
 
+def _error_detail(resp: httpx.Response) -> str:
+    """解析 operator 统一错误体 {"error":{code,message}}；非该结构回退原文截断。"""
+    try:
+        body = resp.json()
+        err = body.get("error") or {}
+        if isinstance(err, dict) and err.get("code"):
+            op = err.get("operator")
+            return f"[{err['code']}] {err.get('message', '')}" + (f" (operator={op})" if op else "")
+    except ValueError:
+        pass
+    return resp.text[:300]
+
+
 async def _acall(endpoint: str, payload: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """统一调用：网络错/5xx/429 重试（指数退避）→ 状态码映射 → JSON 解析 → 运维通知。
 
@@ -123,7 +136,7 @@ async def _acall(endpoint: str, payload: Optional[dict[str, Any]] = None) -> dic
 
         if resp.status_code >= 400:
             last_exc = OperatorHTTPError(
-                f"http {resp.status_code} {endpoint}: {resp.text[:300]}",
+                f"http {resp.status_code} {endpoint}: {_error_detail(resp)}",
                 status_code=resp.status_code,
             )
             if attempt + 1 < max_attempts and _should_retry(None, resp.status_code):
@@ -157,12 +170,16 @@ async def _acall(endpoint: str, payload: Optional[dict[str, Any]] = None) -> dic
 def schema_from_points(target_id: str, points: list[dict]) -> Optional[dict]:
     """时间窗增量点列 → operator TargetSchema dict（track ≥2 点才可组）。
 
-    name/type/iff/rcs 取最新增量点；track 点 = {t, x, y, alt, speed}。
+    name/type/iff/rcs 取最新增量点；单位换算（upstream → 2026-11 规范 v2 契约）：
+    - speed m/s → km/s（÷1000）
+    - alt m → km（÷1000；水面目标恒 0 无影响）
+    - t 相对化：timestamp − 首点 timestamp（算子只消费差值，避免绝对秒大数精度损失）
     点数不足（刚出现/窗口过期）返回 None，调用方跳过该目标。
     """
     if len(points) < 2:
         return None
     last = points[-1]
+    t0 = points[0]["timestamp"]
     return {
         "id": target_id,
         "name": last["name"],
@@ -171,11 +188,11 @@ def schema_from_points(target_id: str, points: list[dict]) -> Optional[dict]:
         "rcs": last["rcs"],
         "track": [
             {
-                "t": p["timestamp"],
+                "t": p["timestamp"] - t0,
                 "x": p["position"]["x"],
                 "y": p["position"]["y"],
-                "alt": p["position"]["alt"],
-                "speed": p["motion"]["speed"],
+                "alt": p["position"]["alt"] / 1000.0,
+                "speed": p["motion"]["speed"] / 1000.0,
             }
             for p in points
         ],
@@ -191,20 +208,20 @@ async def build_target_schema(target_id: str) -> Optional[dict]:
 
 
 async def af_assess_intent(target: dict, scenario: dict) -> dict:
-    """意图研判算子（D-S 证据融合）。"""
+    """意图研判算子（E1~E6 BPA + D-S 融合 + BetP）。"""
     return await _acall(
-        "/v1/operators/assess-intent", {"target": target, "scenario": scenario}
+        "/api/v1/operators/assess_intent", {"target": target, "scenario": scenario}
     )
 
 
 async def af_evaluate_threat(
     target: dict, scenario: dict, intent_result: Optional[dict] = None
 ) -> dict:
-    """威胁评估算子（C1-C4 准则）。intent_result 传入可免除内部重算。"""
+    """威胁评估算子（AHP + 模糊综合评判）。intent_result 传入可免除内部重算。"""
     payload: dict[str, Any] = {"target": target, "scenario": scenario}
     if intent_result is not None:
         payload["intent_result"] = intent_result
-    return await _acall("/v1/operators/evaluate-threat", payload)
+    return await _acall("/api/v1/operators/evaluate_threat", payload)
 
 
 async def af_assess_situation(
@@ -219,7 +236,7 @@ async def af_assess_situation(
         payload["intent_results"] = intent_results
     if threat_results is not None:
         payload["threat_results"] = threat_results
-    return await _acall("/v1/operators/assess-situation", payload)
+    return await _acall("/api/v1/operators/assess_situation", payload)
 
 
 async def af_plan_generation(
@@ -229,7 +246,10 @@ async def af_plan_generation(
     intent_results: Optional[dict[str, dict]] = None,
     threat_results: Optional[dict[str, dict]] = None,
 ) -> dict:
-    """防御筹划算子（知识图谱梯次方案）。knowledge 由 backend 定义传入。"""
+    """防御方案生成算子（包线时序 + 软硬杀伤分层梯次）。knowledge 由 backend 定义传入。
+
+    函数名保留 plan_generation（backend 内部命名/调用点稳定）；远端端点已是
+    generate_defense_plan（2026-11 规范 v2）。"""
     payload: dict[str, Any] = {
         "targets": targets,
         "scenario": scenario,
@@ -239,5 +259,5 @@ async def af_plan_generation(
         payload["intent_results"] = intent_results
     if threat_results is not None:
         payload["threat_results"] = threat_results
-    return await _acall("/v1/operators/plan-generation", payload)
+    return await _acall("/api/v1/operators/generate_defense_plan", payload)
 

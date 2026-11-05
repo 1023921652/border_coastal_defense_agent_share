@@ -5,10 +5,12 @@ import 约定（断环）：agent.py 顶部 import 本模块的 generate_coa；r
 （tools→service→agent→tools 三角环）——route_to_coa 函数体内**延迟 import**
 service，模块顶层不 import，环即断。
 
-generate_coa（plan_generation 适配）：查态势卡 → 按卡内 targets 重建航迹
-窗口目标（build_target_schema）→ 调防御筹划算子（想定 + 知识库由 backend
-常量传入，operator 无状态）→ 返回**结构化底稿 JSON**（summary/target_plans/
-timeline/resource_usage，plan_text 不再返回——LLM 直接在结构化底稿上调整）。
+generate_coa（generate_defense_plan 适配）：查态势卡 → 按卡内 targets 重建航迹
+窗口目标（build_target_schema）→ 先跑 assess_situation 拿逐目标意图/威胁
+（链式回灌：plan 与研判链结论口径一致）→ 调防御方案生成算子（想定 +
+知识库由 backend 常量传入，operator 无状态）→ 返回**结构化底稿 JSON**
+（summary/target_plans/timeline/resource_usage，plan_text 不再返回——
+LLM 直接在结构化底稿上调整）。
 值班员指令/约束不进算子（契约无此参数）——由 LLM 拿底稿后在智能体层
 结合指令/约束调整（见 prompts.py）。
 """
@@ -22,6 +24,7 @@ from langchain_core.tools import tool
 from app.agent.subagent.coa_agent.exceptions import CoaAgentError
 from app.c2.client import aget_knowledge, aget_scenario
 from app.agent.tool._shared.operators import (
+    af_assess_situation,
     af_plan_generation,
     build_target_schema,
 )
@@ -32,8 +35,8 @@ logger = logging.getLogger(__name__)
 
 @tool
 async def generate_coa(situation_id: str) -> str:
-    """方案生成算子（plan_generation）：按态势 id 从航迹时间窗重建目标，
-    调用知识图谱分层梯次防御算子，返回确定性处置方案**结构化底稿 JSON**。
+    """方案生成算子（generate_defense_plan）：按态势 id 从航迹时间窗重建目标，
+    调用包线时序 + 软硬杀伤分层梯次算子，返回确定性处置方案**结构化底稿 JSON**。
 
     底稿含 summary / target_plans（逐目标 soft_kill 单条 + intercept_layers
     梯次 + actions）/ timeline / resource_usage（弹药审计），装备分配由
@@ -75,8 +78,23 @@ async def generate_coa(situation_id: str) -> str:
         )
 
     try:
+        scenario = await aget_scenario()
+        # 链式回灌：先跑态势算子拿逐目标意图/威胁，plan 消费同一份结论
+        # （失败降级为不回灌——plan 内部自算，链路不断）
+        intent_results = threat_results = None
+        try:
+            sit = await af_assess_situation(schemas, scenario)
+            summaries = sit.get("target_summaries") or []
+            intent_results = {
+                s["tid"]: s["intent"] for s in summaries if s.get("tid") and s.get("intent")
+            }
+            threat_results = {
+                s["tid"]: s["threat"] for s in summaries if s.get("tid") and s.get("threat")
+            }
+        except Exception as e:  # noqa: BLE001 —— 回灌是增强不是前置条件
+            logger.warning("[coa-tool] 态势回灌降级（plan 内部自算）sid=%s: %r", situation_id, e)
         r = await af_plan_generation(
-            schemas, await aget_scenario(), await aget_knowledge()
+            schemas, scenario, await aget_knowledge(), intent_results, threat_results
         )
     except Exception as e:  # noqa: BLE001 —— @tool 永不抛
         logger.warning("[coa-tool] 方案算子不可达 sid=%s: %r", situation_id, e)

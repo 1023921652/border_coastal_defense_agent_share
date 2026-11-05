@@ -21,8 +21,8 @@ import { useKnowledge } from '../composables/useKnowledge';
 /**
  * 处置方案模态框：最新 coa_result 三态展示 + 指挥员结构化编辑。
  *
- * - structured 存在：结构化表单（每目标 soft_kill + intercept_layers 下拉编辑，
- *   单目标最多 2 层拦截对齐 operator 算法；初值 = override ?? structured 深拷贝，
+ * - structured 存在：结构化表单（每目标 soft_kills + intercept_layers 下拉编辑，
+ *   单目标最多 3 层拦截对齐 operator 层数预算；初值 = override ?? structured 深拷贝，
  *   与 structured 原值不等处黄色高亮 diff 标识）
  * - structured 缺失（算子取数失败）：降级 md-only v-html 渲染
  *   （marked 解析 + DOMPurify 消毒防 prompt 注入 XSS）
@@ -48,30 +48,36 @@ const open = defineModel<boolean>('open', { default: false });
 const { knowledge } = useKnowledge();
 
 const unitOptions = computed(() => knowledge.value?.units ?? []);
-const capabilityNames = computed(
-  () => knowledge.value?.capabilities ?? [],
+const capabilityNames = computed(() =>
+  Object.keys(knowledge.value?.capabilities ?? {}),
 );
 
-/** 指定装备的能力选项（unit 名匹配 unit_uid→name；知识库缺载返回全量） */
-function capsForUnit(unitName: string): SimulationApi.DefenseKnowledge['capabilities'] {
+/** 指定装备的能力选项（units[].capabilities 按名引用；知识库缺载返回全量） */
+function capsForUnit(unitName: string): string[] {
   if (!unitName) return capabilityNames.value;
-  const uid = unitOptions.value.find((u) => u.name === unitName)?.uid;
-  const matched = capabilityNames.value.filter(
-    (c) => c.unit_uid === uid,
-  );
-  return matched.length > 0 ? matched : capabilityNames.value;
+  const matched = unitOptions.value.find(
+    (u) => u.name === unitName,
+  )?.capabilities;
+  return matched && matched.length > 0 ? matched : capabilityNames.value;
 }
 
-/** 梯次层级枚举（对齐 operator InterceptLayerItem.layer；label 执法化：预警/处置/拦截/接触圈） */
-const LAYER_OPTIONS: Array<{ label: string; value: string }> = [
-  { label: '预警圈 (outer)', value: 'outer' },
-  { label: '处置圈 (middle)', value: 'middle' },
-  { label: '拦截圈 (inner)', value: 'inner' },
-  { label: '接触圈 (terminal)', value: 'terminal' },
+/** 层名映射（operator InterceptionItem.layer 0~3 整数；软杀伤恒 0） */
+const LAYER_NAMES: Record<number, string> = {
+  0: '软杀伤先导',
+  1: '第1层·远程',
+  2: '第2层·中程',
+  3: '第3层·末端',
+};
+
+/** 拦截梯次可编辑层级（1~3 硬杀伤层；0 软杀伤先导属警告查证区） */
+const LAYER_OPTIONS: Array<{ label: string; value: number }> = [
+  { label: '第1层·远程', value: 1 },
+  { label: '第2层·中程', value: 2 },
+  { label: '第3层·末端', value: 3 },
 ];
 
-/** 单目标最大拦截层数（对齐 operator 算法 MAX 2 层硬约束） */
-const MAX_LAYERS = 2;
+/** 单目标最大拦截层数（对齐 operator 层数预算封顶 3 层硬约束） */
+const MAX_LAYERS = 3;
 
 /** 单目标软杀伤条目上限（防呆非业务约束：operator 原方案单条，人工扩展允多条） */
 const MAX_SOFT_KILLS = 4;
@@ -101,10 +107,6 @@ function resetEditable() {
     // 软杀伤统一多条模型（override 只存 soft_kills，防双字段并存漂移）
     tp.soft_kills = normalizeSoftKills(tp);
     delete tp.soft_kill;
-    // 拦截层数量默认 1（operator 无 quantity 字段，编辑新增）
-    for (const layer of tp.intercept_layers ?? []) {
-      if (typeof layer.quantity !== 'number') layer.quantity = 1;
-    }
   }
 }
 
@@ -152,10 +154,6 @@ function layerModified(tid: string, idx: number, key: string): boolean {
   if (!cur) return false;
   const orig = origLayers[idx];
   if (!orig) return true; // 新增行整体标 modified
-  if (key === 'quantity') {
-    // quantity 为编辑新增字段：operator 默认 1，非 1 即修改
-    return (cur.quantity ?? 1) !== 1;
-  }
   return orig[key as keyof typeof orig] !== cur[key as keyof typeof cur];
 }
 
@@ -168,7 +166,7 @@ function targetModified(tid: string): boolean {
   const curSkLen = (cur.soft_kills ?? []).length;
   if (origSkLen !== curSkLen) return true;
   for (let i = 0; i < curSkLen; i++) {
-    for (const key of ['unit', 'capability', 'execution_time']) {
+    for (const key of ['unit_name', 'capability', 'launch_t_s']) {
       if (softKillsModified(tid, i, key)) return true;
     }
   }
@@ -176,7 +174,7 @@ function targetModified(tid: string): boolean {
   const curLen = (cur.intercept_layers ?? []).length;
   if (origLen !== curLen) return true;
   for (let i = 0; i < curLen; i++) {
-    for (const key of ['layer', 'unit', 'capability', 'quantity', 'launch_time_offset', 'intercept_time_offset']) {
+    for (const key of ['layer', 'unit_name', 'capability', 'launch_t_s', 'intercept_t_s']) {
       if (layerModified(tid, i, key)) return true;
     }
   }
@@ -191,11 +189,15 @@ function addLayer(tid: string) {
   tp.intercept_layers = tp.intercept_layers ?? [];
   tp.intercept_layers.push({
     capability: '',
-    intercept_time_offset: 0,
-    launch_time_offset: 0,
-    layer: 'outer',
-    quantity: 1,
-    unit: '',
+    distance_km: 0,
+    intercept_t_s: 0,
+    layer: 1,
+    layer_name: LAYER_NAMES[1],
+    launch_t_s: 0,
+    pk_effective: 0,
+    reason: '',
+    unit_name: '',
+    unit_uid: '',
   });
 }
 
@@ -211,7 +213,15 @@ function addSoftKill(tid: string) {
   if (!tp) return;
   tp.soft_kills = tp.soft_kills ?? [];
   if (tp.soft_kills.length >= MAX_SOFT_KILLS) return;
-  tp.soft_kills.push({ capability: '', effective_pk: 0, execution_time: 0, unit: '' });
+  tp.soft_kills.push({
+    capability: '',
+    distance_km: 0,
+    intercept_t_s: 0,
+    launch_t_s: 0,
+    pk_effective: 0,
+    unit_name: '',
+    unit_uid: '',
+  });
 }
 
 /** 删除软杀伤条目 */
@@ -222,6 +232,16 @@ function removeSoftKill(tid: string, idx: number) {
 
 function onSubmit() {
   if (!editablePlan.value) return;
+  // 提交前同步派生字段：layer→layer_name、unit_name→unit_uid（审计口径完整）
+  for (const tp of editablePlan.value.target_plans ?? []) {
+    for (const item of [...(tp.intercept_layers ?? []), ...(tp.soft_kills ?? [])]) {
+      item.layer_name = LAYER_NAMES[item.layer ?? 0] ?? item.layer_name ?? '';
+      item.unit_uid =
+        unitOptions.value.find((u) => u.name === item.unit_name)?.uid ??
+        item.unit_uid ??
+        '';
+    }
+  }
   emit('submit', editablePlan.value);
 }
 
@@ -254,6 +274,17 @@ const renderedHtml = computed(() => {
 
 function fmtSec(v: null | number | undefined): string {
   return typeof v === 'number' && !Number.isNaN(v) ? `${Math.round(v)}s` : '-';
+}
+
+/** 拦截层只读 meta 行：距离/有效杀伤概率（小数→百分比） */
+function fmtKm(v: null | number | undefined): string {
+  return typeof v === 'number' && !Number.isNaN(v) ? `${v.toFixed(1)} km` : '-';
+}
+
+function fmtPk(v: null | number | undefined): string {
+  return typeof v === 'number' && !Number.isNaN(v)
+    ? `${(v * 100).toFixed(0)}%`
+    : '-';
 }
 </script>
 
@@ -368,10 +399,10 @@ function fmtSec(v: null | number | undefined): string {
                   :key="si"
                   class="row soft-row"
                 >
-                  <label class="fld" :class="{ modified: softKillsModified(tp.tid, si, 'unit') }">
+                  <label class="fld" :class="{ modified: softKillsModified(tp.tid, si, 'unit_name') }">
                     <span class="fld-label">装备</span>
                     <ElSelect
-                      v-model="sk.unit"
+                      v-model="sk.unit_name"
                       size="small"
                       filterable
                       allow-create
@@ -397,17 +428,17 @@ function fmtSec(v: null | number | undefined): string {
                       class="sel"
                     >
                       <ElOption
-                        v-for="c in capsForUnit(sk.unit)"
-                        :key="c.capability_name"
-                        :label="c.capability_name"
-                        :value="c.capability_name"
+                        v-for="c in capsForUnit(sk.unit_name)"
+                        :key="c"
+                        :label="c"
+                        :value="c"
                       />
                     </ElSelect>
                   </label>
-                  <label class="fld" :class="{ modified: softKillsModified(tp.tid, si, 'execution_time') }">
-                    <span class="fld-label">实施时间(s)</span>
+                  <label class="fld" :class="{ modified: softKillsModified(tp.tid, si, 'launch_t_s') }">
+                    <span class="fld-label">实施(s)</span>
                     <ElInputNumber
-                      v-model="sk.execution_time"
+                      v-model="sk.launch_t_s"
                       size="small"
                       :min="0"
                       :step="10"
@@ -444,103 +475,101 @@ function fmtSec(v: null | number | undefined): string {
                     添加梯次
                   </ElButton>
                 </div>
-                <div
+                <template
                   v-for="(layer, li) in tp.intercept_layers"
                   :key="li"
-                  class="row layer-row"
                 >
-                  <label class="fld" :class="{ modified: layerModified(tp.tid, li, 'layer') }">
-                    <span class="fld-label">处置类型</span>
-                    <ElSelect v-model="layer.layer" size="small" class="sel">
-                      <ElOption
-                        v-for="opt in LAYER_OPTIONS"
-                        :key="opt.value"
-                        :label="opt.label"
-                        :value="opt.value"
+                  <div class="row layer-row">
+                    <label class="fld" :class="{ modified: layerModified(tp.tid, li, 'layer') }">
+                      <span class="fld-label">处置类型</span>
+                      <ElSelect v-model="layer.layer" size="small" class="sel">
+                        <ElOption
+                          v-for="opt in LAYER_OPTIONS"
+                          :key="opt.value"
+                          :label="opt.label"
+                          :value="opt.value"
+                        />
+                      </ElSelect>
+                    </label>
+                    <label class="fld" :class="{ modified: layerModified(tp.tid, li, 'unit_name') }">
+                      <span class="fld-label">装备类型</span>
+                      <ElSelect
+                        v-model="layer.unit_name"
+                        size="small"
+                        filterable
+                        allow-create
+                        placeholder="选择/输入装备"
+                        class="sel"
+                      >
+                        <ElOption
+                          v-for="u in unitOptions"
+                          :key="u.uid"
+                          :label="u.name"
+                          :value="u.name"
+                        />
+                      </ElSelect>
+                    </label>
+                    <label class="fld" :class="{ modified: layerModified(tp.tid, li, 'capability') }">
+                      <span class="fld-label">战术</span>
+                      <ElSelect
+                        v-model="layer.capability"
+                        size="small"
+                        filterable
+                        allow-create
+                        placeholder="选择/输入能力"
+                        class="sel"
+                      >
+                        <ElOption
+                          v-for="c in capsForUnit(layer.unit_name)"
+                          :key="c"
+                          :label="c"
+                          :value="c"
+                        />
+                      </ElSelect>
+                    </label>
+                    <label class="fld" :class="{ modified: layerModified(tp.tid, li, 'launch_t_s') }">
+                      <span class="fld-label">发射(s)</span>
+                      <ElInputNumber
+                        v-model="layer.launch_t_s"
+                        size="small"
+                        :min="0"
+                        :step="10"
+                        controls-position="right"
+                        class="num"
                       />
-                    </ElSelect>
-                  </label>
-                  <label class="fld" :class="{ modified: layerModified(tp.tid, li, 'unit') }">
-                    <span class="fld-label">装备类型</span>
-                    <ElSelect
-                      v-model="layer.unit"
+                    </label>
+                    <label class="fld" :class="{ modified: layerModified(tp.tid, li, 'intercept_t_s') }">
+                      <span class="fld-label">交会(s)</span>
+                      <ElInputNumber
+                        v-model="layer.intercept_t_s"
+                        size="small"
+                        :min="0"
+                        :step="10"
+                        controls-position="right"
+                        class="num"
+                      />
+                    </label>
+                    <ElButton
                       size="small"
-                      filterable
-                      allow-create
-                      placeholder="选择/输入装备"
-                      class="sel"
+                      type="danger"
+                      plain
+                      circle
+                      class="del-btn"
+                      title="删除该处置梯次"
+                      @click="removeLayer(tp.tid, li)"
                     >
-                      <ElOption
-                        v-for="u in unitOptions"
-                        :key="u.uid"
-                        :label="u.name"
-                        :value="u.name"
-                      />
-                    </ElSelect>
-                  </label>
-                  <label class="fld" :class="{ modified: layerModified(tp.tid, li, 'capability') }">
-                    <span class="fld-label">战术</span>
-                    <ElSelect
-                      v-model="layer.capability"
-                      size="small"
-                      filterable
-                      allow-create
-                      placeholder="选择/输入能力"
-                      class="sel"
-                    >
-                      <ElOption
-                        v-for="c in capsForUnit(layer.unit)"
-                        :key="c.capability_name"
-                        :label="c.capability_name"
-                        :value="c.capability_name"
-                      />
-                    </ElSelect>
-                  </label>
-                  <label class="fld" :class="{ modified: layerModified(tp.tid, li, 'quantity') }">
-                    <span class="fld-label">数量</span>
-                    <ElInputNumber
-                      v-model="layer.quantity"
-                      size="small"
-                      :min="1"
-                      :max="99"
-                      controls-position="right"
-                      class="num num-sm"
-                    />
-                  </label>
-                  <label class="fld" :class="{ modified: layerModified(tp.tid, li, 'launch_time_offset') }">
-                    <span class="fld-label">发射(s)</span>
-                    <ElInputNumber
-                      v-model="layer.launch_time_offset"
-                      size="small"
-                      :min="0"
-                      :step="10"
-                      controls-position="right"
-                      class="num"
-                    />
-                  </label>
-                  <label class="fld" :class="{ modified: layerModified(tp.tid, li, 'intercept_time_offset') }">
-                    <span class="fld-label">交会(s)</span>
-                    <ElInputNumber
-                      v-model="layer.intercept_time_offset"
-                      size="small"
-                      :min="0"
-                      :step="10"
-                      controls-position="right"
-                      class="num"
-                    />
-                  </label>
-                  <ElButton
-                    size="small"
-                    type="danger"
-                    plain
-                    circle
-                    class="del-btn"
-                    title="删除该处置梯次"
-                    @click="removeLayer(tp.tid, li)"
-                  >
-                    −
-                  </ElButton>
-                </div>
+                      −
+                    </ElButton>
+                  </div>
+                  <div class="layer-meta">
+                    距离 {{ fmtKm(layer.distance_km) }} · 有效杀伤
+                    {{ fmtPk(layer.pk_effective) }} · T+{{ fmtSec(layer.launch_t_s) }}
+                    发射 / T+{{ fmtSec(layer.intercept_t_s) }} 交会
+                    <template v-if="layer.feasible === false">
+                      · ⚠ 不可行：{{ layer.reason || '未说明' }}
+                    </template>
+                  </div>
+                </template>
                 <div v-if="!(tp.intercept_layers?.length)" class="empty-layers">
                   无拦截处置梯次（可「添加梯次」分配装备）
                 </div>
@@ -760,6 +789,14 @@ function fmtSec(v: null | number | undefined): string {
   background: color-mix(in srgb, var(--el-color-primary) 3%, transparent);
 }
 
+/* 拦截层只读 meta 行（算子时序/概率数据，不可编辑） */
+.layer-meta {
+  margin: -2px 8px 6px;
+  font-family: 'Consolas', monospace;
+  font-size: 11px;
+  color: var(--el-text-color-secondary);
+}
+
 .fld {
   display: flex;
   gap: 4px;
@@ -786,10 +823,6 @@ function fmtSec(v: null | number | undefined): string {
 
 .num {
   width: 110px;
-}
-
-.num-sm {
-  width: 80px;
 }
 
 .del-btn {

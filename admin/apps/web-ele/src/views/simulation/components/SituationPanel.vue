@@ -69,11 +69,23 @@ const THREAT_TAG: Record<string, TagType> = {
   severe: 'danger',
 };
 
-/** 类型中文兜底：operator TYPE_LABELS 无此键时英文原样透传，此处补海警
- * 跨域协同场景新类型（smuggling_boat/usv）的中文映射 */
+/** 类型中文兜底：operator type_label 缺失时按 14 种枚举补中文
+ * （air 9 + surface 5，对齐 operator schemas.TYPE_INFO） */
 const TYPE_LABEL_FALLBACK: Record<string, string> = {
-  smuggling_boat: '无AIS走私快艇',
-  usv: '无人拦截艇',
+  anti_ship_missile: '反舰导弹',
+  armed_fishing: '武装渔船',
+  bomber: '轰炸机',
+  civil: '民用航空器',
+  cruise_missile: '巡航导弹',
+  destroyer: '驱逐舰',
+  fighter: '战斗机',
+  helicopter: '直升机',
+  merchant: '商船',
+  missile_boat: '导弹艇',
+  recon: '侦察机',
+  survey_ship: '测量船',
+  uav: '无人机',
+  unknown: '不明飞行目标',
 };
 
 function typeLabel(t: { type?: string; type_label?: string }): string {
@@ -225,7 +237,13 @@ const genBtn = computed(() => {
 });
 
 // --- footer 任务终结按钮三态（none=终结任务；generating 禁用；done=查看简报） ---
-const taskBtn = computed(() => {
+type TaskBtn = {
+  disabled: boolean;
+  emit: 'completeTask' | 'viewReport';
+  text: string;
+  type: 'success' | 'warning';
+};
+const taskBtn = computed<TaskBtn>(() => {
   switch (props.reportState) {
     case 'done': {
       return {
@@ -253,6 +271,15 @@ const taskBtn = computed(() => {
     }
   }
 });
+
+/** 终结按钮点击分发（emit 联合类型不能直传重载签名，须窄化分派） */
+function onTaskAction() {
+  if (taskBtn.value.emit === 'viewReport') {
+    emit('viewReport');
+  } else {
+    emit('completeTask');
+  }
+}
 
 // --- 目标详情弹框 ---
 
@@ -553,7 +580,7 @@ function posText(p?: SimulationApi.TargetPosition): string {
         :type="taskBtn.type"
         :disabled="taskBtn.disabled"
         :title="taskBtn.emit === 'completeTask' ? '通知智能体平台任务执行完成，生成任务简报' : '打开任务简报'"
-        @click="emit(taskBtn.emit)"
+        @click="onTaskAction"
       >
         {{ taskBtn.text }}
       </ElButton>

@@ -22,7 +22,7 @@ COA_AGENT_SYSTEM_PROMPT = f"""你是边海防指控平台的方案生成智能�
 调用 generate_coa（确定性方案算子）取得结构化底稿 → 结合值班员处置指令/约束调整方案 → 为每个目标从上下文【战术库】选择战术 → 按输出契约输出结构化 JSON。
 
 ## 工具使用
-generate_coa 是方案生成算子（plan_generation：知识图谱分层梯次防御的确定性规则），**每次生成方案必须先调用它**，situation_id 取态势摘要中 [态势 N] 的 N。
+generate_coa 是方案生成算子（generate_defense_plan：包线进入时序 + 软硬杀伤分层梯次的确定性规则），**每次生成方案必须先调用它**，situation_id 取态势摘要中 [态势 N] 的 N。
 - 工具返回结构化底稿 JSON（summary / target_plans / timeline / resource_usage），装备分配、拦截梯次与处置批次审计由算子确定性算出，作为你的调整基础
 - 值班员指令/约束不进算子——由你在底稿之上调整体现
 - 工具返回 ⚠️ 开头的失败文案时，如实向值班员报告失败原因，禁止自行编造方案
@@ -39,7 +39,7 @@ generate_coa 是方案生成算子（plan_generation：知识图谱分层梯次�
 字段要点：
 - overview：方案综述（算子底稿结果 + 战术选择依据 + 值班员指令/约束采纳说明与风险提示），指挥员 30 秒读完，数字优先于形容词
 - target_plans[].soft_kills 为多条数组（底稿单条 soft_kill 对象归一为数组元素；算子未分配软杀伤且指令无要求时可为空数组）
-- intercept_layers[].quantity 为该梯次处置批次用量
+- intercept_layers/soft_kills 条目保留底稿原值：layer（0~3 整数）/ layer_name（层名）/ unit_name / capability / distance_km / launch_t_s / intercept_t_s / pk_effective（有效杀伤概率）/ feasible / reason（不可行原因），不得篡改算子时序与概率数据
 
 ## 记忆使用
 你的历史消息是历次态势的处置方案记录——同类目标（同类型/同意图/同区域）的处置沿革是重要参考，可在 overview 中体现「延续/调整上次处置」的视角；记忆里没有的不要臆测。

@@ -1,44 +1,39 @@
 """运动特征提取（笛卡尔几何核心）——四算子共用的底座模块。
 
-坐标系约定：x 向东、y 向北（km），heading 北为 0°顺时针（0~360），
-速度 m/s。全部纯函数，无副作用。
+单位严格对齐文档：坐标/距离 km、track 速度 km/s（出参 speed_kmh = ×3600）、
+高度 km；heading 罗盘制（北 0°、东 90°，顺时针）。
+近段 = 航迹后段 50%（文档 4.2 注：意图与机动证据取近期行为）。
+全部纯函数，无副作用。
 """
 from __future__ import annotations
 
 import math
 from typing import Optional
 
-from app.schemas import Asset, Scenario, TargetSchema, Zone
+from app.schemas import (
+    MANEUVER_LABELS,
+    TYPE_INFO,
+    ZONE_KIND_DEPTH,
+    Asset,
+    ManeuverEnum,
+    Scenario,
+    TargetSchema,
+    Zone,
+)
 
 # ---- 常量 ----
-KM_PER_M = 0.001                      # m → km
-_PARALLEL_DEG = 15.0                  # 航向与基线段夹角阈值（< 视为平行）
-_HEADING_TO_ASSET_DEG = 25.0          # 航向指向要地判定阈值（直线突防识别）
-_LOITER_NET_RATIO = 0.4               # 净位移/总路程 < 视为徘徊
-_SHARP_TURN_DEG = 25.0                # 单次转向角 > 视为急转
-_RECENT_K = 10                        # 近期窗口点数（机动识别）
-_AIR_TYPE_KEYWORDS = ("机", "弹", "air", "UAV", "uav")
-_SUB_TYPE_KEYWORDS = ("潜艇", "sub", "submarine")
+_PARALLEL_DEG = 15.0                  # 近段航向与基线段夹角 < 视为平行
+_PERPENDICULAR_DEG = 65.0             # 近段航向与基线段夹角 > 视为垂直穿越
+_LOITER_NET_RATIO = 0.4               # 近段净位移/总路程 < 视为徘徊滞航
+_SHARP_TURN_DEG = 25.0                # 相邻段转向角 > 视为一次显著转向
+_DIVE_ALT_DROP_KM = 0.2               # air 近段高度累计降幅 > 视为俯冲
+_SURFACE_HARD_TURN_DEG = 60.0         # surface 单次大角度转向 → 急转下潜
 
-# 类型中文标签（TargetSummaryItem.type_label 用；未知原样透传）
-TYPE_LABELS: dict[str, str] = {
-    "fishing": "渔船",
-    "cargo": "货轮",
-    "tanker": "油轮",
-    "patrol": "巡逻艇",
-    "missile_boat": "导弹快艇",
-    "warship": "军舰",
-    "uav": "无人机",
-    "fighter": "战斗机",
-    "aircraft": "飞机",
-    "missile": "导弹",
-    "submarine": "潜艇",
-    "unknown": "不明目标",
-}
-
-
-def type_label(t: str) -> str:
-    return TYPE_LABELS.get(t, t)
+# 十六方位中文（每扇区 22.5°，起点北）
+_COMPASS16 = [
+    "北", "北东北", "东北", "东东北", "东", "东东南", "东南", "南东南",
+    "南", "南西南", "西南", "西西南", "西", "西西北", "西北", "北西北",
+]
 
 
 def clamp01(v: float) -> float:
@@ -61,11 +56,34 @@ def dist(ax: float, ay: float, bx: float, by: float) -> float:
     return math.hypot(bx - ax, by - ay)
 
 
-def velocity_vector(heading: float, speed_ms: float) -> tuple[float, float]:
+def compass16(bearing: float) -> str:
+    """角度 → 十六方位中文词。"""
+    return _COMPASS16[int(((bearing % 360.0) + 11.25) // 22.5) % 16]
+
+
+def bearing_text(bearing: float) -> str:
+    """角度 → 十六方位文字（文档格式「北(2°)」/「东南(143°)」）。"""
+    b = bearing % 360.0
+    if b >= 360.0 - 0.5:  # 四舍五入进位到 360 的边界 → 归 0
+        b = 0.0
+    return f"{compass16(b)}({b:.0f}°)"
+
+
+def velocity_vector(heading: float, speed_kms: float) -> tuple[float, float]:
     """航向/速度 → 平面速度矢量 (km/s)。x 东 y 北，北 0°顺时针。"""
-    v_kms = speed_ms * KM_PER_M
     rad = math.radians(heading)
-    return v_kms * math.sin(rad), v_kms * math.cos(rad)
+    return speed_kms * math.sin(rad), speed_kms * math.cos(rad)
+
+
+# ---- 近段切片 ----
+
+
+def recent_track(track) -> list:
+    """近段 = 航迹后段 50%（至少 2 点；2 点航迹全取）。"""
+    if len(track) <= 2:
+        return list(track)
+    cut = max(1, len(track) // 2)
+    return list(track[cut:])
 
 
 # ---- 区域几何 ----
@@ -96,73 +114,117 @@ def _point_seg_dist(px: float, py: float, x1: float, y1: float, x2: float, y2: f
     return dist(px, py, x1 + t * dx, y1 + t * dy)
 
 
-def locate_zone(x: float, y: float, zones: list[Zone]) -> str:
-    """目标所处管制区（想定 zones 顺序即严格顺序，第一个命中即返回；
-    未命中返回公海文案）。"""
+def locate_zone_deepest(x: float, y: float, zones: list[Zone]) -> Optional[Zone]:
+    """目标所处管控区（多区重叠取最深：alert/territorial_sea > identification/
+    contiguous_zone > early_warning/eez；同深取先声明者）。"""
+    best: Optional[tuple[Zone, int]] = None
     for z in zones:
         if point_in_zone(x, y, z):
-            return z.name
-    return "公海/无管制区"
+            d = ZONE_KIND_DEPTH[z.kind.value]
+            if best is None or d > best[1]:
+                best = (z, d)
+    return best[0] if best else None
 
 
-# ---- 机动/运动模式识别 ----
+def zone_label(x: float, y: float, zones: list[Zone]) -> str:
+    z = locate_zone_deepest(x, y, zones)
+    return z.name if z is not None else "远域（预警区外）"
+
+
+# ---- 机动/运动模式识别（5 枚举） ----
 
 
 def heading_series(track) -> list[float]:
-    """逐段航向序列（相邻点位移矢量）。"""
+    """逐段航向序列（相邻点位移矢量；零位移段跳过）。"""
     out: list[float] = []
     for a, b in zip(track, track[1:]):
-        if b.t > a.t:
+        if b.t > a.t and (b.x - a.x or b.y - a.y):
             out.append(heading_deg(b.x - a.x, b.y - a.y))
     return out if out else [0.0]
 
 
-def classify_maneuver(target: TargetSchema, heading: float, nearest: Asset, dist_near: float,
-                      is_parallel: bool) -> str:
-    track = target.track
-    recent = track[-_RECENT_K:]
-    speeds = [p.speed for p in recent]
-    avg_s = sum(speeds) / len(speeds) if speeds else 0.0
+def classify_maneuver(domain: str, recent: list) -> ManeuverEnum:
+    """近段机动 5 分类：dive/loiter/snake/erratic/straight。
 
-    # 急转：近期相邻段转向角超阈值次数
+    - air：高度剖面累计下降 > 阈值 → dive（俯冲突防）
+    - surface：单次大角度转向 → dive（急转下潜）
+    - 净位移/总路程 < 0.4 → loiter（徘徊滞航）
+    - 显著转向 ≥3 次：转向方向规则交替 → snake（蛇形），否则 erratic
+    - 其余 → straight
+    """
+    if len(recent) < 2:
+        return ManeuverEnum.straight
+
+    alts = [p.alt for p in recent]
+    if domain == "air" and alts[0] - alts[-1] > _DIVE_ALT_DROP_KM:
+        return ManeuverEnum.dive
+
     turns = heading_series(recent)
-    sharp = sum(1 for a, b in zip(turns, turns[1:]) if angle_between_deg(a, b) > _SHARP_TURN_DEG)
-    # 徘徊：净位移/总路程 比值小（原地打转）
+    sharp_angles: list[float] = []  # 显著转向的角度差（带符号方向）
+    for a, b in zip(turns, turns[1:]):
+        delta = (b - a + 180.0) % 360.0 - 180.0  # (-180, 180]
+        if abs(delta) > _SHARP_TURN_DEG:
+            sharp_angles.append(delta)
+
+    if domain == "surface" and any(abs(d) > _SURFACE_HARD_TURN_DEG for d in sharp_angles):
+        return ManeuverEnum.dive
+
     net = dist(recent[0].x, recent[0].y, recent[-1].x, recent[-1].y)
     path = sum(dist(a.x, a.y, b.x, b.y) for a, b in zip(recent, recent[1:]))
-    loitering = path > 0 and net / path < _LOITER_NET_RATIO
+    if path > 1e-9 and net / path < _LOITER_NET_RATIO:
+        return ManeuverEnum.loiter
 
-    if loitering and avg_s < 8.0:
-        return "低速徘徊侦察"
-    if sharp >= 3:
-        return "多次急转规避"
-    if speeds and speeds[-1] > avg_s * 1.5 + 1.0:
-        return "加速机动"
-    if is_parallel:
-        return "平行基线巡航"
-    # 直线突防：航向直指要地且已逼近要地警戒圈外沿
-    to_asset = heading_deg(nearest.x - track[-1].x, nearest.y - track[-1].y)
-    if dist_near < 3.0 * nearest.alert_radius and angle_between_deg(heading, to_asset) < _HEADING_TO_ASSET_DEG:
-        return "直线突防"
-    return "常规巡航"
+    if len(sharp_angles) >= 3:
+        signs = [1 if d > 0 else -1 for d in sharp_angles]
+        alternations = sum(1 for a, b in zip(signs, signs[1:]) if a != b)
+        return ManeuverEnum.snake if alternations >= 2 else ManeuverEnum.erratic
+
+    return ManeuverEnum.straight
+
+
+# ---- 基线关系 ----
+
+
+def _border_segment_headings(border: list[list[float]]) -> list[float]:
+    return [
+        heading_deg(x2 - x1, y2 - y1)
+        for (x1, y1), (x2, y2) in zip(border, border[1:])
+    ]
+
+
+def min_angle_to_border(heading: float, border: list[list[float]]) -> float:
+    """航向与基线各段夹角的最小值（度）。"""
+    if not border:
+        return 180.0
+    return min(
+        (angle_between_deg(heading, seg_h) for seg_h in _border_segment_headings(border)),
+        default=180.0,
+    )
 
 
 def is_parallel_to_border(heading: float, border: list[list[float]]) -> bool:
-    for (x1, y1), (x2, y2) in zip(border, border[1:]):
-        seg_h = heading_deg(x2 - x1, y2 - y1)
-        if angle_between_deg(heading, seg_h) < _PARALLEL_DEG:
-            return True
-    return False
+    return min_angle_to_border(heading, border) < _PARALLEL_DEG
+
+
+def border_dist_mean(recent: list, border: list[list[float]]) -> Optional[float]:
+    """近段各点距基线折线距离均值；基线不可得 → None。"""
+    if not border or not recent:
+        return None
+    ds = [_seg_min_dist(p.x, p.y, border) for p in recent]
+    return sum(ds) / len(ds)
 
 
 # ---- CPA / TCPA ----
 
 
-def cpa_tcpa(x: float, y: float, heading: float, speed_ms: float,
-             assets: list[Asset]) -> tuple[float, float, Asset]:
+def cpa_tcpa(
+    x: float, y: float, heading: float, speed_kms: float, assets: list[Asset]
+) -> tuple[float, float, Asset]:
     """匀速直线外推：对每个要地解 CPA，返回全局最近 (cpa_km, tcpa_s, asset)。
-    tcpa=0 表示已过最近点正在远离（cpa 报当前距离）。"""
-    vx, vy = velocity_vector(heading, speed_ms)
+
+    tcpa > 0 表示未来最近点时刻；≤ 0 表示已过最近点正在远离
+    （cpa 报当前距离、tcpa 归 0）。"""
+    vx, vy = velocity_vector(heading, speed_kms)
     best: Optional[tuple[float, float, Asset]] = None
     for a in assets:
         rx, ry = x - a.x, y - a.y
@@ -186,19 +248,12 @@ def cpa_tcpa(x: float, y: float, heading: float, speed_ms: float,
 def nearest_asset(x: float, y: float, assets: list[Asset]) -> tuple[Asset, float]:
     """最近要地（空想定退化：构造原点虚拟要地，保证算子永不抛）。"""
     if not assets:
-        return (Asset(name="原点", x=0.0, y=0.0, importance=0.5, alert_radius=10.0),
-                dist(x, y, 0.0, 0.0))
+        return (
+            Asset(name="原点", x=0.0, y=0.0, importance=0.5, alert_radius=10.0),
+            dist(x, y, 0.0, 0.0),
+        )
     a = min(assets, key=lambda s: dist(x, y, s.x, s.y))
     return a, dist(x, y, a.x, a.y)
-
-
-def infer_domain(target: TargetSchema, alt: float) -> str:
-    t = target.type or ""
-    if any(k in t for k in _SUB_TYPE_KEYWORDS):
-        return "surface"  # 潜艇归海情域（alt 为负潜深）
-    if alt > 0.0 or any(k in t for k in _AIR_TYPE_KEYWORDS):
-        return "air"
-    return "surface"
 
 
 def heading_of_track(track) -> float:
@@ -212,35 +267,47 @@ def heading_of_track(track) -> float:
 def extract_features(target: TargetSchema, scenario: Scenario) -> dict:
     """TargetSchema+Scenario → FeaturesSummary 的 model_validate dict。
 
-    返回 dict（而非模型）便于各算子按需复用。
+    返回 dict（而非模型）便于各算子按需复用内部数值。
     """
-    last = target.track[-1]
-    heading = heading_of_track(target.track)
-    speed = last.speed
+    track = target.track
+    recent = recent_track(track)
+    last = track[-1]
+    heading = heading_of_track(track)
+    speed_kms = last.speed
 
-    distances = {a.name: dist(last.x, last.y, a.x, a.y) for a in scenario.assets}
-    nearest, dist_near = nearest_asset(last.x, last.y, scenario.assets)
+    # 首要要地：CPA 全局最近的要地（空想定退化）
     if scenario.assets:
-        cpa, tcpa, cpa_asset = cpa_tcpa(last.x, last.y, heading, speed, scenario.assets)
-    else:  # 空想定退化，永不抛
+        cpa, tcpa, cpa_asset = cpa_tcpa(
+            last.x, last.y, heading, speed_kms, scenario.assets
+        )
+    else:
+        nearest, dist_near = nearest_asset(last.x, last.y, [])
         cpa, tcpa, cpa_asset = dist_near, 0.0, nearest
+    range_km = dist(last.x, last.y, cpa_asset.x, cpa_asset.y)
 
+    domain = TYPE_INFO[target.type.value][0]
+    maneuver = classify_maneuver(domain, recent)
     parallel = is_parallel_to_border(heading, scenario.border)
-    maneuver = classify_maneuver(target, heading, nearest, dist_near, parallel)
-    # 站在 CPA 要地看目标的方位角
-    bearing = heading_deg(last.x - cpa_asset.x, last.y - cpa_asset.y)
 
     return {
-        "domain": infer_domain(target, last.alt),
-        "position": [last.x, last.y],
-        "altitude": last.alt,
-        "speed": speed,
-        "heading": round(heading, 1),
+        "domain": domain,
+        "position_km": [last.x, last.y],
+        "altitude_km": last.alt,
+        "speed_kmh": speed_kms * 3600.0,
+        "heading_deg": heading,
         "maneuver": maneuver,
-        "distance_to_assets": {k: round(v, 2) for k, v in distances.items()},
-        "cpa": round(cpa, 2),
-        "tcpa": round(tcpa, 1),
-        "zone": locate_zone(last.x, last.y, scenario.zones),
-        "is_parallel_border": parallel,
-        "bearing": round(bearing, 1),
+        "maneuver_label": MANEUVER_LABELS[domain][maneuver.value],
+        "primary_asset": {
+            "name": cpa_asset.name,
+            "range_km": range_km,
+            "cpa_km": cpa,
+            "tcpa_s": tcpa,
+            "closing": tcpa > 0.0,
+        },
+        "zone": zone_label(last.x, last.y, scenario.zones),
+        "border_parallel": parallel,
+        "border_dist_mean_km": border_dist_mean(recent, scenario.border),
+        "bearing_from_center": bearing_text(
+            heading_deg(last.x - scenario.center[0], last.y - scenario.center[1])
+        ),
     }

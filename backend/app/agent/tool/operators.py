@@ -48,7 +48,7 @@ async def _schema_of(target_id: str) -> dict:
 
 @tool
 async def op_intent(target_id: str) -> str:
-    """对指定目标调用「意图研判算子」（D-S 证据融合），判断其当前意图（良性活动/侦察活动/佯动欺骗/攻击突防）。
+    """对指定目标调用「意图研判算子」（E1~E6 证据 D-S 融合），判断其当前意图（正常通行/巡察巡逻/观察侦察/接近进入/跟踪监视/规避逃逸/可疑活动/对抗活动 8 类）。
 
     Args:
         target_id: 目标编号（如 T-17）
@@ -58,6 +58,7 @@ async def op_intent(target_id: str) -> str:
         r = await af_assess_intent(schema, await aget_scenario())
         intent = r.get("intent") or {}
         feat = r.get("features_summary") or {}
+        pa = feat.get("primary_asset") or {}
         betp = intent.get("betp") or {}
         betp_text = "、".join(
             f"{k} {v:.2f}" for k, v in sorted(betp.items(), key=lambda kv: -kv[1])
@@ -66,8 +67,8 @@ async def op_intent(target_id: str) -> str:
             f"**{target_id} {r.get('name', '')} 意图研判**\n"
             f"- 意图：{intent.get('primary_label')}（置信度 {intent.get('confidence', 0):.2f}）\n"
             f"- 概率分布：{betp_text or '无'}\n"
-            f"- 运动特征：{feat.get('maneuver')}，位于{feat.get('zone')}，"
-            f"CPA {feat.get('cpa')}km / TCPA {feat.get('tcpa')}s"
+            f"- 运动特征：{feat.get('maneuver_label')}，位于{feat.get('zone')}，"
+            f"CPA {pa.get('cpa_km', 0)}km / TCPA {pa.get('tcpa_s', 0)}s"
         )
     except TenantContextMissingError:
         raise
@@ -81,7 +82,7 @@ async def op_intent(target_id: str) -> str:
 
 @tool
 async def op_threat(target_id: str) -> str:
-    """对指定目标调用「威胁评估算子」（C1-C4 多准则加权），输出威胁指数（0-1）与四级等级（低/一般/重要/严重）。内部自动先完成意图研判。"""
+    """对指定目标调用「威胁评估算子」（AHP 准则权重 + 模糊综合评判），输出威胁指数（0-1）与四级等级（低/一般/重要/严重）。内部自动先完成意图研判。"""
     try:
         schema = await _schema_of(target_id)
         r = await af_evaluate_threat(schema, await aget_scenario())
@@ -89,15 +90,16 @@ async def op_threat(target_id: str) -> str:
         c = threat.get("criteria") or {}
         intent = r.get("intent") or {}
         feat = r.get("features_summary") or {}
+        pa = feat.get("primary_asset") or {}
         return (
             f"**{target_id} {r.get('name', '')} 威胁评估**\n"
             f"- 威胁指数：{threat.get('threat_index', 0):.2f}/1.00，"
             f"等级 **{threat.get('level_label')}**（首要受威胁要地：{threat.get('primary_asset')}）\n"
             f"- 意图：{intent.get('primary_label')}（置信度 {intent.get('confidence', 0):.2f}）\n"
-            f"- 准则得分：C1能力 {c.get('target_capability', 0):.2f} / C2意图 {c.get('intent_threat', 0):.2f} / "
-            f"C3紧迫 {c.get('temporal_urgency', 0):.2f} / C4要地价值 {c.get('asset_value', 0):.2f}\n"
-            f"- 运动特征：{feat.get('maneuver')}，位于{feat.get('zone')}，"
-            f"CPA {feat.get('cpa')}km / TCPA {feat.get('tcpa')}s"
+            f"- 准则得分：目标能力 {c.get('目标能力', 0):.2f} / 意图威胁 {c.get('意图威胁', 0):.2f} / "
+            f"时空紧迫 {c.get('时空紧迫', 0):.2f} / 要地价值 {c.get('要地价值', 0):.2f}\n"
+            f"- 运动特征：{feat.get('maneuver_label')}，位于{feat.get('zone')}，"
+            f"CPA {pa.get('cpa_km', 0)}km / TCPA {pa.get('tcpa_s', 0)}s"
         )
     except TenantContextMissingError:
         raise
@@ -183,7 +185,7 @@ async def op_situation_synthesis() -> str:
 
 @tool
 async def op_coa(target_id: str) -> str:
-    """对指定目标调用「防御筹划算子」（知识图谱分层梯次防御），输出处置方案报告（软杀伤优先、梯次拦截、弹药与时间线审计）。
+    """对指定目标调用「防御方案生成算子」（包线时序 + 软硬杀伤分层梯次），输出处置方案报告（软杀伤先导、梯次拦截、弹药与时间线审计）。
 
     Args:
         target_id: 目标编号（如 T-17）

@@ -63,28 +63,34 @@ def _knowledge_md(knowledge: dict) -> str:
 
     知识库实时拉取（弹药量需最新），失败回退本地兜底由 aget_knowledge 内部
     承担——本函数只做格式化，防御性容忍缺键（空知识库产空清单）。
+    结构对齐 2026-11 规范 v2：capabilities/feature_rules/intent_policies 为
+    字典（能力名/特征名/意图 8 类作键）。
     """
+    layer_names = {0: "软杀伤先导", 1: "第1层·远程", 2: "第2层·中程", 3: "第3层·末端"}
     lines = ["【防御知识库】装备/能力/弹药的事实来源："]
     for u in knowledge.get("units") or []:
+        caps = "、".join(u.get("capabilities") or [])
         lines.append(
-            f"- 装备 {u.get('name')}（{u.get('uid')}，{u.get('kind')}，"
-            f"驻地 {u.get('asset')}，弹药 {u.get('magazine')}）"
+            f"- 装备 {u.get('name')}（{u.get('uid')}，"
+            f"{'软' if u.get('kind') == 'soft' else '硬'}杀伤，{u.get('domain')}域，"
+            f"驻地 {u.get('asset')}，能力 {caps}，作战半径 {u.get('range_km')}km，"
+            f"反应 {u.get('reaction_s')}s，弹药 {u.get('magazine')}，"
+            f"交战通道 {u.get('simultaneous')}）"
         )
-    for c in knowledge.get("capabilities") or []:
+    for cap_name, c in (knowledge.get("capabilities") or {}).items():
         lines.append(
-            f"- 能力 {c.get('capability_name')}（{c.get('unit_uid')}，"
-            f"{'软' if c.get('soft') else '硬'}杀伤·{c.get('layer')}界，"
+            f"- 能力 {c.get('label') or cap_name}（{'软' if c.get('soft') else '硬'}杀伤·"
+            f"{layer_names.get(c.get('layer'), c.get('layer'))}，"
             f"Pk{c.get('pk')}，适配 {','.join(c.get('engages') or [])}）"
         )
-    for r in knowledge.get("feature_rules") or []:
+    for feat_name, r in (knowledge.get("feature_rules") or {}).items():
+        degrade = "、".join(f"{cap}×{f}" for cap, f in (r.get("degrade") or {}).items())
+        lines.append(f"- 特征衰减：{r.get('label') or feat_name} → {degrade}")
+    for intent, p in (knowledge.get("intent_policies") or {}).items():
         lines.append(
-            f"- 工况衰减：{r.get('condition')} 时 {r.get('affected_capability')} "
-            f"Pk×{r.get('degrade_factor')}"
-        )
-    for p in knowledge.get("intent_policies") or []:
-        lines.append(
-            f"- 意图策略：{p.get('intent_type')} → {p.get('policy_description')}"
-            f"（最高武力等级：{p.get('allowed_max_force')}）"
+            f"- 意图策略：{intent} → 拦截{'√' if p.get('intercept') else '×'}"
+            f"软杀伤{'√' if p.get('soft') else '×'}监视{'√' if p.get('monitor') else '×'}"
+            f"（{p.get('note')}）"
         )
     return "\n".join(lines)
 

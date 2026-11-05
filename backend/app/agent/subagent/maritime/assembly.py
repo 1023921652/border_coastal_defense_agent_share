@@ -24,11 +24,12 @@ from app.situation.repository import new_situation_id, save_card
 
 logger = logging.getLogger(__name__)
 
-# 威胁等级 → 全局等级映射（与 operator synthesis._GLOBAL_BY_THREAT 同口径）
+# 威胁等级 → 全局等级映射（与 operator synthesis 计数定级同口径；
+# 2026-11 规范 v2 四级：low/moderate/high/severe）
 _GLOBAL_BY_THREAT = {
     "low": ("low", "低"),
-    "moderate": ("normal", "普通"),
-    "high": ("important", "重要"),
+    "moderate": ("moderate", "一般"),
+    "high": ("high", "重要"),
     "severe": ("severe", "严重"),
 }
 _LEVEL_ORDER = {"low": 0, "moderate": 1, "high": 2, "severe": 3}
@@ -66,6 +67,9 @@ def build_matrix(
             else "ok"
         )
         schema = t.get("schema") or {}
+        # features_summary 新契约（2026-11 规范 v2）：cpa/tcpa 收敛进
+        # primary_asset 子对象；maneuver 取分域中文标签
+        pa = feat.get("primary_asset") or {}
         matrix[tid] = vars(TargetSnapshot(
             target_id=tid,
             name=threat_res.get("name") or schema.get("name") or tid,
@@ -80,10 +84,10 @@ def build_matrix(
             threat_level=threat.get("threat_level") or "low",
             threat_level_label=threat.get("level_label") or "低",
             primary_asset=threat.get("primary_asset") or "",
-            zone=feat.get("zone") or "公海/无管制区",
-            maneuver=feat.get("maneuver") or "常规巡航",
-            cpa=float(feat.get("cpa") or 0.0),
-            tcpa=float(feat.get("tcpa") or 0.0),
+            zone=feat.get("zone") or "远域（预警区外）",
+            maneuver=feat.get("maneuver_label") or "常规航行",
+            cpa=float(pa.get("cpa_km") or 0.0),
+            tcpa=float(pa.get("tcpa_s") or 0.0),
             domain=feat.get("domain") or "surface",
             status=status,
         ))
@@ -123,8 +127,8 @@ def build_card_targets(
                 "y": pos[1] if len(pos) > 1 else None,
                 "lon": latest_pos.get("lon"),
                 "lat": latest_pos.get("lat"),
-                "speed": feat.get("speed") if s else latest.get("motion", {}).get("speed"),
-                "heading": feat.get("heading") if s else latest.get("motion", {}).get("heading"),
+                "speed": feat.get("speed_kmh") if s else latest.get("motion", {}).get("speed"),
+                "heading": feat.get("heading_deg") if s else latest.get("motion", {}).get("heading"),
             },
             "domain": m.get("domain", "surface"),
             "status": m.get("status", "ok"),

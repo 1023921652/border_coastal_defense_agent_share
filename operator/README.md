@@ -1,38 +1,123 @@
 # operator——边海防算子服务（:8005）
 
-模拟「外部系统提供的 HTTP 算子」的独立 FastAPI 服务。backend 只通过 HTTP 调用，
-**不 import 本项目任何代码**（真实跨系统边界）。
+模拟「外部系统提供的 HTTP 算子」的独立 FastAPI 服务（2026-11 规范 v2 契约）。
+backend 只通过 HTTP 调用，**不 import 本项目任何代码**（真实跨系统边界）。
 
-## 四算子（全部确定性规则，无 LLM 依赖）
+## 端点
 
-| 端点（POST） | 实现 | 输入 → 输出 |
+| 端点 | 方法 | 语义 |
 |---|---|---|
-| `/v1/operators/assess-intent` | D-S 证据融合 | TargetSchema + 想定 → `{intent, features_summary, …}` |
-| `/v1/operators/evaluate-threat` | C1-C4 多准则加权 | TargetSchema + 想定（+意图） → `{threat, intent, features_summary, …}` |
-| `/v1/operators/assess-situation` | 多目标聚合 + 主攻方向聚类 | 全量目标 + 预计算意图/威胁 → `{global_level, target_summaries, alerts, …}` |
-| `/v1/operators/plan-generation` | 知识图谱分层梯次方案 | 目标 + 想定 + 知识库 → `{plan_text, summary, intercept_plan, …}` |
+| `/api/v1/operators` | GET | 算子清单（name/path/method/description） |
+| `/api/v1/health` | GET | `{"status":"ok"}`（旧 `/health` 保留带 model 字段） |
+| `/api/v1/operators/assess_intent` | POST | 意图研判：E1~E6 证据 BPA + Dempster 逐级融合 + BetP 决策 |
+| `/api/v1/operators/evaluate_threat` | POST | 威胁评估：AHP 准则权重 + 梯形隶属度模糊综合评判 |
+| `/api/v1/operators/assess_situation` | POST | 态势生成：多目标聚合 + 主攻方向聚类 + 分级告警 |
+| `/api/v1/operators/generate_defense_plan` | POST | 方案生成：包线进入时序 + 软硬杀伤分层梯次分配 |
 
-四算子纯无状态参数化：想定（scenario）与知识库（knowledge）由调用方（backend）随请求传入。
-**想定/知识库真相源已迁至 backend**（`backend/app/simulation/knowledge.py`，经
-`GET /api/v3/simulation/scenario|knowledge` 分发）——本项目不再持有数据，只提供算子。
+统一错误体 `{"error":{code,message,operator}}`：400 `INVALID_JSON`/`MISSING_FIELD`/
+`INVALID_ENUM`/`INVALID_VALUE`（替换 FastAPI 默认 422）、404 `OPERATOR_NOT_FOUND`、
+405 `METHOD_NOT_ALLOWED`、413 `PAYLOAD_TOO_LARGE`（10MB）、500 `INTERNAL_ERROR`。
+
+纯无状态参数化：想定（scenario）由请求直传；知识库 knowledge 请求直传或
+`knowledge_dir` 目录加载（`units.json` + `tactics.json`）。**不建内置知识库**——
+真相源在 backend（`app/c2/knowledge.py`，经 `GET /api/v3/simulation/scenario|knowledge` 分发）。
+
+## 单位与精度
+
+- track 点 `{t(s 相对化), x(km东), y(km北), alt(km), speed(km/s)}`；出参
+  `speed_kmh = speed × 3600`
+- 方位角罗盘制（北 0°、东 90°顺时针），文字十六方位格式「北(2°)」「东南(143°)」
+- 一般浮点 round 4 位；features_summary 位置/距离类（position_km/range_km/cpa_km/
+  border_dist_mean_km/distance_km）round 2 位；Infinity/NaN → null
+
+## 关键枚举
+
+- **type 14 种**（域由 type 决定）：air——civil/recon/fighter/bomber/helicopter/
+  cruise_missile/anti_ship_missile/uav/unknown；surface——destroyer/missile_boat/
+  armed_fishing/survey_ship/merchant。**域别影响证据规则与紧迫度尺度**
+- **意图 8 类**：normal_transit 正常通行 / patrol 巡察巡逻 / recon 观察侦察 /
+  approach 接近进入 / shadowing 跟踪监视 / evading 规避逃逸 / suspicious 可疑活动 /
+  confrontation 对抗活动
+- **威胁 4 级**（左闭右开）：<0.32 low 低 / [0.32,0.55) moderate 一般 /
+  [0.55,0.75) high 重要 / ≥0.75 severe 严重
+- **zones kind 6 种**：圆（center+radius）——early_warning 预警区 / identification
+  识别区 / alert 告警圈；带（baseline+band_width）——territorial_sea 领海 /
+  contiguous_zone 毗连区 / eez 专属经济区。重叠取最深（alert＞identification＞
+  early_warning，带状同理由内向外）
+- **maneuver 5 枚举**（分域中文标签，水面为航行措辞）：straight/loiter/snake/dive/erratic
 
 ## 算法速览
 
-- **公共特征层**（`operators/features.py`）：一次 O(n) 遍历产出标签覆盖占比 / 最近 k 点标签集 /
-  sog 统计 / cog 环绕归一转向 / 徘徊指数（1−首尾直线距/路径累计距，局部平面近似）。
-- **意图**：决策表首条命中即出。直接证据（ais_off / geo_violation / cpa_alarm 标签）置信度
-  ≥0.78——保证 backend Gate 意图突变事件（0.7 置信度门）可触发；运动学推断（逃逸 / 侦察）压
-  0.55~0.78 防误报。「群组协同」无单目标证据路径，永不输出。flag 修正 black +0.05 / white −0.05。
-- **威胁**：意图 ≤38 / 区域 ≤30 / 名单 0-15 / 运动 ≤15 / 趋势 ≤8；意图置信度 <0.6 时该项减半；
-  区域区分「当前仍越界 30 / 曾越界已离开 20 / CPA 告警 12」。等级锚点 low 0-39 / medium 40-69 /
-  high 70-84 / critical 85-100（与 backend Gate 升级线 75 / 降级线 60 迟滞耦合）。
-  不变量：`sum(factors.weight) == threat_score`（溢出逐因子截断到 100）。
-  锚点场景：black+抵近+当前越界+持续异常 = 38+30+15+8 = **91 critical**。
-- **综合**：`global_index = round(0.5×top_score + 0.3×min(20×高危数, 60) + 0.2×异常密度分)`；
-  异常密度 = min(4, len(tags)+2×geo_violation) 均值 ×25；focus_order 按（等级降序，black 在前，
-  分数降序，id 稳定序）；summary 三态模板（高危 / 中危 / 平稳 + 全降级兜底）。
+### 分域（air / surface）
 
-铁律：三算子纯函数、无 IO、同输入同输出（可复现、可单测）；单算子响应 <10ms。
+目标域由 type 唯一决定（`TYPE_INFO` 硬表）。域别在三处生效：
+E3 剖面证据规则（空中看高度剖面、水面看离岸与所处 zone）、C3 时空紧迫分域尺度
+（空中距离档 15/30/60km·时间档 300/900/1800s，水面 5/10/20km·600/1800/3600s——
+空中速度尺度大时间窗短）、告警文案（空域事件 / 海域事件）。
+
+### 意图（E1~E6 BPA + Dempster + BetP）
+
+六证据（`operators/intent.py`，mass 系数集中模块头常量表）：
+
+| 证据 | 来源 | 典型命题 |
+|---|---|---|
+| E1 类型敌我 | type × iff 查表 | fighter+hostile → {confrontation,approach}；merchant+friendly → {normal_transit} |
+| E2 逼近态势 | CPA/TCPA/closing + enemy_side 向心修正 | 逼近 → {approach,confrontation}；远离 → {evading,normal_transit} |
+| E3 高度/海域剖面 | **分域**：air 高度剖面 / surface zone kind | 低空 → {approach,evading}；禁区 → {approach,confrontation} |
+| E4 机动模式 | maneuver 枚举直判 | loiter → {recon,shadowing}；snake/erratic → {suspicious,evading} |
+| E5 速度剖面 | 末段运动学（近段=后段 50%） | 末段加速 → {approach,confrontation}；匀高速 → {evading,shadowing} |
+| E6 边境平行 | 近段航向与 border 段夹角 + 敌我 | 平行贴近 → {shadowing,suspicious}；无关 → m(Θ)=1 |
+
+- 融合：E1⊗E2⊗…⊗E6 逐级 Dempster 组合，记录 E2~E6 共 5 个冲突系数 K → `conflicts`
+- **冲突退化**：单步 K>0.95 放弃该步融合、m(Θ) 加重（不崩、可复现）
+- **BetP 决策**：`betp(A) = m(A) + m(Θ)/8`（8 类意图均摊）；输出 primary/confidence/
+  margin（主−次）/uncertainty(mΘ)/ambiguous（置信<0.30 或 裕度<0.07 或 不确定>0.40，
+  此时 primary_label=「意图待定」）
+
+### 威胁（AHP + 模糊综合评判）
+
+`operators/threat.py`：
+
+- C1 目标能力（type 先验 + rcs 隐身修正）/ C2 意图威胁（BetP 加权意图攻击性 ×iff 修正）/
+  C3 时空紧迫（**分域尺度**距离档+时间档+closing）/ C4 要地价值（首要要地 importance，
+  警戒圈内直取、圈外距离衰减）
+- AHP 4×4 判断矩阵幂迭代求权（权重 (0.16,0.47,0.28,0.10)，CR=0.012<0.1）；**模块加载期
+  CR 复核，≥0.1 启动抛错 fail-fast**（防常量被误改静默产出非法权重）
+- 四档梯形隶属度（相邻档互补）→ 加权平均算子 M(·,⊕) → 等级质心 {0.10,0.40,0.65,0.90}
+  加权和 → 线性归一 [0,1] → 四级等级（0.32/0.55/0.75 阈值）
+
+### 态势（`operators/synthesis.py`）
+
+- 全局定级计数规则：最高 ≥0.75 或 ≥0.55 目标数 ≥2 → severe；≥0.55 → high；
+  ≥0.32 → moderate；否则 low
+- 主攻方向：threat≥0.55 目标方位**加权圆统计**；合矢量模长/权和=方向一致性系数，
+  ≥0.7 出单方向文本「南(181°)（方向一致性 1.00）」+ bearing；否则 60° 扇区分簇出
+  「多方向威胁：东南(143°)[T5]、北(2°)[T4]」+ bearing=null
+- 要地威胁映射（按各目标 primary_asset 口径取最大）、处置优先级（指数降序、同分 TCPA 升序）
+- 告警四类文案：红/橙/黄分级（≥0.75/0.55/0.32）、空域/海域事件（敌/不明进入识别区/
+  告警圈/领海/毗连区）、持续监视（敌/不明沿基线平行活动）
+
+### 方案（`operators/plan.py`）
+
+- **包线时序**：目标速度矢量线性外推，逐候选单元解「进 range_km 环时刻 t_in」（一元二次
+  最小非负根）；`launch_t = max(reaction_s, t_in − 飞行时间)`；软杀伤瞬时（intercept=launch）
+- **分层预算**：threat≥0.32 且 policy.soft → layer0 软杀伤先导；硬杀伤层数上限
+  n_max = index≥0.75?3 : ≥0.55?2 : 1，打击力修正（该目标可用 Σpk≥0.85 →+1 封顶 3、
+  <0.4 → 封顶 1）；第 1 层远程 → 第 2 层中程 → 第 3 层末端逐层择优（同层 pk_effective
+  最高、跨层分散单元）
+- **特征衰减**：feature_rules.degrade 对 pk 乘系数（超低空突防/蛇形机动等，由
+  features 判定命中）
+- **资源台账**：弹药（magazine，-1 不限）与交战通道（simultaneous）全局扣减
+- intent_policies[primary_intent] 驱动：对抗 → 软硬分层梯次、巡察 → 仅监视不暴露火力、
+  正常通行/我方 → 不分配；monitor_only 目标 t=0 进 timeline（持续监视，不暴露火力单元）
+- `cumulative_pk = 1 − Π(1−pkᵢ)`（含软杀伤）；graph_nodes/graph_edges 为知识图谱
+  units+capabilities+assets+targets 与引用边计数（实现口径）
+
+### 链式回灌
+
+intent_result（接口 2）/ intent_results + threat_results（接口 3/4）按目标 id 回灌；
+回灌目标跳过内部重复计算，**聚合结论与全内部计算一致**（测试锁定）；回灌键与 targets
+不匹配的目标走内部计算（混合模式）；回灌值结构非法 → 400 INVALID_VALUE。
 
 ## 运行
 
@@ -40,19 +125,24 @@
 cd operator
 uv sync
 uv run fastapi dev --port 8005
+uv run pytest tests/ -q   # 63 用例（错误码矩阵/D-S 性质/分层预算/回灌一致性）
 ```
 
-- 配置：`.env`（从 `.env.example` 复制；env 变量统一 `OPERATOR_ 前缀`，与 backend 互不干扰；
-  仅日志级别一项）
-- 失败语义：请求 schema 校验失败 422（全部 `extra="forbid"`）；`/health` 返回
-  `{"status": "ok", "model": "deterministic-v2"}`（model 字段保留防探测方破坏）
+- 配置：`.env`（env 变量统一 `OPERATOR_ 前缀`；仅日志级别一项）
+- 铁律：四算子纯函数、无 IO、同输入同输出（可复现、可单测）；单算子响应 <10ms
 
 ## 结构
 
 ```
 app/
-  main.py       入口：lifespan + 四端点
+  main.py       入口：四端点 + 清单/health + 统一异常处理器 + 413 + 分层精度出口
   config.py     pydantic-settings（OPERATOR_ 前缀）
-  schemas.py    四算子契约（TrackPoint 与 backend tracks 契约镜像）
-  operators/    features（公共特征层）/ intent / threat / synthesis / coa
+  errors.py     OperatorHttpError（算子层业务错误）
+  schemas.py    四算子契约（14 type / 8 意图 / 6 zone kind / knowledge 模型 / normalize_numbers）
+  operators/
+    features.py   公共特征层（分域/近段/maneuver/十六方位/zone 最深/CPA-TCPA）
+    intent.py     E1~E6 BPA 构造 + Dempster 融合 + BetP（冲突退化）
+    threat.py     AHP + 梯形隶属度模糊综合评判（CR fail-fast）
+    synthesis.py  全局定级 / 主攻方向 / 要地映射 / 告警四类
+    plan.py       包线时序 / 分层预算 / 资源台账 / knowledge_dir 双文件加载
 ```

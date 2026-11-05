@@ -5,9 +5,18 @@
 故障时的降级数据源（``aget_*`` 失败回退）。坐标/数据模式/历史说明段保留。
 
 坐标系：以指挥所 (lon 121.62, lat 31.20) 为原点的局部笛卡尔平面，
-x 向东、y 向北，单位 km；速度 m/s。经纬度仅前端展示层使用，算子侧一律
+x 向东、y 向北，单位 km；经纬度仅前端展示层使用，算子侧一律
 消费 x/y。模拟器 x/y 换算基准（app/simulation/script.py 的 ORIGIN_LON/LAT）
 须与本模块数据保持一致。
+
+数据契约对齐 2026-11 规范 v2（operator app/schemas.py 镜像）：
+- Zone 带 kind 6 枚举（圆：early_warning/identification/alert；带：
+  territorial_sea/contiguous_zone/eez），几何形态由 kind 决定；
+- Scenario 带 enemy_side（north/south）/border_label/name 缺省值；
+- 知识库 units（kind hard|soft + domain + capabilities 引用字典键 +
+  range_km/reaction_s/intercept_speed_mps/magazine/simultaneous）+
+  capabilities 字典 + feature_rules（特征名→能力衰减映射）+
+  intent_policies（意图 8 类→{intercept,soft,monitor,note}）。
 
 数据模式：
 - 常量模式（默认）：DEFAULT_* 内嵌常量，启动零外部依赖；
@@ -20,7 +29,7 @@ x 向东、y 向北，单位 km；速度 m/s。经纬度仅前端展示层使用
 经 HTTP 拉取层消费）；后迁入 backend ``app/simulation/knowledge.py``；现随 c2
 接口层永久化迁入本包——``app/simulation`` 整体下线时本模块保留。
 
-消费契约：算子（operator plan_generation）仍收 scenario/knowledge 参数——
+消费契约：算子（operator generate_defense_plan）仍收 scenario/knowledge 参数——
 无状态设计不变，数据由调用方（graph / coa 工具）从本模块取后传入。
 """
 from __future__ import annotations
@@ -29,7 +38,7 @@ import copy
 import json
 import logging
 from pathlib import Path
-from typing import Any, List, Literal, Optional, TypeVar
+from typing import Any, Dict, List, Literal, Optional, TypeVar
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -39,8 +48,8 @@ from app.core.config import settings
 logger = logging.getLogger(__name__)
 
 # 数据版本（人工递增；GET 分发信封与日志观测对齐用）
-SCENARIO_VERSION = "2026.11.04-1"
-KNOWLEDGE_VERSION = "2026.11.04-1"
+SCENARIO_VERSION = "2026.11.05-1"
+KNOWLEDGE_VERSION = "2026.11.05-1"
 
 
 # ============ 数据契约模型（extra=forbid，自 operator schemas 平移）============
@@ -53,36 +62,55 @@ class _StrictModel(BaseModel):
 class Asset(_StrictModel):
     """防护要地/核心保卫资产"""
 
-    name: str = Field(..., description="要地名称 (如 '指挥中心', '海底光缆禁锚区')")
+    name: str = Field(..., description="要地名称 (如 '值班警戒锚地', '海上油气平台')，全局唯一")
     x: float = Field(..., description="要地 X 坐标 (km)")
     y: float = Field(..., description="要地 Y 坐标 (km)")
     importance: float = Field(..., ge=0.0, le=1.0, description="战略重要度权重 [0, 1]")
     alert_radius: float = Field(..., gt=0.0, description="防空/海防警戒触发半径 (km)")
 
 
-class Zone(_StrictModel):
-    """防空/海防管控区域，支持多边形（圆 / 带二选一）"""
+# kind → (形态 circle|band, 中文标签)
+_ZONE_KIND_INFO: Dict[str, tuple[str, str]] = {
+    "early_warning": ("circle", "预警区"),
+    "identification": ("circle", "识别区"),
+    "alert": ("circle", "告警圈"),
+    "territorial_sea": ("band", "领海"),
+    "contiguous_zone": ("band", "毗连区"),
+    "eez": ("band", "专属经济区"),
+}
 
-    name: str = Field(..., description="区域名称 (如 '禁飞区', '外围监控带')")
+
+class Zone(_StrictModel):
+    """防空/海防管控区域：kind 决定几何形态（圆/带二选一）"""
+
+    name: str = Field(..., description="区域名称 (如 '领海禁航区', '海上巡逻警戒带')")
+    kind: Literal[
+        "early_warning", "identification", "alert",
+        "territorial_sea", "contiguous_zone", "eez",
+    ] = Field(..., description="区域类别枚举（6 种）")
     center: Optional[List[float]] = Field(
         None, min_length=2, max_length=2, description="圆形区域圆心 [x, y]"
     )
     radius: Optional[float] = Field(None, gt=0.0, description="圆形区域半径 (km)")
     baseline: Optional[List[List[float]]] = Field(
-        None, description="带状区域基准线折线点集"
+        None, min_length=2, description="带状区域基准线折线点集"
     )
     band_width: Optional[float] = Field(None, gt=0.0, description="带状区域缓冲带宽 (km)")
 
     @model_validator(mode="after")
-    def _shape_two_choose_one(self) -> "Zone":
-        """圆（center+radius）与带（baseline+band_width）必须恰给一套：
-        都缺无法判定归属、都全无法取舍——启动期当场暴露。"""
+    def _shape_match_kind(self) -> "Zone":
+        """几何形态与 kind 匹配：圆 kind 须 center+radius 禁带参数、带 kind 反之。"""
+        shape = _ZONE_KIND_INFO[self.kind][0]
         circle = self.center is not None and self.radius is not None
         band = self.baseline is not None and self.band_width is not None
-        if circle == band:  # 同真（都给）或同假（都缺/半给）
-            raise ValueError(
-                f"区域 {self.name!r} 形状参数须二选一：圆(center+radius) / 带(baseline+band_width)"
-            )
+        if shape == "circle" and not circle:
+            raise ValueError(f"区域 {self.name!r} kind={self.kind} 为圆形区域，须提供 center+radius")
+        if shape == "circle" and band:
+            raise ValueError(f"区域 {self.name!r} kind={self.kind} 为圆形区域，不应提供 baseline/band_width")
+        if shape == "band" and not band:
+            raise ValueError(f"区域 {self.name!r} kind={self.kind} 为带状区域，须提供 baseline+band_width")
+        if shape == "band" and circle:
+            raise ValueError(f"区域 {self.name!r} kind={self.kind} 为带状区域，不应提供 center/radius")
         return self
 
 
@@ -92,74 +120,89 @@ class Scenario(_StrictModel):
     center: List[float] = Field(
         ..., min_length=2, max_length=2, description="坐标系原点 [x, y] (km)"
     )
-    assets: List[Asset] = Field(..., description="防护要地列表")
+    assets: List[Asset] = Field(..., description="防护要地列表（name 全局唯一）")
     border: List[List[float]] = Field(..., description="边境线/领海基线折线点集 [[x, y], ...]")
     zones: List[Zone] = Field(default_factory=list, description="防空/海防管控区域列表")
-    # 地方威胁来自哪个方向
-    enemy_side: Optional[str] = Field(None, description="威胁侧方位 (如 'east', 'north-west')")
-    border_label: Optional[str] = Field(None, description="基线/国界名称")
-    name: Optional[str] = Field(None, description="想定名称")
+    name: str = Field("LLM 算子想定", description="想定名称")
+    enemy_side: Literal["north", "south"] = Field(
+        "north", description="敌方威胁来向（向心/背离基线方向修正用）"
+    )
+    border_label: str = Field("边境线（敌侧）", description="基线/国界名称")
 
     @model_validator(mode="after")
-    def _border_min_points(self) -> "Scenario":
+    def _border_and_assets(self) -> "Scenario":
         if len(self.border) < 2:
             raise ValueError("border 基线折线至少 2 个点")
+        names = [a.name for a in self.assets]
+        dup = {n for n in names if names.count(n) > 1}
+        if dup:
+            raise ValueError(f"assets 要地名称须唯一，重复: {sorted(dup)}")
         return self
 
 
 class DefenseUnit(_StrictModel):
-    """防御装备/海巡勤务实体 (知识图谱节点)"""
+    """防御装备实体（知识图谱 unit 节点）"""
 
-    uid: str = Field(..., description="装备唯一编号 (如 'UNIT-CG-3102')")
-    name: str = Field(..., description="装备名称 (如 '海巡3102执法艇', '红旗-9防空连')")
-    kind: str = Field(..., description="装备类型 (如 '无人机', '无人艇')")
-    # 它驻扎/保护的要地名称。算子会自动从 scenario.assets 里查出该要地的坐标，作为该装备的阵地坐标。
-    asset: str = Field(..., description="部署要地名称 (坐标由算子自动通过 scenario.assets 匹配)")
-    # 如果是不在固定要地的移动巡逻艇等，用这个字段记录它的当前坐标 [x, y]。
-    current_pos: Optional[List[float]] = Field(
-        None, description="装备当前经纬度或笛卡尔坐标 [x, y]"
+    uid: str = Field(..., description="装备唯一编号 (如 'UNIT-CG-01')")
+    name: str = Field(..., description="装备名称 (如 '海警执法艇', '无人拦截艇')")
+    kind: Literal["hard", "soft"] = Field(..., description="硬杀伤 / 软杀伤")
+    domain: Literal["air", "surface"] = Field(..., description="适战域（air/surface）")
+    asset: str = Field(..., description="驻扎/依托要地名称（坐标经 scenario.assets 匹配）")
+    capabilities: List[str] = Field(
+        ..., min_length=1, description="具备的能力名列表（引 capabilities 字典键）"
     )
-    max_speed: Optional[float] = Field(None, description="最大航速/机动速度")
-    magazine: int = Field(1, description="装备最大可用弹药/器材库存量")
+    range_km: float = Field(..., gt=0.0, description="作战半径 (km)")
+    reaction_s: float = Field(..., ge=0.0, description="反应时间 (s)")
+    intercept_speed_mps: float = Field(
+        ..., ge=0.0, description="拦截弹/处置器平均速度 (m/s)；软杀伤恒 0（瞬时作用）"
+    )
+    magazine: int = Field(..., ge=-1, description="弹药/器材库存；-1 表示不限")
+    simultaneous: int = Field(..., ge=1, description="同时交战通道数")
 
 
 class CapabilitySpec(_StrictModel):
-    """能力-目标匹配矩阵"""
+    """能力规格（capabilities 字典值：能力-目标匹配 + 杀伤概率 + 防御层级）"""
 
-    unit_uid: str = Field(..., description="关联防御单元 uid")
-    capability_name: str = Field(..., description="能力名称 (如 'VHF安全通告', '中程防空拦截')")
-    engages: List[str] = Field(..., description="适配打击/管制的物理目标类型列表")
-    pk: float = Field(..., ge=0.0, le=1.0, description="基准处置成功率/单发杀伤概率 Pk")
-    soft: bool = Field(True, description="是否为软杀伤/非致命通信手段")
-    # （防御层级 / 纵深梯次防御）：现代防御绝不是一锤子买卖，而是层层设卡
-    layer: Literal["outer", "middle", "inner", "terminal"] = Field(
-        ..., description="防御处置层级 (远界/中界/近界/末端)"
-    )
+    label: str = Field(..., description="能力中文标签")
+    engages: List[str] = Field(..., description="适配打击/管制的目标类型列表（14 枚举）")
+    pk: float = Field(..., gt=0.0, le=1.0, description="基准单发杀伤/处置概率 Pk")
+    soft: bool = Field(..., description="是否为软杀伤/非致命手段")
+    layer: int = Field(..., ge=0, le=3, description="防御层级（0 软杀伤先导 / 1 远程 / 2 中程 / 3 末端）")
 
 
 class FeatureRule(_StrictModel):
-    """特征消减与工况衰减规则"""
+    """特征消减规则（feature_rules 字典值）"""
 
-    condition: str = Field(..., description="触发条件表达式 (如 'rcs < 0.1', 'wave_height > 1.5')")
-    degrade_factor: float = Field(..., ge=0.0, le=1.0, description="能力成功率/航速衰减系数")
-    affected_capability: str = Field(..., description="受影响的能力名称")
+    label: str = Field(..., description="特征中文标签 (如 '低空掠海')")
+    degrade: Dict[str, float] = Field(..., description="能力名 → 衰减系数映射 (0, 1]")
 
 
 class IntentPolicy(_StrictModel):
-    """意图-处置行动策略规则"""
+    """意图-处置策略（intent_policies 字典值）"""
 
-    intent_type: str = Field(..., description="意图枚举 (如 'benign', 'recon', 'attack')")
-    policy_description: str = Field(..., description="处置策略策略指导原则说明")
-    allowed_max_force: str = Field(..., description="允许采取的最大武力/处置等级")
+    intercept: bool = Field(..., description="是否允许硬杀伤拦截")
+    soft: bool = Field(..., description="是否实施软杀伤（电磁压制/通告驱离等）")
+    monitor: bool = Field(..., description="是否跟踪监视")
+    note: str = Field(..., description="策略指导说明")
 
 
 class DefenseKnowledge(_StrictModel):
     """防御知识图谱 JSON 直传对象"""
 
-    units: List[DefenseUnit] = Field(..., description="我方防御实体装备阵列")
-    capabilities: List[CapabilitySpec] = Field(..., description="装备作战能力矩阵")
-    feature_rules: List[FeatureRule] = Field(default_factory=list, description="战场工况衰减规则")
-    intent_policies: List[IntentPolicy] = Field(default_factory=list, description="意图处置行动策略映射")
+    units: List[DefenseUnit] = Field(..., description="我方防御装备实体阵列")
+    capabilities: Dict[str, CapabilitySpec] = Field(..., description="能力规格字典 {能力名: 规格}")
+    feature_rules: Dict[str, FeatureRule] = Field(default_factory=dict, description="特征消减规则字典")
+    intent_policies: Dict[str, IntentPolicy] = Field(
+        default_factory=dict, description="意图处置策略字典 {意图8类: 策略}"
+    )
+
+    @model_validator(mode="after")
+    def _refs_consistent(self) -> "DefenseKnowledge":
+        for u in self.units:
+            for cap in u.capabilities:
+                if cap not in self.capabilities:
+                    raise ValueError(f"装备 {u.uid!r} 能力 {cap!r} 未在 capabilities 字典中定义")
+        return self
 
 
 # ============ 内置常量（默认数据；文件模式可覆盖）============
@@ -172,101 +215,132 @@ DEFAULT_SCENARIO: dict = {
     "center": [0.0, 0.0],
     "name": "南海重点管辖海域·无人装备跨域协同想定",
     "border_label": "领海线",
-    # 海上执法场景无固定敌对方（目标是走私/违规船只），威胁方向不预设
-    "enemy_side": None,
+    # 领海线置于画布南缘：走私快艇自南侧外侧向内侧（北）突防的叙事基准
+    "enemy_side": "south",
     "assets": [
         # 执法艇指挥位/被保护核心——「1+1+1」编成的指挥母船锚泊点
         {"name": "值班警戒锚地", "x": 0.0, "y": 0.0, "importance": 1.0, "alert_radius": 12.0},
         {"name": "海上油气平台", "x": -7.0, "y": 8.0, "importance": 0.8, "alert_radius": 8.0},
         {"name": "重点管辖航路枢纽", "x": 9.0, "y": 5.0, "importance": 0.6, "alert_radius": 8.0},
     ],
-    # 领海线置于画布南缘：走私快艇自线外侧（南）向内侧（北）突防的叙事基准
     "border": [
         [-20.0, -10.0], [-8.0, -7.0], [0.0, -6.0], [8.0, -7.0], [20.0, -10.0],
     ],
     "zones": [
-        # 名称含「禁航」→ 命中意图区域证据核心区关键词（operator 零改动达成
-        # 闯区攻击证据）；覆盖要地群与锚地，目标航线穿越其南缘
-        {"name": "领海禁航区", "center": [0.0, 4.0], "radius": 9.0},
-        # 巡逻警戒带在禁航区南侧：目标航迹先穿带再入区，证据递进
-        {"name": "海上巡逻警戒带", "baseline": [[-22.0, -4.0], [22.0, -4.0]], "band_width": 4.0},
+        # 领海禁航区（告警圈）：覆盖要地群与锚地，目标航线穿越其南缘——
+        # kind=alert 命中 E3 海域剖面证据核心禁区档（闯区攻击证据）
+        {"name": "领海禁航区", "kind": "alert", "center": [0.0, 4.0], "radius": 9.0},
+        # 海上巡逻警戒带（毗连区）在禁航区南侧：目标航迹先穿带再入区，证据递进
+        {"name": "海上巡逻警戒带", "kind": "contiguous_zone",
+         "baseline": [[-22.0, -4.0], [22.0, -4.0]], "band_width": 4.0},
     ],
 }
 
 # 「1+1+1」编成三装备（对齐文档平台编成表）：执法艇=指挥/通告/登检，
 # UAV=红外搜索/成像查证/照明取证，USV=警告驱离/封堵/压缩/引导停船。
-# magazine 语义重定义为「处置批次额度」（海上执法禁用武力，无弹药概念；
-# 硬杀伤=直接处置行动：物理封堵/压缩/登检）。
+# magazine 语义为「处置批次额度」（海上执法禁用武力，无弹药概念；
+# 硬杀伤=直接处置行动：物理封堵/压缩/登检）。layer 执法化映射：
+# 软手段（侦察/通告/警告）=0 软杀伤先导；封堵/压缩=2 中程；停船管控/
+# 登临检查=3 末端（执法场景无远程火力，layer 1 空）。
 DEFAULT_DEFENSE_KNOWLEDGE: dict = {
     "units": [
-        # 海警执法艇（指挥母船）：23kn≈12m/s，4 个登检/通告处置批次
-        {"uid": "UNIT-CG-01", "name": "海警执法艇", "kind": "执法艇",
-         "asset": "值班警戒锚地", "max_speed": 12.0, "magazine": 4},
-        # 舰载侦察无人机（大疆 M300 RTK·H20T 吊舱）：~82km/h≈23m/s
-        {"uid": "UNIT-UAV-01", "name": "舰载侦察无人机", "kind": "无人机",
-         "asset": "值班警戒锚地", "max_speed": 23.0, "magazine": 6},
+        # 海警执法艇（指挥母船）：23kn≈12m/s，登检/通告处置批次 4
+        {"uid": "UNIT-CG-01", "name": "海警执法艇", "kind": "hard", "domain": "surface",
+         "asset": "值班警戒锚地", "capabilities": ["VHF双语通告", "抵近引导", "登临检查"],
+         "range_km": 12.0, "reaction_s": 120.0, "intercept_speed_mps": 12.0,
+         "magazine": 4, "simultaneous": 2},
+        # 舰载侦察无人机（大疆 M300 RTK·H20T 吊舱）：~82km/h≈23m/s，软杀伤瞬时
+        {"uid": "UNIT-UAV-01", "name": "舰载侦察无人机", "kind": "soft", "domain": "air",
+         "asset": "值班警戒锚地", "capabilities": ["红外广域搜索", "抵近成像侦察", "LED照明警告"],
+         "range_km": 15.0, "reaction_s": 30.0, "intercept_speed_mps": 0.0,
+         "magazine": 6, "simultaneous": 2},
         # 无人拦截艇（云洲 L30·光电转塔+声光警告器）：30kn≈15m/s
-        {"uid": "UNIT-USV-01", "name": "无人拦截艇", "kind": "无人艇",
-         "asset": "值班警戒锚地", "max_speed": 15.0, "magazine": 4},
+        {"uid": "UNIT-USV-01", "name": "无人拦截艇", "kind": "hard", "domain": "surface",
+         "asset": "值班警戒锚地",
+         "capabilities": ["声光警告驱离", "航线封堵拦截", "S形航线压缩截停", "引导停船管控"],
+         "range_km": 8.0, "reaction_s": 60.0, "intercept_speed_mps": 15.0,
+         "magazine": 4, "simultaneous": 2},
     ],
-    "capabilities": [
-        # ---- 软杀伤（警告/查证/侦察，不扣批次额度）----
-        # layer 语义执法化：outer 预警圈 / middle 处置圈 / inner 拦截圈 / terminal 接触圈
-        {"unit_uid": "UNIT-UAV-01", "capability_name": "红外广域搜索",
-         "engages": ["fishing", "cargo", "tanker", "patrol", "smuggling_boat"],
-         "pk": 0.70, "soft": True, "layer": "outer"},
-        {"unit_uid": "UNIT-UAV-01", "capability_name": "抵近成像侦察",
-         "engages": ["smuggling_boat", "fishing", "cargo", "tanker", "patrol"],
-         "pk": 0.80, "soft": True, "layer": "middle"},
-        {"unit_uid": "UNIT-UAV-01", "capability_name": "LED照明警告",
-         "engages": ["smuggling_boat", "fishing"],
-         "pk": 0.60, "soft": True, "layer": "middle"},
-        {"unit_uid": "UNIT-USV-01", "capability_name": "声光警告驱离",
-         "engages": ["fishing", "cargo", "tanker", "patrol", "smuggling_boat"],
-         "pk": 0.55, "soft": True, "layer": "middle"},
-        {"unit_uid": "UNIT-CG-01", "capability_name": "VHF双语通告",
-         "engages": ["fishing", "cargo", "tanker", "patrol", "smuggling_boat"],
-         "pk": 0.50, "soft": True, "layer": "middle"},
+    "capabilities": {
+        # ---- 软杀伤（警告/查证/侦察，layer 0 先导）----
+        "红外广域搜索": {
+            "label": "红外广域搜索",
+            "engages": ["armed_fishing", "merchant", "missile_boat", "destroyer", "survey_ship"],
+            "pk": 0.70, "soft": True, "layer": 0},
+        "抵近成像侦察": {
+            "label": "抵近成像侦察",
+            "engages": ["armed_fishing", "merchant", "destroyer", "survey_ship"],
+            "pk": 0.80, "soft": True, "layer": 0},
+        "LED照明警告": {
+            "label": "LED照明警告",
+            "engages": ["armed_fishing", "merchant"],
+            "pk": 0.60, "soft": True, "layer": 0},
+        "声光警告驱离": {
+            "label": "声光警告驱离",
+            "engages": ["armed_fishing", "merchant", "missile_boat", "destroyer", "survey_ship"],
+            "pk": 0.55, "soft": True, "layer": 0},
+        "VHF双语通告": {
+            "label": "VHF双语通告",
+            "engages": ["armed_fishing", "merchant", "missile_boat", "destroyer", "survey_ship"],
+            "pk": 0.50, "soft": True, "layer": 0},
+        "抵近引导": {
+            "label": "抵近引导",
+            "engages": ["armed_fishing", "merchant"],
+            "pk": 0.70, "soft": True, "layer": 0},
         # ---- 硬杀伤=直接处置行动（物理封堵/压缩/登检，扣批次额度）----
-        {"unit_uid": "UNIT-USV-01", "capability_name": "航线封堵拦截",
-         "engages": ["smuggling_boat", "fishing", "missile_boat"],
-         "pk": 0.85, "soft": False, "layer": "middle"},
-        {"unit_uid": "UNIT-USV-01", "capability_name": "S形航线压缩截停",
-         "engages": ["smuggling_boat", "fishing"],
-         "pk": 0.75, "soft": False, "layer": "inner"},
-        {"unit_uid": "UNIT-USV-01", "capability_name": "引导停船管控",
-         "engages": ["smuggling_boat", "fishing"],
-         "pk": 0.80, "soft": False, "layer": "terminal"},
-        {"unit_uid": "UNIT-CG-01", "capability_name": "登临检查",
-         "engages": ["smuggling_boat", "fishing", "cargo"],
-         "pk": 0.90, "soft": False, "layer": "terminal"},
-    ],
-    "feature_rules": [
-        # 32 节≈16.5m/s 高速目标封堵难；小目标（15m 快艇 rcs 0.3）红外发现难
-        {"condition": "speed > 15", "degrade_factor": 0.8,
-         "affected_capability": "航线封堵拦截"},
-        {"condition": "rcs < 0.5", "degrade_factor": 0.9,
-         "affected_capability": "红外广域搜索"},
-        {"condition": "speed > 10", "degrade_factor": 0.85,
-         "affected_capability": "S形航线压缩截停"},
-    ],
-    "intent_policies": [
-        # ROE 对齐文档：仅侦察警告、禁用武力、USV 保持 50m 安全距离——
-        # allowed_max_force 为文案约束（不抑制算子硬处置），禁武语义由战术库
-        # 与 coa 智能体 prompt 在 LLM 层承接
-        {"intent_type": "benign",
-         "policy_description": "跟踪监视取证，不升级处置",
-         "allowed_max_force": "仅取证监视"},
-        {"intent_type": "recon",
-         "policy_description": "抵近查证+警告驱离（VHF 通告/声光警告），视情升级拦截",
-         "allowed_max_force": "仅侦察警告"},
-        {"intent_type": "feint",
-         "policy_description": "航线封堵拦截，USV 保持 50m 安全距离，严禁碰撞",
-         "allowed_max_force": "物理处置·禁用武力"},
-        {"intent_type": "attack",
-         "policy_description": "全面拦截引导停船+登临检查+通知增援，全程严禁使用武力",
-         "allowed_max_force": "物理处置·禁用武力"},
-    ],
+        "航线封堵拦截": {
+            "label": "航线封堵拦截",
+            "engages": ["armed_fishing", "missile_boat", "merchant"],
+            "pk": 0.85, "soft": False, "layer": 2},
+        "S形航线压缩截停": {
+            "label": "S形航线压缩截停",
+            "engages": ["armed_fishing", "merchant"],
+            "pk": 0.75, "soft": False, "layer": 2},
+        "引导停船管控": {
+            "label": "引导停船管控",
+            "engages": ["armed_fishing", "merchant"],
+            "pk": 0.80, "soft": False, "layer": 3},
+        "登临检查": {
+            "label": "登临检查",
+            "engages": ["armed_fishing", "merchant"],
+            "pk": 0.90, "soft": False, "layer": 3},
+    },
+    # 特征衰减：键名对齐 operator 特征判定（低空掠海=surface 速度>40km/h、
+    # 隐身目标=rcs<0.1、蛇形机动=snake/erratic、高速突防=surface>60km/h）
+    "feature_rules": {
+        "低空掠海": {
+            "label": "低空掠海高速突击",
+            "degrade": {"航线封堵拦截": 0.8, "S形航线压缩截停": 0.85}},
+        "高速突防": {
+            "label": "高速突防",
+            "degrade": {"航线封堵拦截": 0.7}},
+        "蛇形机动": {
+            "label": "蛇形机动规避",
+            "degrade": {"航线封堵拦截": 0.85}},
+        "隐身目标": {
+            "label": "小雷达截面目标",
+            "degrade": {"红外广域搜索": 0.9}},
+    },
+    # 意图处置策略 8 类（ROE 对齐文档：仅侦察警告、禁用武力、USV 保持 50m
+    # 安全距离——禁武语义由 note 文案与 coa 智能体 prompt 在 LLM 层承接）
+    "intent_policies": {
+        "normal_transit": {"intercept": False, "soft": False, "monitor": True,
+                           "note": "正常通行目标：持续监视取证，不升级处置"},
+        "patrol": {"intercept": False, "soft": False, "monitor": True,
+                   "note": "例行巡逻目标：仅监视，不暴露处置编队"},
+        "recon": {"intercept": False, "soft": True, "monitor": True,
+                  "note": "侦察征候：VHF 通告查证+声光警告，全程禁用武力"},
+        "approach": {"intercept": True, "soft": True, "monitor": True,
+                     "note": "持续逼近要地：警告驱离+前置封堵，保持 50m 安全距离"},
+        "shadowing": {"intercept": False, "soft": True, "monitor": True,
+                      "note": "跟踪监视征候：取证监视+VHF 通告查证"},
+        "evading": {"intercept": True, "soft": True, "monitor": True,
+                    "note": "规避逃逸：航线压缩截停，严禁碰撞"},
+        "suspicious": {"intercept": True, "soft": True, "monitor": True,
+                       "note": "可疑活动（疑似走私）：封堵拦截+引导停船检查"},
+        "confrontation": {"intercept": True, "soft": True, "monitor": True,
+                          "note": "对抗活动：全面拦截+登临检查+通知增援，全程严禁使用武力"},
+    },
 }
 
 _ModelT = TypeVar("_ModelT", bound=BaseModel)

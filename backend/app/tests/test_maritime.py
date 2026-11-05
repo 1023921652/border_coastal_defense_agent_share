@@ -51,18 +51,20 @@ class TestClassifyPriority:
     def test_severe_p0(self):
         assert classify_priority("severe") == "P0"
 
-    def test_important_p1(self):
-        assert classify_priority("important") == "P1"
+    def test_high_p1(self):
+        assert classify_priority("high") == "P1"
 
-    def test_normal_p2(self):
-        assert classify_priority("normal") == "P2"
+    def test_moderate_p2(self):
+        assert classify_priority("moderate") == "P2"
 
     def test_low_p2(self):
         assert classify_priority("low") == "P2"
 
     def test_unknown_value_p2(self):
-        """未知值 → P2（宁可不升级）。"""
+        """未知值（含 v2 前旧枚举 important/normal）→ P2（宁可不升级）。"""
         assert classify_priority("critical") == "P2"
+        assert classify_priority("important") == "P2"
+        assert classify_priority("normal") == "P2"
 
     def test_missing_none_p2(self):
         """缺失（None/空串）→ P2。"""
@@ -72,7 +74,7 @@ class TestClassifyPriority:
     def test_case_and_whitespace_normalized(self):
         """大小写/空白归一（operator 契约外漂移容错）。"""
         assert classify_priority(" Severe ") == "P0"
-        assert classify_priority("IMPORTANT") == "P1"
+        assert classify_priority("HIGH") == "P1"
 
 
 # ============ StateGraph：Send 并行 / barrier / 降级 / 每轮必推 ============
@@ -117,6 +119,18 @@ class TestMaritimeGraph:
         obs = {"concurrent": 0, "peak": 0, "threat_intents": [],
                "agent_calls": 0, "writebacks": []}
 
+        # fake 响应体对齐 2026-11 规范 v2 契约：features_summary 带
+        # primary_asset 嵌套（cpa_km/tcpa_s）+ maneuver_label；意图 8 类枚举
+        _FEAT = {
+            "position_km": [1.0, 2.0], "speed_kmh": 72.0, "heading_deg": 300.0,
+            "zone": "识别区", "maneuver": "straight", "maneuver_label": "直线突防",
+            "primary_asset": {"name": "指挥中心", "range_km": 5.0,
+                              "cpa_km": 2.0, "tcpa_s": 600.0, "closing": True},
+            "domain": "surface",
+        }
+        _INTENT = {"primary_intent": "confrontation", "primary_label": "对抗活动",
+                   "confidence": 0.9, "ambiguous": False}
+
         async def fake_af_intent(schema, scenario):
             tid = schema["id"]
             obs["concurrent"] += 1
@@ -127,13 +141,8 @@ class TestMaritimeGraph:
                 raise OperatorError(f"{tid} 算子不可达")
             return {
                 "tid": tid,
-                "intent": {"primary_intent": "attack", "primary_label": "攻击突防",
-                           "confidence": 0.9, "ambiguous": False},
-                "features_summary": {
-                    "position": [1.0, 2.0], "speed": 20.0, "heading": 300.0,
-                    "zone": "公海/无管制区", "maneuver": "直线突防",
-                    "cpa": 2.0, "tcpa": 600.0, "domain": "surface",
-                },
+                "intent": dict(_INTENT),
+                "features_summary": dict(_FEAT),
             }
 
         async def fake_af_threat(schema, scenario, intent_result=None):
@@ -147,20 +156,15 @@ class TestMaritimeGraph:
             if tid in fail_targets:
                 raise OperatorError(f"{tid} 算子不可达")
             index = 0.82 if tid == "T-0" else 0.40
-            level = "severe" if tid == "T-0" else "low"
+            level = "severe" if tid == "T-0" else "moderate"
             return {
                 "tid": tid,
                 "name": "不明导弹快艇",
                 "threat": {"threat_index": index, "threat_level": level,
-                           "level_label": "严重" if tid == "T-0" else "低",
+                           "level_label": "严重" if tid == "T-0" else "一般",
                            "primary_asset": "指挥中心"},
-                "intent": {"primary_intent": "attack", "primary_label": "攻击突防",
-                           "confidence": 0.9, "ambiguous": False},
-                "features_summary": {
-                    "position": [1.0, 2.0], "speed": 20.0, "heading": 300.0,
-                    "zone": "公海/无管制区", "maneuver": "直线突防",
-                    "cpa": 2.0, "tcpa": 600.0, "domain": "surface",
-                },
+                "intent": dict(_INTENT),
+                "features_summary": dict(_FEAT),
             }
 
         async def fake_af_situation(schemas, scenario, intents=None, threats=None):
@@ -182,8 +186,9 @@ class TestMaritimeGraph:
                 "alerts": ["【红】T-0 敌性目标抵近指挥中心"],
                 "target_summaries": [
                     {"tid": s["id"], "name": "不明导弹快艇", "type": "missile_boat",
-                     "type_label": "导弹快艇", "iff": "hostile" if s["id"] == "T-0" else "unknown",
-                     "features_summary": {"position": [1.0, 2.0], "speed": 20.0, "heading": 300.0},
+                     "type_label": "导弹艇", "iff": "hostile" if s["id"] == "T-0" else "unknown",
+                     "features_summary": {"position_km": [1.0, 2.0], "speed_kmh": 72.0,
+                                          "heading_deg": 300.0},
                      "alerts": [f"【红】{s['id']} 越入核心禁区"]}
                     for s in schemas
                 ],
@@ -232,7 +237,7 @@ class TestMaritimeGraph:
         assert result["elapsed"] < 3.0
         # barrier：threat 恰好 N 次（N²=Send 条件出边按实例求值的回归守护）且拿到完整意图
         assert len(obs["threat_intents"]) == 3
-        assert all(intent == "攻击突防" for _, intent in obs["threat_intents"])
+        assert all(intent == "对抗活动" for _, intent in obs["threat_intents"])
         # 每轮必推：智能体降级（None）不影响定级（global severe 映射 → P0）
         assert result["priority"] == "P0"
         assert result["card"] is not None

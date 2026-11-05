@@ -37,17 +37,17 @@ CARD = {
     "generated_at": "2026-10-13T15:00:00+08:00",
     "targets": [
         {
-            "tid": "T-17", "name": "不明导弹快艇", "type": "missile_boat",
-            "type_label": "导弹快艇", "iff": "hostile", "intent_label": "攻击突防",
+            "tid": "T-17", "name": "不明导弹艇", "type": "missile_boat",
+            "type_label": "导弹艇", "iff": "hostile", "intent_label": "对抗活动",
             "intent_confidence": 0.86, "threat_index": 0.82,
             "threat_level": "severe", "threat_level_label": "严重",
             "position": {"x": 1.0, "y": 2.0, "lon": 121.63, "lat": 31.21,
-                         "speed": 20.0, "heading": 300.0},
+                         "speed": 72.0, "heading": 300.0},
             "domain": "surface", "status": "ok",
         },
         {
-            "tid": "T-21", "name": "近海渔船", "type": "fishing",
-            "type_label": "渔船", "iff": "unknown", "intent_label": "徘徊",
+            "tid": "T-21", "name": "近海测量船", "type": "survey_ship",
+            "type_label": "测量船", "iff": "unknown", "intent_label": "可疑活动",
             "intent_confidence": 0.6, "threat_index": 0.30,
             "threat_level": "low", "threat_level_label": "低",
             "position": None, "domain": "surface", "status": "ok",
@@ -63,33 +63,58 @@ CARD = {
 
 # build_target_schema 重建出的 TargetSchema（tools 命名空间 mock 用）
 SCHEMA_T17 = {
-    "id": "T-17", "name": "不明导弹快艇", "type": "missile_boat",
+    "id": "T-17", "name": "不明导弹艇", "type": "missile_boat",
     "iff": "hostile", "rcs": 0.4,
-    "track": [{"t": 1, "x": 1.0, "y": 2.0, "alt": 0.0, "speed": 20.0}] * 2,
+    "track": [{"t": 1, "x": 1.0, "y": 2.0, "alt": 0.0, "speed": 0.02}] * 2,
 }
 
-# af_plan_generation 返回体（operator PlanGenerationOutput 契约；plan_text
-# 应被工具层剔除——LLM 直接在结构化底稿上调整）
+# af_assess_situation 返回体（回灌链用：target_summaries 携带 intent/threat）
+SITUATION_RESULT = {
+    "global_threat_level": "severe", "global_level_label": "严重",
+    "target_summaries": [
+        {"tid": "T-17",
+         "intent": {"primary_intent": "confrontation", "primary_label": "对抗活动",
+                    "confidence": 0.86, "ambiguous": False, "betp": {}, "uncertainty": 0.1},
+         "threat": {"threat_index": 0.82, "threat_level": "severe", "level_label": "严重",
+                    "primary_asset": "指挥中心"}},
+    ],
+}
+
+# af_plan_generation 返回体（operator PlanGenerationOutput 2026-11 规范 v2
+# 契约；plan_text 应被工具层剔除——LLM 直接在结构化底稿上调整）
 OPERATOR_RESULT = {
-    "summary": {"n_targets": 2},
+    "summary": {"n_targets": 2, "n_intercepted": 1, "n_monitored": 1,
+                "n_constrained": 0, "n_skipped": 0,
+                "global_threat_level": "severe", "global_level_label": "严重",
+                "graph_nodes": 8, "graph_edges": 6},
     "target_plans": [
         {
-            "tid": "T-17", "policy_note": "包夹管控", "monitor_only": False,
-            "soft_kill": {"unit": "海巡3102执法艇", "capability": "VHF安全通告",
-                          "effective_pk": 0.5, "execution_time": 60},
+            "tid": "T-17", "name": "不明导弹艇", "intent_label": "对抗活动",
+            "threat_index": 0.82, "threat_level_label": "严重", "tcpa_s": 600.0,
+            "policy_note": "包夹管控", "monitor_only": False, "skip_reason": None,
+            "soft_kill": {"unit_uid": "U-01", "unit_name": "海警执法艇",
+                          "unit_kind": "hard", "unit_asset": "母港A",
+                          "capability": "VHF双语通告", "layer": 0,
+                          "layer_name": "软杀伤先导", "pk_effective": 0.5,
+                          "distance_km": 4.2, "launch_t_s": 30.0,
+                          "intercept_t_s": 30.0, "feasible": True, "reason": ""},
             "intercept_layers": [
-                {"layer": "middle", "unit": "海巡3108执法艇",
-                 "capability": "舰艇抵近查证", "quantity": 1,
-                 "launch_time_offset": 60, "intercept_time_offset": 300,
-                 "effective_pk": 0.75},
+                {"unit_uid": "U-03", "unit_name": "无人拦截艇",
+                 "unit_kind": "hard", "unit_asset": "母港A",
+                 "capability": "航线封堵拦截", "layer": 2,
+                 "layer_name": "第2层·中程", "pk_effective": 0.75,
+                 "distance_km": 6.5, "launch_t_s": 60.0,
+                 "intercept_t_s": 300.0, "feasible": True, "reason": ""},
             ],
-            "actions": [],
+            "cumulative_pk": 0.875,
+            "actions": [{"t_offset_s": 30, "actor": "海警执法艇",
+                         "action": "VHF双语通告开机（对T-17，预计效果50%）"}],
         }
     ],
-    "timeline": [{"tid": "T-17", "t_offset_s": 60, "actor": "海巡3102执法艇",
-                  "action": "VHF 通告"}],
-    "resource_usage": [{"uid": "U-01", "name": "海巡3102执法艇", "kind": "patrol_boat",
-                        "asset": "母港A", "magazine": 2, "used": 1}],
+    "timeline": [{"tid": "T-17", "t_offset_s": 60, "actor": "无人拦截艇",
+                  "action": "第2层·中程·航线封堵拦截发射（T+300s 预计拦截，有效杀伤概率75%）"}],
+    "resource_usage": [{"uid": "U-03", "name": "无人拦截艇", "kind": "hard",
+                        "asset": "母港A", "used": 1, "magazine": 4}],
     "plan_text": PLAN_TEXT,
 }
 
@@ -106,17 +131,22 @@ STRUCTURED_OUT = {
     "resource_usage": [],
 }
 
-# aget_knowledge 返回体样本（service 层 _knowledge_md 格式化源）
+# aget_knowledge 返回体样本（service 层 _knowledge_md 格式化源；2026-11 规范 v2 字典结构）
 KNOWLEDGE = {
-    "units": [{"uid": "U-01", "name": "海巡3102执法艇", "kind": "patrol_boat",
-               "asset": "母港A", "magazine": 2}],
-    "capabilities": [{"unit_uid": "U-01", "capability_name": "VHF安全通告",
-                      "soft": True, "layer": "middle", "pk": 0.5,
-                      "engages": ["fishing", "cargo"]}],
-    "feature_rules": [{"condition": "浪高>1.5m", "affected_capability": "舰艇抵近查证",
-                       "degrade_factor": 0.85}],
-    "intent_policies": [{"intent_type": "attack", "policy_description": "全梯次拦截",
-                         "allowed_max_force": "hard"}],
+    "units": [{"uid": "U-01", "name": "海警执法艇", "kind": "hard", "domain": "surface",
+               "asset": "母港A", "capabilities": ["VHF双语通告", "登临检查"],
+               "range_km": 12.0, "reaction_s": 120.0, "intercept_speed_mps": 12.0,
+               "magazine": 4, "simultaneous": 2}],
+    "capabilities": {
+        "VHF双语通告": {"label": "VHF双语通告", "engages": ["armed_fishing", "merchant"],
+                        "pk": 0.5, "soft": True, "layer": 0},
+        "登临检查": {"label": "登临检查", "engages": ["armed_fishing"],
+                     "pk": 0.9, "soft": False, "layer": 3},
+    },
+    "feature_rules": {"低空掠海": {"label": "低空掠海高速突击",
+                                   "degrade": {"航线封堵拦截": 0.8}}},
+    "intent_policies": {"confrontation": {"intercept": True, "soft": True,
+                                          "monitor": True, "note": "全面拦截+登临检查"}},
 }
 
 
@@ -219,13 +249,15 @@ class TestParseStructured:
 # ============ generate_coa @tool ============
 
 
-def _install_tool_mocks(monkeypatch, *, card="unset", schemas=None, result=None, exc=None):
-    """mock tools 命名空间（查卡 / 重建窗口目标 / plan_generation）。
+def _install_tool_mocks(monkeypatch, *, card="unset", schemas=None, result=None, exc=None,
+                        situation_exc=None):
+    """mock tools 命名空间（查卡 / 重建窗口目标 / 态势回灌 / plan_generation）。
 
     card："unset"→CARD；None→查不到；Exception→DB 故障。
     schemas：{tid: schema|None}（build_target_schema 按卡内 targets 逐个调用）。
+    situation_exc：af_assess_situation 抛错（回灌降级路径——plan 内部自算）。
     """
-    calls = {"plan": []}
+    calls = {"plan": [], "situation": []}
     the_card = CARD if card == "unset" else card
 
     async def fake_get(sid):
@@ -238,16 +270,26 @@ def _install_tool_mocks(monkeypatch, *, card="unset", schemas=None, result=None,
             return dict(SCHEMA_T17, id=tid)
         return schemas.get(tid)
 
-    async def fake_plan(targets, scenario, knowledge):
+    async def fake_situation(schemas_, scenario):
+        calls["situation"].append({"targets": len(schemas_)})
+        if situation_exc:
+            raise situation_exc
+        return SITUATION_RESULT
+
+    async def fake_plan(targets, scenario, knowledge, intent_results=None,
+                        threat_results=None):
         calls["plan"].append({"targets": len(targets),
                               "scenario_name": scenario.get("name"),
-                              "knowledge_units": len(knowledge.get("units") or [])})
+                              "knowledge_units": len(knowledge.get("units") or []),
+                              "intent_results": intent_results,
+                              "threat_results": threat_results})
         if exc:
             raise exc
         return result if result is not None else OPERATOR_RESULT
 
     monkeypatch.setattr(tools_mod, "get_card_by_uuid", fake_get)
     monkeypatch.setattr(tools_mod, "build_target_schema", fake_build)
+    monkeypatch.setattr(tools_mod, "af_assess_situation", fake_situation)
     monkeypatch.setattr(tools_mod, "af_plan_generation", fake_plan)
     return calls
 
@@ -323,7 +365,7 @@ class TestEnvelopeBuilders:
         md = svc._situation_md(CARD)
         assert SID in md and "研判降级" in md  # degraded 提示
         assert "严重" in md  # global_level_label
-        assert "T-17" in md and "攻击突防" in md and "0.82" in md
+        assert "T-17" in md and "对抗活动" in md and "0.82" in md
         # 工具调用指令（situation_id 提取锚点）
         assert "generate_coa" in md and SID in md
         assert "值班员处置指令" not in md  # 无指令时无该段
@@ -447,8 +489,8 @@ class TestGenerateAndDispatch:
         assert "值班员处置指令" in md and sug in md
         assert "值班员处置约束" in md and cons in md
         # 知识库条目式格式化注入（装备/能力事实源）
-        assert "【防御知识库】" in knowledge_md and "海巡3102执法艇" in knowledge_md
-        assert "VHF安全通告" in knowledge_md and "浪高>1.5m" in knowledge_md
+        assert "【防御知识库】" in knowledge_md and "海警执法艇" in knowledge_md
+        assert "VHF双语通告" in knowledge_md and "低空掠海" in knowledge_md
 
     async def test_empty_suggestion_generates_plainly(self, monkeypatch):
         """留空兼容：不注入指令/约束段，按态势数据直接生成。"""

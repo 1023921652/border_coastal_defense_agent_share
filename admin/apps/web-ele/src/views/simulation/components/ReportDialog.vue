@@ -130,7 +130,7 @@ const renderedHtml = computed(() => {
               </ElButton>
             </div>
             <div
-              v-for="(ann, idx) in annotations"
+              v-for="(_ann, idx) in annotations"
               :key="idx"
               class="ann-row"
             >

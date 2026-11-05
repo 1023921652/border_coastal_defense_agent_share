@@ -98,13 +98,16 @@ def _t21_state(tick: int) -> tuple[float, float, str, float]:
 
 
 _TARGET_SPECS: tuple[_TargetSpec, ...] = (
-    # 我方「1+1+1」编成三平台 + 查缉目标 + 背景商船（五目标全上态势图）
-    _TargetSpec("T-01", "海警执法艇", "patrol", -2.0, 2.0, _t01_state),
+    # 我方「1+1+1」编成三平台 + 查缉目标 + 背景商船（五目标全上态势图）。
+    # type 对齐 2026-11 规范 v2 的 14 枚举：海警执法艇 patrol→destroyer、
+    # 无人机 uav、无人艇 usv→missile_boat、走私快艇 smuggling_boat→armed_fishing、
+    # 过路商船 cargo→merchant（domain 字段保留 upstream air|vessel 契约）。
+    _TargetSpec("T-01", "海警执法艇", "destroyer", -2.0, 2.0, _t01_state),
     _TargetSpec("T-02", "前出侦察无人机", "uav", 7.5, -6.5, _t02_state,
                 domain="air", alt_at=_t02_alt),
-    _TargetSpec("T-03", "无人拦截艇", "usv", 0.0, 3.5, _t03_state),
-    _TargetSpec("T-17", "无AIS走私快艇", "smuggling_boat", 4.0, -7.0, _t17_state),
-    _TargetSpec("T-21", "过路商船", "cargo", -12.0, -2.0, _t21_state),
+    _TargetSpec("T-03", "无人拦截艇", "missile_boat", 0.0, 3.5, _t03_state),
+    _TargetSpec("T-17", "无AIS走私快艇", "armed_fishing", 4.0, -7.0, _t17_state),
+    _TargetSpec("T-21", "过路商船", "merchant", -12.0, -2.0, _t21_state),
 )
 
 

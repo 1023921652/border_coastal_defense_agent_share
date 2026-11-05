@@ -44,7 +44,7 @@ export namespace SimulationApi {
     alerts?: string[];
     asset_threats?: Record<string, number>;
     global_level_label?: string;
-    global_threat_level?: 'low' | 'normal' | 'important' | 'severe';
+    global_threat_level?: 'high' | 'low' | 'moderate' | 'severe';
     main_attack_bearing?: number;
     main_attack_text?: string;
     priority_order?: string[];
@@ -100,24 +100,35 @@ export namespace SimulationApi {
     score: number;
   }
 
-  // ============ 方案结构化数据（契约对齐 operator PlanGenerationOutput 去 plan_text） ============
+  // ============ 方案结构化数据（2026-11 规范 v2：InterceptionItem 同构，quantity 已废除） ============
 
-  /** 软杀伤分配（unit/capability 下拉编辑 + execution_time 秒） */
+  /** 软杀伤/警告查证条目（operator InterceptionItem 同构；layer 恒 0 软杀伤先导） */
   export interface SoftKillAllocation {
     capability: string;
-    effective_pk: number;
-    execution_time: number;
-    unit: string;
+    distance_km?: number;
+    feasible?: boolean;
+    intercept_t_s?: number;
+    launch_t_s?: number;
+    pk_effective?: number;
+    reason?: string;
+    unit_name: string;
+    unit_uid?: string;
+    [key: string]: any;
   }
 
-  /** 硬拦截梯次行（单目标多装备：层+装备+战术+数量+时间；quantity 为编辑新增字段） */
+  /** 硬拦截梯次行（layer 0~3 整数：0 软杀伤先导/1 远程/2 中程/3 末端；layer_name 中文层名） */
   export interface InterceptLayerItem {
     capability: string;
-    intercept_time_offset: number;
-    launch_time_offset: number;
-    layer: 'inner' | 'middle' | 'outer' | 'terminal';
-    quantity?: number;
-    unit: string;
+    distance_km?: number;
+    feasible?: boolean;
+    intercept_t_s?: number;
+    layer?: number;
+    layer_name?: string;
+    launch_t_s?: number;
+    pk_effective?: number;
+    reason?: string;
+    unit_name: string;
+    unit_uid?: string;
     [key: string]: any;
   }
 
@@ -183,21 +194,29 @@ export namespace SimulationApi {
     [key: string]: any;
   }
 
-  /** 知识库（GET /v3/simulation/knowledge 下拉选项来源） */
+  /** 知识库（GET /v3/simulation/knowledge 下拉选项来源；2026-11 规范 v2 字典结构） */
   export interface DefenseKnowledge {
-    capabilities: Array<{
-      capability_name: string;
-      engages: string[];
-      layer: string;
-      pk: number;
-      soft: boolean;
-      unit_uid: string;
-    }>;
+    /** 能力名 → 规格（units[].capabilities 按名引用此键） */
+    capabilities: Record<
+      string,
+      {
+        engages?: string[];
+        label?: string;
+        layer?: number;
+        pk?: number;
+        soft?: boolean;
+      }
+    >;
     units: Array<{
-      asset: string;
-      kind: string;
-      magazine: number;
+      asset?: string;
+      capabilities?: string[];
+      domain?: string;
+      kind?: string;
+      magazine?: number;
       name: string;
+      range_km?: number;
+      reaction_s?: number;
+      simultaneous?: number;
       uid: string;
     }>;
     [key: string]: any;

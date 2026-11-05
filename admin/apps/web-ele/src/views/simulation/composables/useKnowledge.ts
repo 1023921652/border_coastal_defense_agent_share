@@ -22,7 +22,7 @@ async function _load(): Promise<void> {
     knowledge.value = r?.data ?? null;
     loaded.value = true;
   } catch {
-    knowledge.value = { units: [], capabilities: [] };
+    knowledge.value = { units: [], capabilities: {} };
     // 失败不置 loaded——下次调用重试（避免永久空清单）
   }
 }
