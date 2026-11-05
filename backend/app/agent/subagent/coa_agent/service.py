@@ -50,7 +50,6 @@ def _card_summary(card: dict) -> dict:
     return {
         "priority": card.get("priority", "P2"),
         "headline": card.get("headline", ""),
-        "reason": card.get("reason", ""),
         "generated_at": card.get("generated_at", ""),
         "targets": [
             {k: t.get(k) for k in _SUMMARY_TARGET_KEYS}
@@ -100,7 +99,6 @@ def _situation_md(card: dict, suggestion: str = "", constraints: str = "") -> st
     synth = card.get("synthesis") or {}
     lines = [
         f"[态势 {card.get('situation_id')}]（{card.get('priority')}）{card.get('headline', '')}",
-        f"触发原因：{card.get('reason', '')}",
         f"全局威胁等级「{synth.get('global_level_label', '低')}」：{synth.get('main_attack_text', '')}",
         "研判目标：",
     ]

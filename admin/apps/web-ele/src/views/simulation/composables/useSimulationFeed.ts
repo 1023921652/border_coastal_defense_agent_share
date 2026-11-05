@@ -1,10 +1,12 @@
 import { computed, onUnmounted, reactive, ref, watch } from 'vue';
 
 import {
+  completeTaskApi,
   fetchSimulationState,
   requestCoaApi,
   startScriptApi,
   stopScriptApi,
+  submitReportReviewApi,
   updateCoaApi,
   type SimulationApi,
 } from '#/api';
@@ -23,6 +25,9 @@ export interface TimelineEntry {
 
 /** COA 按钮/展示四态 */
 export type CoaState = 'done' | 'error' | 'generating' | 'none';
+
+/** 任务终结按钮三态：done 简报已生成（点击=回看）| generating 简报生成中 | none 可终结 */
+export type ReportState = 'done' | 'generating' | 'none';
 
 const TIMELINE_MAJOR_MAX = 30;
 const TIMELINE_P2_MAX = 10;
@@ -73,6 +78,15 @@ export function useSimulationFeed() {
   /** 刚回流待弹框的 sid（消费后置回 null，防同帧重复触发） */
   const coaArrivedSid = ref<null | string>(null);
 
+  // --- 任务终结闭环（简报帧） ---
+  /** situation_id → 最新任务简报帧 */
+  const reportBySid = reactive<Record<string, SimulationApi.ReportResult>>({});
+  /** 简报生成中（任务终结已下发，帧未回流） */
+  const generatingReportSids = reactive<Record<string, boolean>>({});
+  const lastReportSid = ref<null | string>(null);
+  /** 刚回流待弹框的简报 sid（消费后置回 null） */
+  const reportArrivedSid = ref<null | string>(null);
+
   let cursor = -1;
   let timer: ReturnType<typeof setInterval> | null = null;
   let abortController: AbortController | null = null;
@@ -97,6 +111,18 @@ export function useSimulationFeed() {
     const frame = coaBySid[sid];
     if (frame) return frame.error ? 'error' : 'done';
     return generatingSids[sid] ? 'generating' : 'none';
+  }
+
+  /** 简报面板当前展示帧（恒为最新） */
+  const currentReport = computed(() => {
+    const sid = lastReportSid.value;
+    return sid ? (reportBySid[sid] ?? null) : null;
+  });
+
+  function reportStateFor(sid: string | undefined): ReportState {
+    if (!sid) return 'none';
+    if (reportBySid[sid]) return 'done';
+    return generatingReportSids[sid] ? 'generating' : 'none';
   }
 
   /** 锁定/解锁切换：锁定时快照当前 displayCard；解锁时保留显示等下次推送 */
@@ -158,6 +184,16 @@ export function useSimulationFeed() {
     }
   }
 
+  function handleReport(frame: SimulationApi.ReportResult) {
+    const sid = String(frame.situation_id ?? '');
+    if (!sid) return;
+    reportBySid[sid] = frame;
+    generatingReportSids[sid] = false;
+    lastReportSid.value = sid;
+    // 新生成帧自动弹简报模态框（当前帧源恒 generate；首拍恢复走合并路径不进此函数）
+    reportArrivedSid.value = sid;
+  }
+
   function applyResponse(resp: SimulationApi.SimulationStateResp) {
     scriptRunning.value = resp.running;
     tick.value = resp.tick;
@@ -178,6 +214,19 @@ export function useSimulationFeed() {
     // 首拍全量恢复：只补「显示处置方案」可用的最新位，不触发自动弹框
     if (mergedLastSid && !lastCoaSid.value) lastCoaSid.value = mergedLastSid;
 
+    // 简报帧同款合并语义（首拍/truncated 全量，平时只补缺失 sid；不触发弹框）
+    let mergedLastReportSid: null | string = null;
+    for (const [sid, frame] of Object.entries(resp.report_by_sid ?? {})) {
+      if (first || resp.truncated || !(sid in reportBySid)) {
+        reportBySid[sid] = frame;
+        generatingReportSids[sid] = false;
+        mergedLastReportSid = sid;
+      }
+    }
+    if (mergedLastReportSid && !lastReportSid.value) {
+      lastReportSid.value = mergedLastReportSid;
+    }
+
     const events = [...(resp.events ?? [])].sort((a, b) => a.seq - b.seq);
     for (const ev of events) {
       const frame = ev.frame;
@@ -187,6 +236,8 @@ export function useSimulationFeed() {
         if (data) handleCard(data, String(ev.seq));
       } else if (frame.type === 'coa_result') {
         handleCoa(frame as SimulationApi.CoaResult);
+      } else if (frame.type === 'report_result') {
+        handleReport(frame as SimulationApi.ReportResult);
       }
       // 其他帧型向前兼容：忽略
     }
@@ -288,6 +339,26 @@ export function useSimulationFeed() {
     void poll();
   }
 
+  /** 任务终结（指控语义 GET 传送态势 id；简报帧回流时清除生成态并自动弹框） */
+  async function completeTask(sid: string) {
+    generatingReportSids[sid] = true;
+    try {
+      await completeTaskApi(sid);
+      void poll();
+    } catch (e) {
+      generatingReportSids[sid] = false;
+      throw e;
+    }
+  }
+
+  /** 专家评审提交（打分+纠错标注；落 expert_review 列，无帧回流） */
+  async function submitReportReview(
+    sid: string,
+    params: SimulationApi.ReportReviewParams,
+  ) {
+    await submitReportReviewApi(sid, params);
+  }
+
   onUnmounted(stopPolling);
   startPolling();
 
@@ -317,5 +388,12 @@ export function useSimulationFeed() {
     submitCoa,
     submitCoaOverride,
     timeline,
+    // 任务终结闭环
+    completeTask,
+    currentReport,
+    reportArrivedSid,
+    reportBySid,
+    reportStateFor,
+    submitReportReview,
   };
 }

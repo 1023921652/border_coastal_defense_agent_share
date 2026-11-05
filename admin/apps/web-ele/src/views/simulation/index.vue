@@ -13,6 +13,7 @@ import {
 import CoaDialog from './components/CoaDialog.vue';
 import CoaRequestDialog from './components/CoaRequestDialog.vue';
 import JudgmentTimeline from './components/JudgmentTimeline.vue';
+import ReportDialog from './components/ReportDialog.vue';
 import SituationPanel from './components/SituationPanel.vue';
 import { useSimulationFeed } from './composables/useSimulationFeed';
 
@@ -34,10 +35,22 @@ const coaDialogOpen = ref(false);
 /** 方案编辑「任务生成」提交中（与 submitting 互斥的独立锁） */
 const overrideSubmitting = ref(false);
 
+/** 任务简报模态框：简报回流（reportArrivedSid）自动弹、footer「查看简报」手动开 */
+const reportDialogOpen = ref(false);
+
+/** 简报评审提交中 */
+const reviewSubmitting = ref(false);
+
 watch(feed.coaArrivedSid, (sid) => {
   if (!sid) return;
   coaDialogOpen.value = true;
   feed.coaArrivedSid.value = null; // 消费即清，防同帧重复触发
+});
+
+watch(feed.reportArrivedSid, (sid) => {
+  if (!sid) return;
+  reportDialogOpen.value = true;
+  feed.reportArrivedSid.value = null; // 消费即清，防同帧重复触发
 });
 
 function formatStart(ts: null | number): string {
@@ -89,6 +102,32 @@ async function onSubmitCoaOverride(override: SimulationApi.CoaStructuredPlan) {
     overrideSubmitting.value = false;
   }
 }
+
+/** footer「任务终结」：以当前显示卡 sid 通知任务执行完成（简报帧回流自动弹框） */
+async function onCompleteTaskFromPanel() {
+  const card = feed.displayCard.value;
+  if (!card) return;
+  try {
+    await feed.completeTask(card.situation_id);
+  } catch {
+    // 全局响应拦截器弹错（预校验失败 400/404 等）；生成态已复位可重试
+  }
+}
+
+/** 简报模态框「提交评审」：打分+纠错标注回传（落 expert_review 列）；成功关框 */
+async function onSubmitReview(params: SimulationApi.ReportReviewParams) {
+  const sid = feed.currentReport.value?.situation_id;
+  if (!sid) return;
+  reviewSubmitting.value = true;
+  try {
+    await feed.submitReportReview(sid, params);
+    reportDialogOpen.value = false;
+  } catch {
+    // 全局响应拦截器弹错；弹框保持打开可重试
+  } finally {
+    reviewSubmitting.value = false;
+  }
+}
 </script>
 
 <template>
@@ -136,6 +175,14 @@ async function onSubmitCoaOverride(override: SimulationApi.CoaStructuredPlan) {
       >
         显示处置方案
       </ElButton>
+      <!-- 最新任务简报查看入口：无简报时禁用 -->
+      <ElButton
+        size="small"
+        :disabled="!feed.currentReport.value"
+        @click="reportDialogOpen = true"
+      >
+        显示任务简报
+      </ElButton>
     </div>
 
     <!-- 降级横幅：数据冻结不白屏，恢复自动消失 -->
@@ -151,8 +198,11 @@ async function onSubmitCoaOverride(override: SimulationApi.CoaStructuredPlan) {
             :card="feed.displayCard.value"
             :coa-state="feed.coaStateFor(feed.displayCard.value?.situation_id)"
             :locked="feed.locked.value"
+            :report-state="feed.reportStateFor(feed.displayCard.value?.situation_id)"
             @lock-toggle="feed.lockToggle"
             @request-coa="onRequestCoaFromPanel"
+            @complete-task="onCompleteTaskFromPanel"
+            @view-report="reportDialogOpen = true"
           />
         </ElSplitterPanel>
         <ElSplitterPanel min="120px" size="50%">
@@ -177,6 +227,13 @@ async function onSubmitCoaOverride(override: SimulationApi.CoaStructuredPlan) {
       :card="dialogCard"
       :submitting="submitting"
       @submit="onSubmitCoa"
+    />
+
+    <ReportDialog
+      v-model:open="reportDialogOpen"
+      :report="feed.currentReport.value"
+      :submitting="reviewSubmitting"
+      @submit="onSubmitReview"
     />
   </div>
 </template>

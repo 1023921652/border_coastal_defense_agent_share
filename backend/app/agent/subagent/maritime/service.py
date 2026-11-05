@@ -26,7 +26,7 @@ async def ainvoke_maritime() -> dict:
     返回：
         {
           "matrix": {target_id: {...研判快照}},
-          "priority": str, "reason": str,   # P0/P1/P2 分级（智能体判定，失败规则兜底）
+          "priority": str,                  # P0/P1/P2 分级（classify 确定性映射）
           "card": dict | None,              # 每轮必推（智能体失败也有模板降级卡）
           "analysis_md": str | None,        # 海防智能体分析 markdown（降级为模板版）
           "elapsed": float,
@@ -47,7 +47,6 @@ async def ainvoke_maritime() -> dict:
                     "threat_results": {},
                     "matrix": {},
                     "priority": "",
-                    "reason": "",
                     "synthesis": {},
                     "card_targets": [],
                     "agent_result": None,
@@ -76,7 +75,6 @@ async def ainvoke_maritime() -> dict:
     return {
         "matrix": final.get("matrix") or {},
         "priority": final.get("priority", ""),
-        "reason": final.get("reason", ""),
         "card": final.get("card"),
         "analysis_md": final.get("analysis_md"),
         "elapsed": elapsed,

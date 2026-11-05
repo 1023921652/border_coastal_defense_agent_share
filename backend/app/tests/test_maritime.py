@@ -1,5 +1,5 @@
-"""maritime 子图测试：classify_priority 规则兜底分级 / StateGraph Send 并行 /
-barrier / 单目标降级 / 每轮必推 + 智能体分级路径与模板降级路径。
+"""maritime 子图测试：classify_priority 确定性定级（global_threat_level 映射）/
+StateGraph Send 并行 / barrier / 单目标降级 / 每轮必推 + AI 文案透传与降级路径。
 
 纯内存单测（算子/publish/LLM 全 mock，不触 MySQL/Redis）——
 pytestmark no_db_reset 跳过 conftest 每测试全表 TRUNCATE。
@@ -44,60 +44,35 @@ def test_merge_dicts_parallel_writes():
     assert merge_dicts({"a": 1}, None) == {"a": 1}
 
 
-# ============ classify_priority：规则兜底分级 ============
+# ============ classify_priority：global_threat_level 确定性定级 ============
 
 
 class TestClassifyPriority:
-    def test_core_zone_p0(self):
-        prio, reason = classify_priority({"T-1": _snap(zone="核心禁区")})
-        assert prio == "P0" and "核心禁区" in reason
+    def test_severe_p0(self):
+        assert classify_priority("severe") == "P0"
 
-    def test_hostile_high_index_p0(self):
-        prio, reason = classify_priority(
-            {"T-1": _snap(iff="hostile", index=0.82, level="severe")}
-        )
-        assert prio == "P0" and "0.82" in reason and "敌" in reason
+    def test_important_p1(self):
+        assert classify_priority("important") == "P1"
 
-    def test_hostile_below_p0_line_not_p0(self):
-        """hostile 但指数未达 0.75 → 不 P0（0.66 落 P1 档）。"""
-        prio, _ = classify_priority(
-            {"T-1": _snap(iff="hostile", index=0.66, level="high")}
-        )
-        assert prio == "P1"
+    def test_normal_p2(self):
+        assert classify_priority("normal") == "P2"
 
-    def test_high_index_p1(self):
-        prio, reason = classify_priority({"T-1": _snap(index=0.66, level="high")})
-        assert prio == "P1" and "0.66" in reason
+    def test_low_p2(self):
+        assert classify_priority("low") == "P2"
 
-    def test_maneuver_warn_p1(self):
-        prio, reason = classify_priority({"T-1": _snap(maneuver="直线突防")})
-        assert prio == "P1" and "突防" in reason
+    def test_unknown_value_p2(self):
+        """未知值 → P2（宁可不升级）。"""
+        assert classify_priority("critical") == "P2"
 
-    def test_tcpa_urgent_p1(self):
-        prio, reason = classify_priority({"T-1": _snap(tcpa=120.0)})
-        assert prio == "P1" and "120" in reason
+    def test_missing_none_p2(self):
+        """缺失（None/空串）→ P2。"""
+        assert classify_priority(None) == "P2"
+        assert classify_priority("") == "P2"
 
-    def test_all_quiet_p2(self):
-        prio, _ = classify_priority({"T-1": _snap(index=0.3, tcpa=600.0)})
-        assert prio == "P2"
-
-    def test_p0_wins_over_p1_targets(self):
-        """多目标任一 P0 条件命中 → 整轮 P0。"""
-        matrix = {
-            "T-1": _snap("T-1", index=0.66),                        # 单看 P1
-            "T-2": _snap("T-2", iff="hostile", index=0.82),         # P0
-        }
-        prio, _ = classify_priority(matrix)
-        assert prio == "P0"
-
-    def test_failed_status_ignored(self):
-        """算子降级目标不参与判定（宁可不升级）。"""
-        matrix = {
-            "T-1": _snap("T-1", index=0.3),
-            "T-BAD": _snap("T-BAD", iff="hostile", index=0.9, zone="核心禁区", status="failed"),
-        }
-        prio, _ = classify_priority(matrix)
-        assert prio == "P2"
+    def test_case_and_whitespace_normalized(self):
+        """大小写/空白归一（operator 契约外漂移容错）。"""
+        assert classify_priority(" Severe ") == "P0"
+        assert classify_priority("IMPORTANT") == "P1"
 
 
 # ============ StateGraph：Send 并行 / barrier / 降级 / 每轮必推 ============
@@ -131,8 +106,10 @@ class TestMaritimeGraph:
                                 agent_result=None):
         """mock 算子 + 海防智能体 + 回写 + publish；返回观测记录。
 
-        agent_result=None 模拟智能体降级（模板文案 + 规则兜底分级）。
-        T-0（hostile）威胁指数 0.82 → 兜底 P0；其余目标 0.40 常态。
+        agent_result=None 模拟智能体降级（ai_assess=None，无 AI 文案）。
+        fake_af_situation 返回 global_threat_level=severe → 定级恒 P0
+        （确定性映射，与智能体成败无关）；T-0（hostile）威胁指数 0.82，
+        其余目标 0.40 常态。
         """
         from app.agent.subagent.maritime import assembly as asm_mod
         from app.agent.subagent.maritime import graph as graph_mod
@@ -256,7 +233,7 @@ class TestMaritimeGraph:
         # barrier：threat 恰好 N 次（N²=Send 条件出边按实例求值的回归守护）且拿到完整意图
         assert len(obs["threat_intents"]) == 3
         assert all(intent == "攻击突防" for _, intent in obs["threat_intents"])
-        # 每轮必推：智能体降级（None）→ 规则兜底分级（T-0 hostile+0.82 → P0）
+        # 每轮必推：智能体降级（None）不影响定级（global severe 映射 → P0）
         assert result["priority"] == "P0"
         assert result["card"] is not None
         assert published  # 每轮必推（c2.push_situation_card 被调）
@@ -296,17 +273,15 @@ class TestMaritimeGraph:
         with pytest.raises(MaritimeNoDataError):
             await ainvoke_maritime()
 
-    # ============ analyze_node 节点：智能体分级 / 模板降级 ============
+    # ============ analyze_node 节点：AI 文案透传 / 降级无 AI 区块 ============
 
-    async def test_agent_priority_used(self, monkeypatch):
-        """智能体成功 → 分级与文案层来自智能体输出（headline/synthesis/reason/priority）。"""
+    async def test_agent_text_used(self, monkeypatch):
+        """智能体成功 → headline 与 synthesis.ai_assess 均为 AI 产出；定级恒确定性（与智能体无关）。"""
         reg = await self._seed_registry(n=2)
         agent_out = {
-            "headline": "智能体标题：T-0 威胁抬升",
+            "headline": "T-0 快艇高速突防 威胁严重",
             "synthesis_text": "智能体综合文案",
-            "priority": "P1",
-            "reason": "智能体分级依据",
-            "analysis_md": "**智能体标题：T-0 威胁抬升**\n\n矩阵摘要…",
+            "analysis_md": "**T-0 快艇高速突防 威胁严重**\n\n矩阵摘要…",
         }
         obs, published, _ = self._install_operator_mocks(
             monkeypatch, agent_result=agent_out
@@ -314,13 +289,16 @@ class TestMaritimeGraph:
         from app.agent.subagent.maritime.service import ainvoke_maritime
         result = await ainvoke_maritime()
         assert obs["agent_calls"] == 1
-        # 智能体分级覆盖规则兜底（矩阵含 T-0 hostile+0.82，兜底会给 P0，智能体判 P1 为准）
-        assert result["priority"] == "P1"
+        # 定级来自映射（fake_af_situation global severe → P0），非智能体输出
+        assert result["priority"] == "P0"
         card = result["card"]
-        assert card["priority"] == "P1"
-        assert card["headline"] == "智能体标题：T-0 威胁抬升"
-        assert card["synthesis"]["text"] == "智能体综合文案"
-        assert card["reason"] == "智能体分级依据"
+        assert card["priority"] == "P0"
+        # reason 字段已永久删除（卡片契约不含）
+        assert "reason" not in card
+        # headline 由智能体产出（AI 成功路径）
+        assert card["headline"] == "T-0 快艇高速突防 威胁严重"
+        # AI 研判文案透传 synthesis.ai_assess（前端「AI 研判」标签数据源）
+        assert card["synthesis"]["ai_assess"] == "智能体综合文案"
         assert result["analysis_md"] == agent_out["analysis_md"]
         # 数据字段仍是算子确定性结果（LLM 不碰数字）
         assert card["synthesis"]["global_level_label"] == "严重"
@@ -339,21 +317,23 @@ class TestMaritimeGraph:
         # 智能体 analysis_md 以 [海防研判] 问答对入主控记忆
         assert len(obs["writebacks"]) == 1
         wb_headline, wb_md = obs["writebacks"][0]
-        assert wb_headline == "智能体标题：T-0 威胁抬升"
+        assert wb_headline == "T-0 快艇高速突防 威胁严重"
         assert wb_md == agent_out["analysis_md"]
         await reg.clear()
 
-    async def test_agent_degrades_to_template_and_rule_priority(self, monkeypatch):
-        """智能体降级（None）→ 模板文案 + 规则兜底分级（T-0 hostile+0.82 → P0），card 仍推。"""
+    async def test_agent_degrades_no_ai_assess(self, monkeypatch):
+        """智能体降级（None）→ ai_assess=None + headline 模板降级；定级不变，card 仍推。"""
         reg = await self._seed_registry(n=2)
         obs, published, _ = self._install_operator_mocks(monkeypatch, agent_result=None)
         from app.agent.subagent.maritime.service import ainvoke_maritime
         result = await ainvoke_maritime()
         card = result["card"]
         assert result["priority"] == "P0"
-        assert "敌" in result["reason"] or "0.82" in result["reason"]
-        # 模板 headline：威胁指数最高目标（T-0 severe 0.82）
+        assert "reason" not in card
+        # 模板 headline 降级：威胁指数最高目标（T-0 severe 0.82）
         assert card["headline"] == "T-0 不明导弹快艇 威胁严重（指数 0.82）"
+        # 降级不冒充 AI：ai_assess 为 None（算子文案在 main_attack_text 等字段照常）
+        assert card["synthesis"]["ai_assess"] is None
         assert published, "降级轮 card 必推"
         # 回写主控已启用：降级轮模板 analysis_md 同样入主控记忆
         assert len(obs["writebacks"]) == 1

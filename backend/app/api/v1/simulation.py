@@ -5,8 +5,9 @@
   （单端点合并防双请求状态撕裂），剧本启停走 POST——以上 CurrentUser 鉴权；
 - 指控平台系统接口（系统间消费，免鉴权须部署层网络隔离）：``POST /card``
   态势卡推送 / ``POST /coa-result`` 方案结果推送（真实指控系统按同契约对接，
-  agent 侧客户端在 ``app/c2/client.py``）/ ``GET /scenario|knowledge``
-  想定与知识库分发（真相源 ``app/c2/knowledge.py``）。
+  agent 侧客户端在 ``app/c2/client.py``）/ ``POST /report-result`` 任务简报
+  推送 / ``GET /task-log`` 任务执行日志获取（任务终结闭环回调）/
+  ``GET /scenario|knowledge`` 想定与知识库分发（真相源 ``app/c2/knowledge.py``）。
 
 薄包装约定：业务与状态在 ``app/simulation/``，本文件只做路由 + 参数钳位。
 """
@@ -14,11 +15,15 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query
 
 from app.auth.deps import CurrentUser
 from app.c2 import knowledge
-from app.simulation.schemas import CoaResultPush, SituationCardPush
+from app.simulation.schemas import (
+    CoaResultPush,
+    ReportResultPush,
+    SituationCardPush,
+)
 from app.simulation.state import (
     SNAPSHOT_LIMIT_DEFAULT,
     SNAPSHOT_LIMIT_MAX,
@@ -90,6 +95,53 @@ async def push_coa_result(payload: CoaResultPush) -> dict:
     frame = {"type": "coa_result", **payload.model_dump()}
     seq = await simulation_state.append_frame(frame)
     return {"ok": True, "seq": seq}
+
+
+@router.post("/report-result")
+async def push_report_result(payload: ReportResultPush) -> dict:
+    """任务简报推送入口（指控平台模拟接口：免鉴权，须部署层网络隔离）。
+
+    归一化规则同 coa-result：``type='report_result'`` 展平进帧后入 state
+    （admin 轮询捕获后自动弹简报模态框）。
+    """
+    frame = {"type": "report_result", **payload.model_dump()}
+    seq = await simulation_state.append_frame(frame)
+    return {"ok": True, "seq": seq}
+
+
+@router.get("/task-log")
+async def get_task_log(
+    situation_id: str = Query(min_length=1, max_length=16),
+) -> dict:
+    """任务执行过程日志获取（指控平台模拟接口：免鉴权，须部署层网络隔离）。
+
+    任务终结闭环的回调查用：文书与报告生成智能体经 c2 客户端 GET 本端点
+    拉取该态势关联任务的执行日志（app/simulation/task_log.py 纯函数确定性
+    生成，富字段模拟数据）。卡片查找优先进程内存（state.latest_card），miss
+    回源 MySQL（admin 重启剧本/长周期态势场景）；无卡片 data=null 返 200
+    （GET 语义不抛，调用方 None 走 error 帧）。
+    """
+    sid = situation_id.strip()
+    card = None
+    if simulation_state.latest_card and str(
+        simulation_state.latest_card.get("situation_id")
+    ) == sid:
+        card = simulation_state.latest_card
+    else:
+        from app.situation.repository import get_card_by_uuid
+
+        try:
+            card = await get_card_by_uuid(sid)
+        except Exception:  # noqa: BLE001 —— 模拟接口：查询故障视同无日志
+            logger.warning("[simulation] task-log 卡片回源失败 sid=%s", sid, exc_info=True)
+            card = None
+    if card is None:
+        logger.info("[simulation] task-log 未知态势 sid=%s（data=null）", sid)
+        return {"data": None}
+
+    from app.simulation.task_log import build_task_log
+
+    return {"data": build_task_log(sid, card)}
 
 
 @router.get("/scenario")

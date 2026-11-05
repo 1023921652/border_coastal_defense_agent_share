@@ -14,9 +14,10 @@ START → prepare → [Send×N] intent → join → [Send×N] threat → assembl
   （其余目标照常出矩阵，卡片标注「研判降级」）；Semaphore 限流防打爆 operator
 - 想定（Scenario）由 backend 定义（tracks/scenario.py），operator 纯无状态
 - assemble（态势生成）：构建研判矩阵 + assess-situation 算子 + 卡片 targets
-- analyze_node（海防智能体）：LLM agent 结合历史态势输出最终文案与
-  **P0/P1/P2 分级**（每轮必推；智能体失败 → 规则兜底 classify_priority，
-  card 必推）→ 装配卡片 → publish → 回写主控记忆
+- analyze_node（定级 + 海防智能体）：classify_priority 把态势综合算子
+  global_threat_level 确定性映射 **P0/P1/P2**（智能体外部，LLM 不参与分级）；
+  海防智能体（LLM）只产 AI 研判文案（每轮必推；失败 → ai_assess=None
+  前端不打 AI 标签，card 必推）→ 装配卡片 → publish → 回写主控记忆
 - 图不配 checkpointer：每轮全量解算，无会话语义（海防智能体自带独立
   checkpointer，thread=maritime-auto，嵌套 ainvoke 互不干扰）
 """
@@ -37,6 +38,7 @@ from app.agent.subagent.maritime.assembly import (
     fallback_synthesis,
 )
 from app.agent.subagent.maritime.bridge import writeback_to_supervisor
+from app.agent.subagent.maritime.classify import classify_priority
 from app.agent.subagent.maritime.state import MaritimeState
 from app.agent.tool._shared.exceptions import OperatorError
 from app.agent.tool._shared.operators import (
@@ -161,35 +163,29 @@ async def assemble_node(state: MaritimeState) -> dict:
     return {"matrix": matrix, "synthesis": synthesis, "card_targets": card_targets}
 
 
-# ============ analyze_node：海防智能体（分级 + 最终卡片 + 推送 + 回写主控） ============
+# ============ analyze_node：海防智能体（AI 文案 + 最终卡片 + 推送 + 回写主控） ============
 
 
 async def analyze_node(state: MaritimeState) -> dict:
-    """海防智能体结合历史态势输出最终文案与分级 → 装配卡片 → publish → 回写主控记忆。
+    """定级（确定性）+ 海防智能体文案 → 装配卡片 → publish → 回写主控记忆。
 
-    分级主路径：智能体 LLM 判定（输出 JSON 的 priority 字段）；
-    失败/校验不过 → 规则兜底 classify_priority（纯阈值，抖动只影响一轮）。
-    智能体文案失败 → agent_result=None 走模板降级（card 必推）；回写失败仅 WARN。
+    定级在智能体外部：classify_priority 把态势综合算子 global_threat_level
+    直映射 P0/P1/P2，先于且独立于 LLM——LLM 失败/抖动不影响分级。
+    智能体产 headline 与 synthesis_text；失败 → agent_result=None →
+    headline 模板降级 + ai_assess=None（前端不打 AI 标签），card 必推；
+    回写失败仅 WARN。
     """
-    from app.agent.subagent.maritime.classify import classify_priority
-
     matrix = state.get("matrix") or {}
     synthesis = state.get("synthesis") or {}
 
+    # 定级先于且独立于 LLM（确定性：global_threat_level 直映射）
+    priority = classify_priority(synthesis.get("global_threat_level"))
     agent_result = await ainvoke_maritime_agent(matrix, synthesis)
-    if agent_result and agent_result.get("priority"):
-        # 智能体分级（LLM 判定，凭 maritime-auto thread 历史推送态势记忆）
-        priority = agent_result["priority"]
-        reason = agent_result.get("reason") or "海防智能体分级"
-    else:
-        # 降级兜底（规则阈值）
-        priority, reason = classify_priority(matrix)
     card, analysis_md = await assemble_and_publish(
         matrix=matrix,
         card_targets=state.get("card_targets") or [],
         synthesis=synthesis,
         priority=priority,
-        reason=reason,
         agent_result=agent_result,
     )
     await writeback_to_supervisor(card, analysis_md)
@@ -198,7 +194,6 @@ async def analyze_node(state: MaritimeState) -> dict:
         "analysis_md": analysis_md,
         "card": card,
         "priority": priority,
-        "reason": reason,
     }
 
 

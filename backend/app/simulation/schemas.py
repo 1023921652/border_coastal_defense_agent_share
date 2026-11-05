@@ -1,4 +1,4 @@
-"""指控平台推送接口请求模型（POST /api/v3/simulation/card|coa-result）。
+"""指控平台推送接口请求模型（POST /api/v3/simulation/card|coa-result|report-result）。
 
 端点职责是把帧搬入 state 非业务校验：只钉住路由/分流必需的最小字段，
 其余字段 extra="allow" 容忍研判链/方案链的卡片字段演进（targets/synthesis/
@@ -48,6 +48,31 @@ class CoaResultPush(BaseModel):
     @model_validator(mode="after")
     def _md_or_error(self) -> "CoaResultPush":
         """md 与 error 必须恰给其一：都缺前端无法渲染，都给语义矛盾。"""
+        if (self.md is None) == (self.error is None):
+            raise ValueError("md 与 error 必须二选一")
+        return self
+
+
+class ReportResultPush(BaseModel):
+    """任务简报推送体（任务终结链路）：成功帧含 md（card 摘要可选），
+    error 帧含 error——语义与 CoaResultPush 一致（md/error 恰给其一）。
+
+    card 为关联态势卡摘要（priority/headline/generated_at/targets 四字段，
+    由 report service 组装）；source 标识帧来源，前端据此决定是否自动弹
+    简报模态框（当前恒 "generate"）。
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    situation_id: str
+    md: Optional[str] = None
+    error: Optional[str] = None
+    card: Optional[dict] = None
+    source: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _md_or_error(self) -> "ReportResultPush":
+        """md 与 error 必须恰给其一（同 CoaResultPush）。"""
         if (self.md is None) == (self.error is None):
             raise ValueError("md 与 error 必须二选一")
         return self

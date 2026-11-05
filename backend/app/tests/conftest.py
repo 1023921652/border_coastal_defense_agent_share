@@ -123,6 +123,7 @@ def _isolate_c2(monkeypatch: pytest.MonkeyPatch):
 
     monkeypatch.setattr(c2, "push_situation_card", AsyncMock(return_value=True))
     monkeypatch.setattr(c2, "push_coa_result", AsyncMock(return_value=True))
+    monkeypatch.setattr(c2, "push_report_result", AsyncMock(return_value=True))
     monkeypatch.setattr(c2, "_scenario_cache", knowledge.get_scenario())
     yield
 

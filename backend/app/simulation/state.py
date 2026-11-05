@@ -19,6 +19,7 @@ from app.agent.tracks.schemas import UpstreamTargetIncrement
 
 EVENT_BUFFER_MAX = 500   # 归一化帧环形缓冲上限（events 增量窗口）
 COA_KEEP = 50            # coa_by_sid 最多保留的态势数（保最近）
+REPORT_KEEP = 50         # report_by_sid 最多保留的态势数（保最近）
 
 # 快照单次返回 events 上限（HTTP 轮询单拍体积防线）
 SNAPSHOT_LIMIT_DEFAULT = 100
@@ -35,6 +36,7 @@ class SimulationState:
         self.tracks: dict[str, dict] = {}     # target_id → 最新航迹扁平 dict
         self.latest_card: dict | None = None  # 最近一张态势卡片（单卡槽语义）
         self.coa_by_sid: dict[str, dict] = {} # situation_id → 最新 coa_result 帧
+        self.report_by_sid: dict[str, dict] = {} # situation_id → 最新 report_result 帧
         self.running: bool = False
         self.tick: int = 0
         self.started_at: int | None = None    # 剧本启动 epoch 秒
@@ -42,7 +44,8 @@ class SimulationState:
     # --- 帧入列（card/coa-result 推送端点调用） ---
 
     async def append_frame(self, frame: dict) -> int:
-        """归一化帧入环形缓冲并分流：card 刷单卡槽、coa_result 写方案字典。
+        """归一化帧入环形缓冲并分流：card 刷单卡槽、coa_result 写方案字典、
+        report_result 写简报字典。
 
         :return: 本帧 seq（推送端点回给推送方对账 events 游标）。
         """
@@ -59,6 +62,12 @@ class SimulationState:
                     if len(self.coa_by_sid) > COA_KEEP:
                         # dict 保插入序，弹出最旧（同 sid 重写不挪位）
                         self.coa_by_sid.pop(next(iter(self.coa_by_sid)))
+            elif ftype == "report_result":
+                sid = str(frame.get("situation_id") or "")
+                if sid:
+                    self.report_by_sid[sid] = frame
+                    if len(self.report_by_sid) > REPORT_KEEP:
+                        self.report_by_sid.pop(next(iter(self.report_by_sid)))
             return self.seq
 
     # --- 航迹快照（publisher 调用） ---
@@ -121,6 +130,7 @@ class SimulationState:
             "tracks": list(self.tracks.values()),
             "latest_card": self.latest_card,
             "coa_by_sid": dict(self.coa_by_sid),
+            "report_by_sid": dict(self.report_by_sid),
             "events": window,
             "next_cursor": next_cursor,
             "truncated": truncated,
@@ -133,6 +143,7 @@ class SimulationState:
         self.tracks.clear()
         self.latest_card = None
         self.coa_by_sid.clear()
+        self.report_by_sid.clear()
         self.running = False
         self.tick = 0
         self.started_at = None

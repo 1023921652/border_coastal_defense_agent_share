@@ -228,7 +228,13 @@
       "Bash(pnpm --filter @vben/web-ele typecheck)",
       "Bash(tasklist /FI \"PID eq 18272\" /FO LIST)",
       "Bash(tasklist /FI \"PID eq 24332\" /FO LIST)",
-      "Bash(echo \" exit=$?\")"
+      "Bash(echo \" exit=$?\")",
+      "Bash(curl -s 'http://localhost:8000/api/v3/simulation/state?since=-1&limit=5' -H 'Authorization: Bearer __TRACKED_VAR__')",
+      "Bash(curl -s 'http://localhost:8000/api/v3/simulation/state?since=-1&limit=3' -H 'Authorization: Bearer __TRACKED_VAR__')",
+      "Bash(uv run python -X utf8 -c ' *)",
+      "Bash(taskkill //PID 34300 //T //F)",
+      "Bash(rm -f _tmp_truncate_auth.py /tmp/_bootstrap.json /tmp/_e2e_token)",
+      "Bash(printf '{\"situation_id\":\"1\",\"score\":4,\"annotations\":[\"KPI\\\\\\\\u6570\\\\\\\\u5b57\\\\\\\\u5e94\\\\\\\\u6807\\\\\\\\u6ce8\\\\\\\\u6570\\\\\\\\u636e\\\\\\\\u6765\\\\\\\\u6e90\",\"\\\\\\\\u65f6\\\\\\\\u95f4\\\\\\\\u7ebf\\\\\\\\u7f3a\\\\\\\\u5c11\\\\\\\\u62e6\\\\\\\\u622a\\\\\\\\u7ed3\\\\\\\\u675c\\\\\\\\u65f6\\\\\\\\u523b\"],\"comment\":\"\\\\\\\\u7b80\\\\\\\\u62a5\\\\\\\\u7ed3\\\\\\\\u6784\\\\\\\\u5b8c\\\\\\\\u6574\\\\\\\\uff0c\\\\\\\\u5efa\\\\\\\\u8bae\\\\\\\\u8865\\\\\\\\u5145\\\\\\\\u5f39\\\\\\\\u836f\\\\\\\\u6d88\\\\\\\\u8017\\\\\\\\u5bf9\\\\\\\\u6bd4\"}')"
     ]
   }
 }

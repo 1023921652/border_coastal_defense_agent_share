@@ -5,10 +5,12 @@
 调用点不动。
 
 四个接口（系统间接口免鉴权，须部署层网络隔离）：
-- POST /api/v3/simulation/card        态势卡推送（maritime 研判链每轮）
-- POST /api/v3/simulation/coa-result  处置方案结果推送（coa_agent 成功帧/error 帧）
-- GET  /api/v3/simulation/scenario    海防想定上下文
-- GET  /api/v3/simulation/knowledge   防御知识库
+- POST /api/v3/simulation/card         态势卡推送（maritime 研判链每轮）
+- POST /api/v3/simulation/coa-result   处置方案结果推送（coa_agent 成功帧/error 帧）
+- POST /api/v3/simulation/report-result 任务简报推送（report_agent 成功帧/error 帧）
+- GET  /api/v3/simulation/task-log     任务执行过程日志（任务终结闭环回调）
+- GET  /api/v3/simulation/scenario     海防想定上下文
+- GET  /api/v3/simulation/knowledge    防御知识库
 
 推送零重试：服务端 append_frame 非幂等（重复帧会重复入 events 环形缓冲），
 read-timeout 后宁丢一帧——态势卡下一拍（默认 30s）自然重推，方案结果的
@@ -111,6 +113,32 @@ async def push_coa_result(envelope: dict) -> bool:
     """方案结果帧推送（成功帧/error 帧共用，envelope 含 type 键）。失败 WARN
     返 False——方案 md 已返回调用方并回填 MySQL，帧丢失只影响大屏弹窗。"""
     return await _post_once("/api/v3/simulation/coa-result", envelope)
+
+
+async def push_report_result(envelope: dict) -> bool:
+    """任务简报帧推送（成功帧/error 帧共用，envelope 含 type 键）。失败 WARN
+    返 False——简报 md 已回填 MySQL（真相源），帧丢失只影响大屏弹窗。"""
+    return await _post_once("/api/v3/simulation/report-result", envelope)
+
+
+async def fetch_task_log(situation_id: str) -> Optional[dict]:
+    """任务执行过程日志拉取（任务终结闭环回调）：GET 实时无缓存（范式同
+    aget_knowledge）。失败/未知态势返 None（调用方 report service 转 error
+    帧），永不抛。
+    """
+    try:
+        client = await get_c2_client()
+        resp = await client.get(
+            "/api/v3/simulation/task-log", params={"situation_id": situation_id}
+        )
+        resp.raise_for_status()
+        return resp.json().get("data")
+    except Exception:  # noqa: BLE001 —— 永不抛：调用方走 error 帧
+        logger.warning(
+            "[c2] 任务执行日志拉取失败 sid=%s（转 error 帧）", situation_id,
+            exc_info=True,
+        )
+        return None
 
 
 async def aget_scenario() -> dict:

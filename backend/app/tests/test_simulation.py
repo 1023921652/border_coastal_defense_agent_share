@@ -6,7 +6,9 @@
   全程 payload 可过 UpstreamEventStream 校验（extra=forbid 等边界）
 - state.py：seq 单调、环形淘汰 truncated、since=-1 尾部窗口、coa_by_sid 只保 50
 - card/coa-result 推送端点（免鉴权）：入 state 分流、extra 透传、md|error
-  二选一 422、缺必填 422
+  二选一 422、缺必填 422；report-result 同语义 + report_by_sid 保 50
+- task-log 端点（任务终结闭环）：latest_card 命中富字段确定性、MySQL 回源、
+  未知 sid data=null
 - router：未认证 401、/state 响应形状、start 幂等、stop 置停
 - coa-request：派发参数、超长截断 500/300、401
 - publisher：publish channel/payload 合法、单拍失败跳过、结束自动置停
@@ -277,6 +279,141 @@ async def test_push_endpoints_validation_422(async_client):
         json={"situation_id": "1", "md": "x", "error": "y"},
     )
     assert r.status_code == 422
+    # report-result md 与 error 必须恰给其一：都缺 / 都给
+    r = await async_client.post(
+        "/api/v3/simulation/report-result", json={"situation_id": "1"}
+    )
+    assert r.status_code == 422
+    r = await async_client.post(
+        "/api/v3/simulation/report-result",
+        json={"situation_id": "1", "md": "x", "error": "y"},
+    )
+    assert r.status_code == 422
+
+
+async def test_push_report_result_success_and_error_frames(async_client):
+    r = await async_client.post(
+        "/api/v3/simulation/report-result",
+        json={
+            "situation_id": "7",
+            "md": "任务简报正文",
+            "card": {"priority": "P1", "headline": "x"},
+        },
+    )
+    assert r.status_code == 200
+    frame = simulation_state.events[-1]["frame"]
+    assert frame["type"] == "report_result"
+    assert frame["md"] == "任务简报正文"
+    assert simulation_state.report_by_sid["7"] == frame
+
+    r = await async_client.post(
+        "/api/v3/simulation/report-result",
+        json={"situation_id": "8", "error": "生成失败"},
+    )
+    assert r.status_code == 200
+    assert simulation_state.report_by_sid["8"]["error"] == "生成失败"
+
+
+async def test_state_report_keeps_recent_50():
+    st = state_mod.SimulationState()
+    for i in range(51):
+        await st.append_frame(
+            {"type": "report_result", "situation_id": str(i), "md": f"m{i}"}
+        )
+    assert len(st.report_by_sid) == state_mod.REPORT_KEEP
+    assert "0" not in st.report_by_sid          # 最旧淘汰
+    assert "50" in st.report_by_sid             # 最新保留
+
+
+# ============ task-log / report-result 端点（任务终结闭环，免鉴权）============
+
+
+_CARD_FOR_LOG = {
+    "situation_id": "37",
+    "priority": "P1",
+    "headline": "T-17 无AIS走私快艇逼近禁航区",
+    "generated_at": "2026-11-05T15:00:00+08:00",
+    "targets": [
+        {
+            "tid": "T-17", "name": "无AIS走私快艇", "iff": "hostile",
+            "intent_label": "走私突防", "threat_index": 0.66,
+            "threat_level_label": "高",
+        },
+        {
+            "tid": "T-21", "name": "过路商船", "iff": "unknown",
+            "intent_label": "过境", "threat_index": 0.30,
+            "threat_level_label": "低",
+        },
+    ],
+}
+
+
+async def test_task_log_from_latest_card_rich_and_deterministic(async_client):
+    """latest_card 命中路径：富字段（11 顶层键）+ 同 sid 确定性。"""
+    await async_client.post(
+        "/api/v3/simulation/card",
+        json={
+            "situation_id": "37",
+            "priority": "P1",
+            "headline": "T-17 无AIS走私快艇逼近禁航区",
+            "generated_at": "2026-11-05T15:00:00+08:00",
+            "targets": _CARD_FOR_LOG["targets"],
+        },
+    )
+    r1 = await async_client.get(
+        "/api/v3/simulation/task-log", params={"situation_id": "37"}
+    )
+    assert r1.status_code == 200
+    data1 = r1.json()["data"]
+    # 富字段契约：11 个顶层键全到位（执行记录全维度模拟）
+    assert set(data1) == {
+        "task", "outcome", "execution_timeline", "target_behavior",
+        "comms_log", "sensor_events", "resource_consumption", "alerts",
+        "kpis", "deviations", "weather",
+    }
+    assert data1["task"]["situation_id"] == "37"
+    assert data1["task"]["priority"] == "P1"
+    # 主要处置对象 = 威胁指数最高的目标（T-17 拦截处置、T-21 监视通过）
+    tr = {t["tid"]: t for t in data1["outcome"]["target_results"]}
+    assert "拦截" in tr["T-17"]["disposition"]
+    assert "监视" in tr["T-21"]["disposition"]
+    assert len(data1["execution_timeline"]) >= 8  # 发现→…→终结全阶段
+    # 确定性：同 sid 同卡两次拉取恒一致（可重放）
+    r2 = await async_client.get(
+        "/api/v3/simulation/task-log", params={"situation_id": "37"}
+    )
+    assert r2.json()["data"] == data1
+
+
+async def test_task_log_unknown_sid_returns_null(async_client, monkeypatch):
+    """未知 sid：回源 MySQL 亦无卡片 → data=null 返 200（GET 语义不抛）。"""
+    from app.situation import repository as repo_mod
+
+    async def fake_get(sid):
+        return None
+
+    monkeypatch.setattr(repo_mod, "get_card_by_uuid", fake_get)
+    r = await async_client.get(
+        "/api/v3/simulation/task-log", params={"situation_id": "999"}
+    )
+    assert r.status_code == 200
+    assert r.json()["data"] is None
+
+
+async def test_task_log_falls_back_to_mysql(async_client, monkeypatch):
+    """latest_card 未命中（重启/长周期）→ 回源 MySQL 取卡片生成日志。"""
+    from app.situation import repository as repo_mod
+
+    async def fake_get(sid):
+        assert sid == "41"
+        return _CARD_FOR_LOG | {"situation_id": "41"}
+
+    monkeypatch.setattr(repo_mod, "get_card_by_uuid", fake_get)
+    r = await async_client.get(
+        "/api/v3/simulation/task-log", params={"situation_id": "41"}
+    )
+    assert r.status_code == 200
+    assert r.json()["data"]["task"]["situation_id"] == "41"
 
 
 # ============ router（HTTP 端点）============
@@ -535,6 +672,151 @@ async def test_coa_override_success_writes_and_pushes(async_client, monkeypatch)
         assert written[0][1]["target_plans"][0]["soft_kills"][0]["unit"] == "舰载侦察无人机"
         assert written[0][1]["target_plans"][0]["intercept_layers"][0]["quantity"] == 1
         assert pushed == ["42"]
+    finally:
+        app.dependency_overrides.pop(get_current_user, None)
+
+
+# ============ 任务终结闭环（GET task-complete / POST report-review） ============
+
+
+async def test_task_complete_requires_auth(async_client):
+    r = await async_client.get(
+        "/api/v3/situation/task-complete", params={"situation_id": "42"}
+    )
+    assert r.status_code == 401
+
+
+async def test_task_complete_not_found_404_and_no_coa_400(async_client, monkeypatch):
+    from app.api.v1 import situation as situation_api
+    from app.auth.deps import get_current_user
+    from app.main import app
+
+    async def _none(sid):
+        return None
+
+    async def _record(sid):
+        return {"situation_id": "42", "coa_md": None, "card_json": {}}
+
+    monkeypatch.setattr(situation_api, "get_coa_record", _none)
+    app.dependency_overrides[get_current_user] = _ctx
+    try:
+        r = await async_client.get(
+            "/api/v3/situation/task-complete", params={"situation_id": "42"}
+        )
+        assert r.status_code == 404
+        assert "不存在" in r.json()["detail"]
+
+        monkeypatch.setattr(situation_api, "get_coa_record", _record)
+        r = await async_client.get(
+            "/api/v3/situation/task-complete", params={"situation_id": "42"}
+        )
+        assert r.status_code == 400
+        assert "处置方案" in r.json()["detail"]
+    finally:
+        app.dependency_overrides.pop(get_current_user, None)
+
+
+async def test_task_complete_dispatches_report_agent(async_client, monkeypatch):
+    """成功路径：预校验过 → fire-and-forget 激活简报生成 service。"""
+    from app.agent.subagent.report_agent import service as report_service
+    from app.api.v1 import situation as situation_api
+    from app.auth.deps import get_current_user
+    from app.main import app
+
+    async def _record(sid):
+        return {"situation_id": "42", "coa_md": "原方案 md", "card_json": {}}
+
+    calls: list[str] = []
+
+    async def _fake_gen(sid: str) -> None:
+        calls.append(sid)
+
+    monkeypatch.setattr(situation_api, "get_coa_record", _record)
+    monkeypatch.setattr(report_service, "generate_and_dispatch", _fake_gen)
+    app.dependency_overrides[get_current_user] = _ctx
+    try:
+        r = await async_client.get(
+            "/api/v3/situation/task-complete", params={"situation_id": " 42 "}
+        )
+        assert r.status_code == 200
+        assert r.json() == {"dispatched": True, "situation_id": "42"}
+        for _ in range(20):
+            if calls:
+                break
+            await asyncio.sleep(0.01)
+        assert calls == ["42"]
+    finally:
+        app.dependency_overrides.pop(get_current_user, None)
+
+
+async def test_report_review_requires_auth(async_client):
+    r = await async_client.post(
+        "/api/v3/situation/report-review",
+        json={"situation_id": "42", "score": 5},
+    )
+    assert r.status_code == 401
+
+
+async def test_report_review_score_range_422(async_client):
+    from app.auth.deps import get_current_user
+    from app.main import app
+
+    app.dependency_overrides[get_current_user] = _ctx
+    try:
+        r = await async_client.post(
+            "/api/v3/situation/report-review",
+            json={"situation_id": "42", "score": 0},
+        )
+        assert r.status_code == 422
+        r = await async_client.post(
+            "/api/v3/situation/report-review",
+            json={"situation_id": "42", "score": 6},
+        )
+        assert r.status_code == 422
+    finally:
+        app.dependency_overrides.pop(get_current_user, None)
+
+
+async def test_report_review_not_found_and_success(async_client, monkeypatch):
+    from app.api.v1 import situation as situation_api
+    from app.auth.deps import get_current_user
+    from app.main import app
+
+    async def _none(sid):
+        return None
+
+    async def _record(sid):
+        return {"situation_id": "42", "coa_md": "md", "card_json": {}}
+
+    written: list[tuple[str, dict]] = []
+
+    async def _update(sid, review):
+        written.append((sid, review))
+        return True
+
+    monkeypatch.setattr(situation_api, "update_expert_review", _update)
+    app.dependency_overrides[get_current_user] = _ctx
+    try:
+        monkeypatch.setattr(situation_api, "get_coa_record", _none)
+        r = await async_client.post(
+            "/api/v3/situation/report-review",
+            json={"situation_id": "42", "score": 4, "annotations": ["x"], "comment": "y"},
+        )
+        assert r.status_code == 404
+
+        monkeypatch.setattr(situation_api, "get_coa_record", _record)
+        r = await async_client.post(
+            "/api/v3/situation/report-review",
+            json={"situation_id": "42", "score": 4, "annotations": ["标注"], "comment": "总评"},
+        )
+        assert r.status_code == 200
+        assert r.json() == {"saved": True, "situation_id": "42"}
+        # 评审体全量落库（含提交者审计字段）
+        sid, review = written[0]
+        assert sid == "42"
+        assert review["score"] == 4 and review["annotations"] == ["标注"]
+        assert review["comment"] == "总评"
+        assert review["reviewer_tenant_id"] == 11 and review["reviewer_user_id"] == 101
     finally:
         app.dependency_overrides.pop(get_current_user, None)
 

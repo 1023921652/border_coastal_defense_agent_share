@@ -8,6 +8,8 @@
   P0 卡可能已被关闭/顶替，回显数据必须由后端从库组装
 - coa_md / coa_generated_at 可空：方案与态势的关联 = 同行回填（后写赢），
   未生成过方案的两列为 NULL；槽位被新态势顶替时一并置空
+- report_md / expert_review 同理可空：任务简报（任务终结链路）与专家
+  评审（打分+纠错标注）均同行后写赢，槽位顶替时一并置空
 - 主查询路径：(enterprise_id, created_at) 按时间倒序；筛选路径
   (enterprise_id, priority)
 
@@ -97,4 +99,20 @@ class SituationCardRecord(Base):
     )
     coa_override_at: Mapped[datetime | None] = mapped_column(
         DateTime, nullable=True, comment="修改后方案最近一次提交时刻",
+    )
+
+    # 任务简报回填（任务终结 → 文书与报告生成智能体产出；同行后写赢）
+    report_md: Mapped[str | None] = mapped_column(
+        Text, nullable=True, comment="任务简报 markdown（NULL=未生成）",
+    )
+    report_generated_at: Mapped[datetime | None] = mapped_column(
+        DateTime, nullable=True, comment="任务简报最近一次生成时间",
+    )
+
+    # 专家评审（指挥端模态框打分与纠错标注回传；同行覆盖）
+    expert_review: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON, nullable=True, comment="专家评审（score/annotations/comment；NULL=未评审）",
+    )
+    expert_reviewed_at: Mapped[datetime | None] = mapped_column(
+        DateTime, nullable=True, comment="专家评审最近一次提交时刻",
     )

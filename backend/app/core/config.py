@@ -426,7 +426,7 @@ class Settings(BaseSettings):
     tracks_auto_activation_enabled: bool = True
     # 海防研判定时器周期（秒）：到点且近端有推送才跑海防 graph（对齐 P2 心跳节奏，
     # 智能体 LLM 约 12s 耗时须留余量；改小前先算成本：默认 2880 轮/天）
-    tracks_maritime_interval_sec: float = 10
+    tracks_maritime_interval_sec: float = 2
     # 近端推送活跃闸（秒）：近 N 秒 subscriber 有收包才跑海防 graph（窗口 300s TTL
     # 太粗，剧本停推后最长 5 分钟仍白跑 LLM；本闸停推即秒级静默）。须 ≤ 定时周期
     tracks_push_fresh_sec: float = 5.0
@@ -452,10 +452,15 @@ class Settings(BaseSettings):
     # ============ 方案生成智能体（app/agent/subagent/coa_agent/）============
     # 墙钟须 ≥ LLM 单请求超时（token_plan.py timeout=120）：墙钟包两轮 LLM
     # （20k+ prompt / 结构化长 JSON 输出 2~3k tokens）+ 工具 + checkpoint
-    coa_agent_timeout_sec: float = 120.0        # 单次方案生成墙钟（双入口均异步体验）
+    coa_agent_timeout_sec: float = 300.0        # 单次方案生成墙钟（双入口均异步体验）
     # ≈3 个完整轮（每轮 Human 注入战术库+知识库 ~8-10k tokens，30 条会顶到
     # 40k+ prompt 挤爆时间预算；3 轮足以支撑处置沿革参考）
     coa_agent_memory_max_messages: int = 12     # thread 记忆滑窗上限（按完整轮删）
+
+    # ============ 文书与报告生成智能体（app/agent/subagent/report_agent/）============
+    # 一次性任务（无 checkpointer/无工具）：单条 HumanMessage（执行日志 JSON +
+    # 处置方案 md）→ 单轮 LLM 产出简报 md；后台异步（指挥端不实时等待）
+    report_agent_timeout_sec: float = 120.0    # 单次简报生成墙钟
 
     @model_validator(mode="after")
     def _validate_prod_secrets(self) -> "Settings":

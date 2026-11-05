@@ -28,8 +28,7 @@ class MaritimeState(TypedDict):
     intent_results {target_id: 算子输出 dict}（Send 并行合并）
     threat_results {target_id: 算子输出 dict}（Send 并行合并）
     matrix         assemble 前构建的研判矩阵 {target_id: {flag,intent,confidence,...}}（assemble 填充）
-    priority       analyze_node 填充：本轮分级 P0/P1/P2（智能体判定，失败规则兜底）
-    reason         分级依据（人话，进卡片 reason 字段）
+    priority       analyze_node 填充：本轮分级 P0/P1/P2（classify 确定性映射）
     synthesis      assemble 填充：综合算子输出（失败为规则降级版）
     card_targets   assemble 填充：卡片 targets 数组（研判结论 + 最新位置）
     agent_result   analyze_node 填充：海防智能体输出（失败/降级为 None）
@@ -42,7 +41,6 @@ class MaritimeState(TypedDict):
     threat_results: Annotated[dict, merge_dicts]
     matrix: dict
     priority: str
-    reason: str
     synthesis: dict
     card_targets: list
     agent_result: dict | None

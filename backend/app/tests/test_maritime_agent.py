@@ -36,11 +36,7 @@ _SYNTHESIS = {
     "priority_order": ["T-17", "T-09"],
 }
 
-_CARD_JSON = (
-    '{"headline": "T-17 越核心禁区，威胁升至高危", '
-    '"synthesis_text": "全域指数抬升，T-17 连续抵近。", '
-    '"priority": "P0", "reason": "威胁升级并越线"}'
-)
+_CARD_JSON = '{"headline": "T-17 快艇突防核心禁区 威胁严重", "synthesis_text": "全域指数抬升，T-17 连续抵近。"}'
 
 
 class FakeAgent:
@@ -75,24 +71,31 @@ def _reset():
 
 
 class TestAnalysisCardTextSchema:
-    def test_empty_headline_rejected(self):
+    def test_empty_synthesis_text_rejected(self):
         with pytest.raises(ValidationError):
-            AnalysisCardText(headline="", synthesis_text="x",
-                             priority="P1", reason="y")
+            AnalysisCardText(headline="h", synthesis_text="")
 
-    def test_bad_priority_rejected(self):
-        # 非法分级（pydantic Literal 拒绝 → 整包降级走规则兜底）
+    def test_empty_or_overlong_headline_rejected(self):
         with pytest.raises(ValidationError):
-            AnalysisCardText(headline="h", synthesis_text="s",
-                             priority="P9", reason="r")
+            AnalysisCardText(headline="", synthesis_text="s")
         with pytest.raises(ValidationError):
-            AnalysisCardText(headline="h", synthesis_text="s", reason="r")  # 缺 priority
+            AnalysisCardText(headline="长" * 61, synthesis_text="s")
+
+    def test_missing_field_rejected(self):
+        with pytest.raises(ValidationError):
+            AnalysisCardText(headline="h")  # 缺 synthesis_text
+        with pytest.raises(ValidationError):
+            AnalysisCardText(synthesis_text="s")  # 缺 headline
+
+    def test_extra_field_ignored(self):
+        # LLM 多吐字段不拒绝（pydantic 默认 ignore，只校验契约字段）
+        obj = AnalysisCardText.model_validate(
+            {"headline": "h", "synthesis_text": "x", "priority": "P9"})
+        assert obj.synthesis_text == "x" and obj.headline == "h"
 
     def test_valid_model_dump(self):
-        obj = AnalysisCardText(headline="h", synthesis_text="s",
-                               priority="P2", reason="r")
-        assert set(obj.model_dump()) == {"headline", "synthesis_text",
-                                         "priority", "reason"}
+        obj = AnalysisCardText(headline="h", synthesis_text="s")
+        assert set(obj.model_dump()) == {"headline", "synthesis_text"}
 
 
 # ============ prompt 契约隔离 ============
@@ -103,10 +106,15 @@ class TestPromptIsolation:
         p = ana.MARITIME_ANALYSIS_SYSTEM_PROMPT
         # 严格 JSON 契约 + schema 由 AnalysisCardText 生成（单一真相源）
         assert "严格 JSON" in p and "只输出 JSON" in p
-        assert '"headline"' in p and "minLength" in p
-        assert "synthesis_text" in p and "reason" in p and "priority" in p
-        # 分级职责段：P0/P1/P2 判定准则 + 历史态势记忆视角
-        assert "分级职责" in p and "P0" in p and "P2" in p
+        assert "synthesis_text" in p and "minLength" in p
+        # 双字段契约：headline + synthesis_text；reason/priority 不在契约
+        assert '"headline"' in p and "maxLength" in p
+        assert '"priority"' not in p and '"reason"' not in p
+        assert "分级职责" not in p
+        # 分级已外移：铁律声明无需输出分级
+        assert "无需输出分级" in p
+        # 历史态势记忆视角保留（synthesis_text 的核心价值）
+        assert "演变趋势" in p
 
     def test_consult_prompt_is_natural_language(self):
         p = ana.MARITIME_CONSULT_SYSTEM_PROMPT
@@ -124,7 +132,7 @@ class TestDualInstances:
         built = {}
         tools_by_name = {}
 
-        async def fake_build(system_prompt, name, tools=()):
+        async def fake_build(system_prompt, name, tools=(), model=None):
             agent = FakeAgent(reply_text=system_prompt)  # 借 reply 携带 prompt
             built[name] = system_prompt
             tools_by_name[name] = list(tools)
@@ -143,7 +151,7 @@ class TestDualInstances:
     async def test_singleton_cached_per_instance(self, monkeypatch):
         calls = []
 
-        async def fake_build(system_prompt, name, tools=()):
+        async def fake_build(system_prompt, name, tools=(), model=None):
             calls.append(name)
             return FakeAgent()
 
@@ -167,7 +175,7 @@ class TestDualInstances:
 class TestParseCardText:
     def test_plain_json(self):
         r = ana._parse_card_text(_CARD_JSON)
-        assert r is not None and r.headline.startswith("T-17")
+        assert r is not None and r.synthesis_text.startswith("全域")
 
     def test_fenced_json(self):
         r = ana._parse_card_text(f"```json\n{_CARD_JSON}\n```")
@@ -183,12 +191,10 @@ class TestParseCardText:
         assert ana._parse_card_text('[1,2]') is None
 
     def test_schema_violation_returns_none(self):
-        # JSON 合法但违反 schema（空 headline / 非法 priority）→ pydantic 拒绝 → 降级
-        assert ana._parse_card_text(
-            '{"headline": "", "synthesis_text": "x", "priority": "P1", "reason": "y"}') is None
-        assert ana._parse_card_text(
-            '{"headline": "h", "synthesis_text": "x", "priority": "P9", "reason": "y"}') is None
-        assert ana._parse_card_text('{"synthesis_text": "x"}') is None
+        # JSON 合法但违反 schema（空 synthesis_text / 空 headline / 缺字段）→ pydantic 拒绝 → 降级
+        assert ana._parse_card_text('{"synthesis_text": ""}') is None
+        assert ana._parse_card_text('{"headline": "x"}') is None
+        assert ana._parse_card_text('{"headline": "", "synthesis_text": "s"}') is None
 
 
 # ============ ainvoke_maritime_agent：成功 / 降级 ============
@@ -204,9 +210,13 @@ class TestAinvoke:
         monkeypatch.setattr(ana, "get_maritime_analysis_agent", fake_get)
         r = await ana.ainvoke_maritime_agent(_MATRIX, _SYNTHESIS)
         assert r is not None
-        assert r["headline"].startswith("T-17")
-        assert r["priority"] == "P0" and r["reason"] == "威胁升级并越线"
-        assert "analysis_md" in r and "T-17" in r["analysis_md"]
+        # 智能体产文案三键：headline + synthesis_text + analysis_md（无 priority/reason）
+        assert set(r) == {"headline", "synthesis_text", "analysis_md"}
+        assert r["synthesis_text"].startswith("全域")
+        assert r["headline"] == "T-17 快艇突防核心禁区 威胁严重"
+        # analysis_md 标题即 AI headline（与卡片一致；降级路径才是模板标题）
+        assert r["analysis_md"].startswith("**T-17 快艇突防核心禁区 威胁严重**")
+        assert "T-17" in r["analysis_md"]
         # config 带 thread + tenant 三元组（后台 task contextvar 为空的补偿）
         cfg = agent.config_seen["configurable"]
         assert cfg["thread_id"] == ana.MARITIME_AGENT_THREAD_ID
@@ -229,7 +239,7 @@ class TestAinvoke:
         assert await ana.ainvoke_maritime_agent(_MATRIX, _SYNTHESIS) is None
 
     async def test_schema_violating_output_degrades_to_none(self, monkeypatch):
-        agent = FakeAgent(reply_text='{"headline": "", "synthesis_text": "x", "priority": "P1", "reason": "y"}')
+        agent = FakeAgent(reply_text='{"synthesis_text": ""}')
 
         async def fake_get():
             return agent

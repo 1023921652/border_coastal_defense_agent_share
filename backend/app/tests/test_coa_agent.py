@@ -33,7 +33,6 @@ COA_MD = "## 态势综述\n全域威胁「严重」。\n\n## 逐目标策略与�
 CARD = {
     "situation_id": SID,
     "priority": "P0",
-    "reason": "威胁升级并越线",
     "headline": "T-17 越核心禁区，威胁升至高危",
     "generated_at": "2026-10-13T15:00:00+08:00",
     "targets": [
@@ -311,7 +310,9 @@ class TestEnvelopeBuilders:
     def test_card_summary_target_keys_exact(self):
         s = svc._card_summary(CARD)
         assert s["priority"] == "P0" and s["headline"] == CARD["headline"]
-        assert s["reason"] == CARD["reason"] and s["generated_at"] == CARD["generated_at"]
+        assert s["generated_at"] == CARD["generated_at"]
+        # reason 已永久删除（摘要四字段：priority/headline/generated_at/targets）
+        assert "reason" not in s
         assert {t["tid"] for t in s["targets"]} == {"T-17", "T-21"}
         assert set(s["targets"][0]) == {
             "tid", "name", "iff", "intent_label", "threat_index", "threat_level_label",

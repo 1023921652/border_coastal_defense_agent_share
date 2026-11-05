@@ -148,7 +148,7 @@ class TestActivatorRound:
         async def fake_ainvoke():
             seen.append(True)
             return {"matrix": {"T-1": {"threat_index": 0.4}},
-                    "priority": "P2", "reason": "常态", "card": {},
+                    "priority": "P2", "card": {},
                     "analysis_md": "x", "elapsed": 0.1}
 
         # _run_maritime_round 函数内 import，mock service 模块属性即生效

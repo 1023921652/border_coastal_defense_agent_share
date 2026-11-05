@@ -39,6 +39,8 @@ export namespace SimulationApi {
 
   /** 综合态势（契约对齐 backend operator AssessSituationOutput 全字段透传） */
   export interface SituationSynthesis {
+    /** AI 研判文案（海防智能体 synthesis_text；null=本轮智能体降级，不打 AI 标签） */
+    ai_assess?: null | string;
     alerts?: string[];
     asset_threats?: Record<string, number>;
     global_level_label?: string;
@@ -50,13 +52,12 @@ export namespace SimulationApi {
     [key: string]: any;
   }
 
-  /** 态势卡片（subscriber 归一化前的原始卡，无 type 字段） */
+  /** 态势卡片（subscriber 归一化前的原始卡，无 type 字段；reason 字段已永久删除） */
   export interface SituationCard {
     degraded_targets?: string[];
     generated_at: string;
     headline: string;
     priority: 'P0' | 'P1' | 'P2';
-    reason: string;
     situation_id: string;
     synthesis?: SituationSynthesis;
     targets: CardTarget[];
@@ -76,6 +77,27 @@ export namespace SimulationApi {
     source?: string;
     situation_id: string;
     type: 'coa_result';
+  }
+
+  /** 任务简报帧（report_result：md 成功 / error 降级；card 为关联态势摘要） */
+  export interface ReportResult {
+    card?: SituationCard;
+    error?: string;
+    md?: string;
+    /** 帧来源：当前恒 "generate"（新生成自动弹简报模态框） */
+    source?: string;
+    situation_id: string;
+    type: 'report_result';
+  }
+
+  /** 专家评审提交体（POST /v3/situation/report-review；整包落 expert_review 列） */
+  export interface ReportReviewParams {
+    /** 纠错标注条目（自由文本） */
+    annotations: string[];
+    /** 总评 */
+    comment: string;
+    /** 1~5 整数分 */
+    score: number;
   }
 
   // ============ 方案结构化数据（契约对齐 operator PlanGenerationOutput 去 plan_text） ============
@@ -215,6 +237,8 @@ export namespace SimulationApi {
     events: SimEvent[];
     latest_card: null | SituationCard;
     next_cursor: number;
+    /** situation_id → 最新任务简报帧（任务终结闭环） */
+    report_by_sid: Record<string, ReportResult>;
     running: boolean;
     started_at: null | number;
     tick: number;
@@ -288,4 +312,24 @@ export async function fetchKnowledgeApi() {
     data: SimulationApi.DefenseKnowledge;
     version: string;
   }>('/v3/simulation/knowledge');
+}
+
+/** 任务终结通知（指控语义：GET 传送态势 id 通知任务执行完成；简报经轮询 events
+ *  的 report_result 帧回流自动弹模态框） */
+export async function completeTaskApi(situationId: string) {
+  return requestClient.get<{ dispatched: boolean; situation_id: string }>(
+    '/v3/situation/task-complete',
+    { params: { situation_id: situationId } },
+  );
+}
+
+/** 专家打分与纠错标注回传（同行覆盖 expert_review 列） */
+export async function submitReportReviewApi(
+  situationId: string,
+  params: SimulationApi.ReportReviewParams,
+) {
+  return requestClient.post<{ saved: boolean; situation_id: string }>(
+    '/v3/situation/report-review',
+    { situation_id: situationId, ...params },
+  );
 }

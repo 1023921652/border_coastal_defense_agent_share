@@ -1,5 +1,5 @@
 <script lang="ts" setup>
-import type { CoaState } from '../composables/useSimulationFeed';
+import type { CoaState, ReportState } from '../composables/useSimulationFeed';
 
 import type { SimulationApi } from '#/api';
 
@@ -26,10 +26,12 @@ interface ParsedAlert {
  * 态势显示面板（单卡槽）：所有优先级新卡（含 P2）原位更新，无人工关闭。
  * P0 红色闪烁 / P1 黄色静态 / P2 蓝色静态；持续计时用绝对时间差防后台节流。
  * footer：右下角生成方案按钮（四态，done 态禁用；最新方案查看走顶部
- * 「显示处置方案」按钮）；目标行点击弹详情（快照防跳变）。
+ * 「显示处置方案」按钮）+ 任务终结按钮（三态：终结任务/简报生成中/查看简报）；
+ * 目标行点击弹详情（快照防跳变）。
  *
  * 字段透传：backend assembly.assemble_and_publish 推完整 synthesis（spread），
- * 主表格 + synthesis 综合块 + 全局告警块三区呈现全部字段，详情弹框补逐目标 alerts。
+ * AI 研判块（synthesis.ai_assess，海防智能体文案，仅成功轮显示并打标签）+
+ * 主表格 + synthesis 综合块 + 全局告警块呈现全部字段，详情弹框补逐目标 alerts。
  */
 defineOptions({ name: 'SituationPanel' });
 
@@ -39,11 +41,17 @@ const props = defineProps<{
   coaState: CoaState;
   /** 是否处于锁定态（驱动左下角锁定按钮文案与样式） */
   locked: boolean;
+  /** 当前态势卡的任务终结状态（三态驱动 footer 终结按钮） */
+  reportState: ReportState;
 }>();
 
 const emit = defineEmits<{
   lockToggle: [];
   requestCoa: [];
+  /** 任务终结（none 态点击）——触发简报生成链路 */
+  completeTask: [];
+  /** 查看任务简报（done 态点击）——打开简报模态框 */
+  viewReport: [];
 }>();
 
 /** 敌我属性 tag：颜色语义 + 中文短标签；契约外值灰 tag 显原值或 '-' */
@@ -165,6 +173,10 @@ function formatBeijing(iso?: string): string {
 
 const synthesis = computed(() => props.card?.synthesis);
 
+/** AI 研判文案（仅海防智能体成功轮非空——backend ai_assess=null 表示降级，
+ * 不回退算子文案冒充 AI，区块整体隐藏） */
+const aiAssessText = computed(() => synthesis.value?.ai_assess?.trim() || '');
+
 const mainAttackText = computed(() => {
   const s = synthesis.value;
   if (!s) return '';
@@ -208,6 +220,36 @@ const genBtn = computed(() => {
     }
     default: {
       return { disabled: false, text: '生成方案', type: 'primary' as const };
+    }
+  }
+});
+
+// --- footer 任务终结按钮三态（none=终结任务；generating 禁用；done=查看简报） ---
+const taskBtn = computed(() => {
+  switch (props.reportState) {
+    case 'done': {
+      return {
+        disabled: false,
+        emit: 'viewReport' as const,
+        text: '查看简报',
+        type: 'success' as const,
+      };
+    }
+    case 'generating': {
+      return {
+        disabled: true,
+        emit: 'completeTask' as const,
+        text: '简报生成中…',
+        type: 'warning' as const,
+      };
+    }
+    default: {
+      return {
+        disabled: false,
+        emit: 'completeTask' as const,
+        text: '任务终结',
+        type: 'warning' as const,
+      };
     }
   }
 });
@@ -327,7 +369,14 @@ function posText(p?: SimulationApi.TargetPosition): string {
           </span>
         </div>
       </div>
-      <div class="reason">{{ card.reason }}</div>
+
+      <!-- AI 研判块：海防智能体综合文案（仅智能体成功轮显示，降级轮隐藏不冒充） -->
+      <div v-if="aiAssessText" class="ai-assess">
+        <ElTag class="ai-tag" size="small" type="primary" disable-transitions>
+          AI 研判
+        </ElTag>
+        <span class="ai-text">{{ aiAssessText }}</span>
+      </div>
 
       <!-- synthesis 综合块：主攻方向 / 处置优先级 / 要地威胁 / 全局等级双显 -->
       <div v-if="synthesis" class="synth-block">
@@ -498,6 +547,15 @@ function posText(p?: SimulationApi.TargetPosition): string {
         @click="emit('requestCoa')"
       >
         {{ genBtn.text }}
+      </ElButton>
+      <ElButton
+        size="small"
+        :type="taskBtn.type"
+        :disabled="taskBtn.disabled"
+        :title="taskBtn.emit === 'completeTask' ? '通知智能体平台任务执行完成，生成任务简报' : '打开任务简报'"
+        @click="emit(taskBtn.emit)"
+      >
+        {{ taskBtn.text }}
       </ElButton>
     </div>
   </div>
@@ -673,10 +731,25 @@ function posText(p?: SimulationApi.TargetPosition): string {
   color: var(--el-color-primary);
 }
 
-.reason {
+/* AI 研判块：海防智能体综合文案（区别于算子确定性区块的视觉强调） */
+.ai-assess {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
   margin-top: 8px;
+  padding: 6px 8px;
+  background: var(--el-color-primary-light-9);
+  border-left: 3px solid var(--el-color-primary);
+  border-radius: 4px;
+}
+
+.ai-tag {
+  flex-shrink: 0;
+}
+
+.ai-text {
   font-size: 12px;
-  line-height: 1.6;
+  line-height: 1.7;
   color: var(--el-text-color-primary);
 }
 

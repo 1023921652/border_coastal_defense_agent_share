@@ -10,6 +10,8 @@
 - get_coa_record：按态势 id 取整行方案相关字段（含 structured / override）
 - update_coa：方案回填（同 situation_id 后写赢；structured 可选一并写）
 - update_coa_override：指挥员修改后方案回写（同行覆盖 override 列）
+- update_report：任务简报回填（任务终结链路，report_md 后写赢）
+- update_expert_review：专家评审回写（打分+纠错标注，同行覆盖）
 
 态势 id 语义：1~999 纯数字（16 位 hex 对值班员口述不友好，v2 改制）。
 号池满 999 后 wrap 回 1 覆盖最旧槽位（save_card upsert 顶替）——推卡一轮
@@ -89,6 +91,10 @@ async def save_card(card: dict) -> None:
         coa_structured_json=None,
         coa_override_json=None,
         coa_override_at=None,
+        report_md=None,
+        report_generated_at=None,
+        expert_review=None,
+        expert_reviewed_at=None,
     )
     stmt = stmt.on_duplicate_key_update(
         priority=stmt.inserted.priority,
@@ -101,6 +107,10 @@ async def save_card(card: dict) -> None:
         coa_structured_json=None,
         coa_override_json=None,
         coa_override_at=None,
+        report_md=None,
+        report_generated_at=None,
+        expert_review=None,
+        expert_reviewed_at=None,
     )
     async with async_session_factory() as s:
         await s.execute(stmt)
@@ -143,6 +153,12 @@ async def get_coa_record(situation_id: str) -> dict | None:
             dict(row.coa_override_json) if row.coa_override_json else None
         ),
         "coa_override_at": row.coa_override_at,
+        "report_md": row.report_md,
+        "report_generated_at": row.report_generated_at,
+        "expert_review": (
+            dict(row.expert_review) if row.expert_review else None
+        ),
+        "expert_reviewed_at": row.expert_reviewed_at,
         "card_json": dict(row.card_json),
     }
 
@@ -185,6 +201,43 @@ async def update_coa_override(situation_id: str, override: dict) -> bool:
                 SituationCardRecord.enterprise_id == settings.tracks_system_tenant_id,
             )
             .values(coa_override_json=override, coa_override_at=now_bj_naive())
+        )
+        await s.commit()
+    return bool(result.rowcount)
+
+
+async def update_report(situation_id: str, report_md: str) -> bool:
+    """任务简报回填（同行后写赢，report_md + report_generated_at 一并写）。
+
+    不存在行返 False（caller 只 WARN——简报已生成，推送不因落库失败阻塞）。
+    """
+    async with async_session_factory() as s:
+        result = await s.execute(
+            update(SituationCardRecord)
+            .where(
+                SituationCardRecord.situation_id == situation_id,
+                SituationCardRecord.enterprise_id == settings.tracks_system_tenant_id,
+            )
+            .values(report_md=report_md, report_generated_at=now_bj_naive())
+        )
+        await s.commit()
+    return bool(result.rowcount)
+
+
+async def update_expert_review(situation_id: str, review: dict) -> bool:
+    """专家评审回写（同行覆盖 expert_review / expert_reviewed_at）。
+
+    review 为 report-review 端点组装的完整评审体（score/annotations/comment
+    等全量字段）。不存在行返 False（caller 走 404）。多次提交后写赢。
+    """
+    async with async_session_factory() as s:
+        result = await s.execute(
+            update(SituationCardRecord)
+            .where(
+                SituationCardRecord.situation_id == situation_id,
+                SituationCardRecord.enterprise_id == settings.tracks_system_tenant_id,
+            )
+            .values(expert_review=review, expert_reviewed_at=now_bj_naive())
         )
         await s.commit()
     return bool(result.rowcount)

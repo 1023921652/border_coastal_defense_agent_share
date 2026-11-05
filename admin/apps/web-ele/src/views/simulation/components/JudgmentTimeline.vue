@@ -53,7 +53,6 @@ function priorityTag(p: string | undefined): TagType {
         <span class="headline">
           态势 {{ e.card.situation_id }} · {{ e.card.headline }}
         </span>
-        <span class="reason" :title="e.card.reason">{{ e.card.reason }}</span>
         <span class="ops">
           <a class="link" @click="emit('viewCard', e)">显示态势</a>
         </span>
@@ -124,21 +123,11 @@ function priorityTag(p: string | undefined): TagType {
 }
 
 .headline {
-  flex: 1 1 34%;
+  flex: 1 1 auto;
   min-width: 120px;
   overflow: hidden;
   font-size: 12px;
   color: var(--el-text-color-primary);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.reason {
-  flex: 1 1 30%;
-  min-width: 100px;
-  overflow: hidden;
-  font-size: 11px;
-  color: var(--el-text-color-secondary);
   text-overflow: ellipsis;
   white-space: nowrap;
 }

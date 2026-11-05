@@ -9,7 +9,8 @@
 
 降级链（任何一层失败 card 必推）：
 - 态势算子失败（assemble 节点处理）→ 规则估算降级版 synthesis + 模板文案
-- 海防智能体失败/超时（agent_result=None）→ headline/synthesis 文案用模板
+- 海防智能体失败/超时（agent_result=None）→ ai_assess=None（前端不打
+  AI 研判标签；headline 恒模板，分级/标题不受影响）
 - 落库失败 → WARN（situation_cards 是审计增强，不影响推卡）
 - 推送失败 → WARN 丢一轮（30s P2 心跳兜底刷新）
 """
@@ -207,18 +208,19 @@ async def assemble_and_publish(
     card_targets: list[dict],
     synthesis: dict,
     priority: str,
-    reason: str,
     agent_result: dict | None,
 ) -> tuple[dict, str]:
     """构建最终研判卡片并推送到指控平台（c2.push_situation_card）。
 
-    文案层优先取海防智能体输出（agent_result），失败/缺失走模板降级；
-    数据字段（threat_index/level/position）一律来自算子确定性结果。
+    文案层：headline 由海防智能体产出，失败/缺失降级模板（fallback_headline，
+    双保险 or 兜底）；AI 研判文案（ai_assess）只在智能体成功时非 None——
+    失败不回退算子文案冒充 AI（前端无 ai_assess 即不打「AI 研判」标签，
+    算子确定性字段照常渲染）。priority 由调用方确定性定级传入；数据字段
+    （threat_index/level/position）一律来自算子确定性结果。
     返回 (card, analysis_md)——推送失败也返回（P2 心跳兜底）。
     """
     headline = (agent_result or {}).get("headline") or fallback_headline(matrix)
-    synth_text = (agent_result or {}).get("synthesis_text") or synthesis.get("main_attack_text", "")
-    final_reason = (agent_result or {}).get("reason") or reason
+    ai_assess = (agent_result or {}).get("synthesis_text") or None
 
     degraded = [tid for tid, m in matrix.items() if m.get("status") != "ok"]
 
@@ -234,15 +236,14 @@ async def assemble_and_publish(
     card = {
         "situation_id": sid,
         "priority": priority,
-        "reason": final_reason,
         "headline": headline,
         "generated_at": now_bj_aware().isoformat(),
         "targets": card_targets,
         # 透传完整 synthesis（main_attack_bearing/asset_threats/alerts 等全部字段）；
-        # text 由 agent_result.synthesis_text 或 main_attack_text 兜底覆盖。
+        # ai_assess 仅智能体成功时非 None（AI 研判标签的数据源）。
         # synthesis 恒为 plain dict（af_assess_situation / fallback_synthesis 均返 dict），
-        # spread 安全；空 dict 时仅 text 字段。
-        "synthesis": {**synthesis, "ai_assess": synth_text},
+        # spread 安全；空 dict 时仅 ai_assess 字段。
+        "synthesis": {**synthesis, "ai_assess": ai_assess},
     }
     if degraded:
         card["degraded_targets"] = degraded

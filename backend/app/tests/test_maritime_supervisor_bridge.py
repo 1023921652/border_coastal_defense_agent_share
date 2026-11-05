@@ -25,7 +25,6 @@ _TEST_THREAD = "bridge-writeback-test"
 
 _CARD = {
     "priority": "P0",
-    "reason": "威胁升级并越线",
     "headline": "T-17 越核心禁区，威胁升至高危",
     "synthesis": {"global_threat_level": "severe", "global_level_label": "严重",
                   "text": "全域指数抬升", "main_attack_text": "东侧不明快艇高速抵近",

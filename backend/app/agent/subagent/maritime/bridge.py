@@ -69,8 +69,7 @@ async def writeback_to_supervisor(card: dict, analysis_md: str) -> bool:
         synthesis = card.get("synthesis") or {}
         question = (
             f"[海防研判 {ts}] {card.get('headline', '')}｜"
-            f"全域威胁等级「{synthesis.get('global_level_label', '未知')}」｜"
-            f"{card.get('reason', '')}\n"
+            f"全域威胁等级「{synthesis.get('global_level_label', '未知')}」\n"
             f"{_targets_digest(card)}\n"
             "（系统自动研判记录，非值班员提问，无需回复）"
         )
