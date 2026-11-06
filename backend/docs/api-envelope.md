@@ -1,0 +1,84 @@
+# 统一响应信封契约（/api/v1/c2/* 与 /api/v1/agent/*）
+
+指控平台（`/api/v1/c2/*`）与智能体平台（`/api/v1/agent/*`）全部 HTTP 接口
+严格采用统一响应信封。实现单一真相源在 `app/api/envelope.py`（常量与中间件）
+与 `app/core/errors.py`（异常分支）。
+
+## 信封定义
+
+```jsonc
+// 成功（HTTP 2xx）
+{ "code": 0, "message": "success", "data": { ...原业务体 } }
+
+// 失败（HTTP 4xx/5xx 真实状态码 + 信封体，code 非 0）
+{ "code": 40001, "message": "参数校验失败：body.situation_id Field required", "data": null }
+```
+
+- `code`：0=成功；5 位业务码（规则：HTTP 状态 3 位 + 序号 2 位）
+- `message`：中文提示信息
+- `data`：业务数据（失败时 `null`；422 校验失败时为 `{"errors": [...]}` 明细）
+
+**失败仍返回真实 4xx/5xx 状态码**——前端 axios 错误拦截器 / catch 降级链路
+依赖 HTTP 状态码；`code` 供业务侧精细分支。
+
+## 5 位业务码表
+
+| code | HTTP | message | 适用端点 |
+|---|---|---|---|
+| 0 | 2xx | success | 全部成功 |
+| 40001 | 422 | `参数校验失败：{loc 首条摘要}` | 全部（pydantic 校验 + 手动空串校验） |
+| 40002 | 400 | 端点自定义（如「该态势尚无处置方案，不能终结」） | task-complete 等业务拒绝 |
+| 40101 | 401 | auth deps 现有 detail | 鉴权端点（c2 state/script + PUT coa；其余 agent 端点 2026-11 起免鉴权，认证预留） |
+| 40301 | 403 | 无访问权限 | 预留 |
+| 40401 | 404 | 端点自定义（如「态势记录不存在或已过期」） | coa PUT / task-complete / report-review |
+| 41301 | 413 | 单批航迹目标超上限 | tracks/publish |
+| 42901 | 429 | 请求过于频繁 | 预留（限流挂载时启用） |
+| 50001 | 500 | 服务器内部错误，请稍后重试 | 兜底 + 写库失败端点 |
+| 50000 | 其他 5xx | 服务异常 | 未登记状态码兜底 |
+
+细分逃生舱：端点 `raise HTTPException(status_code, detail={"code": 40402, "message": "..."})`
+时 dict 内 code/message 优先于状态码映射（`errors.py::_envelope_code_and_message`）。
+
+## 路径映射（2026-11 从 /api/v3 迁移，直接切换无兼容期）
+
+| 新路径 | 方法 | 鉴权 | 说明 |
+|---|---|---|---|
+| /api/v1/c2/state | GET | ✅ | 仿真态势快照 + events 增量 |
+| /api/v1/c2/script/start \| /stop | POST | ✅ | 剧本启停 |
+| /api/v1/c2/card | POST | 免 | 态势卡推送（研判链每轮） |
+| /api/v1/c2/coa-result | POST | 免 | 处置方案结果推送 |
+| /api/v1/c2/report-result | POST | 免 | 任务简报推送 |
+| /api/v1/c2/task-log | GET | 免 | 任务执行日志 |
+| /api/v1/c2/scenario \| /knowledge | GET | 免 | 想定/知识库分发（data 内保留 {version, data} 结构） |
+| /api/v1/agent/tracks/publish | POST | 免 | 增量航迹发布（认证预留） |
+| /api/v1/agent/situation/coa-request | POST | 免 | 方案生成请求（认证预留） |
+| /api/v1/agent/situation/{sid}/coa | PUT | ✅ | 指挥员修改后方案回写 |
+| /api/v1/agent/situation/task-complete | GET | 免 | 任务终结通知（认证预留） |
+| /api/v1/agent/situation/report-review | POST | 免 | 专家评审回传（认证预留） |
+
+WS `/api/v3/voice/session` **不在信封范围**（WS 无 HTTP 响应体，close code
+4401/4409/4429 协议不变）。
+
+## 实现机制与铁律
+
+- **成功路径**：`EnvelopeMiddleware`（纯 ASGI，`app/main.py` 挂载）在响应
+  出口按前缀包装 2xx JSON body。**不能用 router 的 `route_class`**：
+  FastAPI `include_router` 在主 app 上以默认 APIRoute 重建路由，不传播子
+  router 的自定义 route_class（实测信封静默失效）。
+- **失败路径**：`app/core/errors.py` 三个 exception handler 各有信封分支
+  （优先级：信封前缀 → OpenAI `/v1/chat` 分支 → FastAPI 默认 `{"detail"}`）。
+- **新增平台端点**：路由挂在 `/api/v1/c2` 或 `/api/v1/agent` 前缀下即自动
+  进信封（middleware 按前缀匹配，与挂载方式无关）；错误抛 `HTTPException`
+  自动走信封分支。
+- **消费方解包**：backend 内部回环 `app/c2/client.py::_unwrap_envelope`；
+  admin `request.ts` 响应拦截器按 `url.startsWith('/v1/c2')||('/v1/agent')`
+  解包返回 `data`（业务层零改动）。
+
+## 与其他错误契约的边界
+
+| 路径 | 错误格式 | 说明 |
+|---|---|---|
+| /api/v1/c2、/api/v1/agent | 本信封 | 失败 4xx/5xx + {code,message,data} |
+| operator :8005 /api/v1/operators/* | `{"error":{code,message,operator}}` | 2026-11 算子规范 v2，独立服务不改 |
+| /v1/chat、/v1/rag 等 | OpenAI `{"error":{message,type,code}}` | OpenAI 兼容契约 |
+| /v1/auth 及其余 | FastAPI `{"detail": ...}` | 保持默认 |

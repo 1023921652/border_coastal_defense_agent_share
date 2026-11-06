@@ -27,6 +27,7 @@ from app.api.v1.user_preferences import router as user_preferences_router
 from app.api.v1.tracks import router as tracks_router
 from app.api.v1.situation import router as situation_router
 from app.api.v1.simulation import router as simulation_router
+from app.api.envelope import EnvelopeMiddleware
 from app.core.errors import register_exception_handlers
 from app.core.lifespan import lifespan
 from app.core.logging import setup_logging
@@ -54,6 +55,8 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.add_middleware(RequestIdMiddleware)
+# /api/v1/c2|agent 统一响应信封（纯 ASGI，响应出口包装；失败路径走 errors.py 信封分支）
+app.add_middleware(EnvelopeMiddleware)
 
 # ==========================================
 # 异常处理（按路径前缀分流错误格式）

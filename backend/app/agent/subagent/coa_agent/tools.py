@@ -129,7 +129,7 @@ async def route_to_coa(
         constraints: 值班员口头处置约束（可选，如「夜间不开探照灯」）；生成方案时
             必须严格遵守。值班员未给出约束则不传。
 
-    返回：处置方案 markdown（同时指控大屏会弹出方案卡），或 ⚠️ 失败说明。
+    返回：结构化处置指令生成结果短摘要（同时指控大屏会弹出方案卡），或 ⚠️ 失败说明。
     """
     # 延迟 import 断三角环（见模块 docstring）
     from app.agent.subagent.coa_agent.service import generate_and_dispatch
@@ -148,4 +148,4 @@ async def route_to_coa(
         return f"⚠️ 处置方案生成失败 [C_UNKNOWN]：{type(e).__name__}: {e}"
     if result.startswith("⚠️"):
         return result
-    return f"[处置方案已生成 · 态势 {situation_id}]\n\n{result}"
+    return f"[处置指令已生成 · 态势 {situation_id}] {result}"

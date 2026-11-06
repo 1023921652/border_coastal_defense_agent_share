@@ -1,6 +1,6 @@
 """海防想定与防御知识库本地兜底数据（``app/c2`` 永久资产，不随 ``app/simulation`` 删除）。
 
-模拟期经 ``GET /api/v3/simulation/scenario|knowledge`` 分发给 ``app.c2.client``
+模拟期经 ``GET /api/v1/c2/scenario|knowledge`` 分发给 ``app.c2.client``
 拉取层；真实指控系统上线后 ``c2_base_url`` 改向真实系统，本模块转为指控系统
 故障时的降级数据源（``aget_*`` 失败回退）。坐标/数据模式/历史说明段保留。
 
@@ -50,6 +50,7 @@ logger = logging.getLogger(__name__)
 # 数据版本（人工递增；GET 分发信封与日志观测对齐用）
 SCENARIO_VERSION = "2026.11.05-1"
 KNOWLEDGE_VERSION = "2026.11.05-1"
+TACTICS_VERSION = "2026.11.06-1"
 
 
 # ============ 数据契约模型（extra=forbid，自 operator schemas 平移）============
@@ -343,6 +344,131 @@ DEFAULT_DEFENSE_KNOWLEDGE: dict = {
     },
 }
 
+# ============ 战术库（处置指令战术关联目录，独立于 DefenseKnowledge）============
+
+# 战术条目带稳定 tactic_id（T01~T12，插入/删除条目时新增 id 不复用旧号——
+# 落库的 tactic_ids 与历史数据稳定性依赖它）。原真相源在
+# coa_agent/tactics.py，2026-11 迁入本模块统一分发（GET /api/v1/c2/tactics），
+# coa_agent 经本地 get_tactics() 引用。刻意不并入 DefenseKnowledge /
+# get_knowledge()：该字典随请求直传 operator generate_defense_plan
+# （extra=forbid），混入 tactics 键会被算子 422 拒绝。
+#
+# 评审联动：知识库装备/能力升级（KNOWLEDGE_VERSION 递增）时本库须同步
+# 评审——detail 中的 Pk/衰减系数/engages 与 knowledge 数据保持事实一致。
+COA_TACTICS: List[dict[str, str]] = [
+    {
+        "tactic_id": "T01",
+        "title": "红外广域搜索确认",
+        "detail": (
+            "舰载侦察无人机（红外广域搜索·软·预警圈·Pk0.70，rcs<0.5 小目标"
+            "衰减至0.63）对无AIS走私快艇等海面小目标：H20T 红外通道凌晨/夜间"
+            "远距（约4km）发现热源，先敌发现消除舰载雷达盲区，引导编成转入"
+            "查证阶段。"
+        ),
+    },
+    {
+        "tactic_id": "T02",
+        "title": "抵近成像查证",
+        "detail": (
+            "舰载侦察无人机（抵近成像侦察·软·处置圈·Pk0.80）对 smuggling_boat/"
+            "fishing 等可疑船只：降至100~150m抵近500m成像，EO+激光测距固定船号/"
+            "外形/搭载物证据，输出查证结论；查证结论是后续拦截与登检的执法前提。"
+        ),
+    },
+    {
+        "tactic_id": "T03",
+        "title": "LED照明警告",
+        "detail": (
+            "舰载侦察无人机（LED照明警告·软·处置圈·Pk0.60）对夜间拒不停船"
+            "目标：LED补光照射船头实施警示，同时空中持续取证固定拒不停船"
+            "事实；与声光警告驱离构成空海双层警告。"
+        ),
+    },
+    {
+        "tactic_id": "T04",
+        "title": "VHF双语通告",
+        "detail": (
+            "海警执法艇（VHF双语通告·软·处置圈·Pk0.50）对查证中目标：VHF 16"
+            "频道中英双语通告「中国海警，立即停船接受检查」，宣示管辖并留存"
+            "通告记录；拦截行动前的法定告知程序。"
+        ),
+    },
+    {
+        "tactic_id": "T05",
+        "title": "声光警告驱离",
+        "detail": (
+            "无人拦截艇（声光警告驱离·软·处置圈·Pk0.55）对警告未果目标：高音"
+            "喇叭+警示灯警告重复3次、每次间隔30s，全程录像取证；警告生效则目标"
+            "减速，未生效转入硬处置四步拦截。"
+        ),
+    },
+    {
+        "tactic_id": "T06",
+        "title": "航线封堵拦截",
+        "detail": (
+            "无人拦截艇（航线封堵拦截·硬·处置圈·Pk0.85，speed>15m/s 高速目标"
+            "衰减至0.68）对逃逸/突防走私快艇：25节机动至目标航线前方500m，对向"
+            "30°夹角封堵航线；四步拦截第一步。"
+        ),
+    },
+    {
+        "tactic_id": "T07",
+        "title": "S形航线压缩截停",
+        "detail": (
+            "无人拦截艇（S形航线压缩截停·硬·拦截圈·Pk0.75，speed>10m/s 衰减至"
+            "0.64）对封堵后仍航行的目标：S形机动逐次压缩航道、每次约50m，迫其"
+            "减速转向；四步拦截第三步（第二步为声光警告）。"
+        ),
+    },
+    {
+        "tactic_id": "T08",
+        "title": "引导停船管控",
+        "detail": (
+            "无人拦截艇（引导停船管控·硬·接触圈·Pk0.80）对已停船/减速目标："
+            "引导至指定停船位，保持50m安全距离（ROE）环绕监控待命；四步拦截"
+            "第四步，为执法艇登临检查创造条件。"
+        ),
+    },
+    {
+        "tactic_id": "T09",
+        "title": "登临检查执法",
+        "detail": (
+            "海警执法艇（登临检查·硬·接触圈·Pk0.90）对已受控停船目标：抵近"
+            "靠帮登检、人员回收，无人拦截艇转外围警戒；查证—取证—登检执法"
+            "闭环的收口行动。"
+        ),
+    },
+    {
+        "tactic_id": "T10",
+        "title": "双视角同步取证",
+        "detail": (
+            "无人机俯视+无人艇光电转塔侧视双视角同步取证（PTP时间对齐<1ms）："
+            "生成视频+照片+时间线+态势数据四维证据包并数字签名，满足执法取证"
+            "链完整性要求；全过程取证贯穿查证/警告/拦截/登检各阶段。"
+        ),
+    },
+    {
+        "tactic_id": "T11",
+        "title": "目标逃逸追击封堵",
+        "detail": (
+            "异常分支·加速逃逸：无人机持续跟踪预测逃逸路线并回传，无人艇加速"
+            "追击，执法艇指挥母船前出协同封堵合围；重规划拦截航线时保持各平台"
+            "50m 安全距离（ROE）。"
+        ),
+    },
+    {
+        "tactic_id": "T12",
+        "title": "冲撞与威胁升级规避",
+        "detail": (
+            "异常分支合并处置：目标冲撞→无人艇紧急规避、无人机俯冲警告并记录"
+            "冲撞证据；目标人员持械→无人机拉高至500m外监视、无人艇后撤100m外"
+            "等待增援（严禁主动接触）；目标抛投货物→红外追踪标记落水点通知"
+            "打捞取证。全程严禁使用武力（ROE）。"
+        ),
+    },
+]
+
+
 _ModelT = TypeVar("_ModelT", bound=BaseModel)
 
 
@@ -398,3 +524,12 @@ def get_scenario() -> dict:
 def get_knowledge() -> dict:
     """当前生效知识库（dict 深拷贝）。"""
     return copy.deepcopy(_knowledge)
+
+
+def get_tactics() -> list[dict]:
+    """战术库条目列表（深拷贝；含 tactic_id/title/detail）。
+
+    刻意独立于 get_knowledge()——知识库字典随请求直传 operator
+    generate_defense_plan（extra=forbid），战术目录不得混入。
+    """
+    return copy.deepcopy(COA_TACTICS)

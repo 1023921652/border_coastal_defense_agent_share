@@ -1,7 +1,8 @@
 /**
- * 请求层：对接 backend（FastAPI）裸 JSON 契约
- * - 响应非 {code,data} 信封，2xx 直接透传 body
- * - 错误格式为 FastAPI 的 {detail: "..." | {code, message}}
+ * 请求层：对接 backend（FastAPI）
+ * - /api/v1/c2|agent 为统一信封 {code,message,data}：拦截器解包返回 data
+ * - 其余 /v1 为裸 JSON 契约：2xx 直接透传 body
+ * - 错误格式：信封 {message} 或 FastAPI 的 {detail: "..." | {code, message}}
  * - refresh token 旋转：后端每次刷新作废旧 refresh，须立即写回 localStorage
  */
 import type { RequestClientOptions } from '@vben/request';
@@ -95,11 +96,28 @@ function createRequestClient(baseURL: string, options?: RequestClientOptions) {
     },
   });
 
-  // backend 返回裸 JSON（非 {code,data} 信封）：2xx 直接透传 body，其余抛错
+  // /api/v1/c2|agent 统一信封：2xx 解包返回 data 字段（业务层拿到的仍是
+  // 原业务体，零改动）；其余 /v1 裸 JSON 路径直接透传 body。
+  // config.url 为相对路径（如 /v1/c2/state），baseURL(/api) 不拼入
   client.addResponseInterceptor({
     fulfilled: (response) => {
       if (response.status >= 200 && response.status < 300) {
-        return response.data;
+        const body = response.data;
+        const url: string = response.config?.url ?? '';
+        if (
+          (url.startsWith('/v1/c2') || url.startsWith('/v1/agent')) &&
+          body &&
+          typeof body === 'object' &&
+          'code' in body &&
+          'data' in body
+        ) {
+          if (body.code !== 0) {
+            // 2xx 但业务失败（防御，正常失败走 4xx/5xx 错误拦截器）
+            throw new Error(body.message || '请求失败');
+          }
+          return body.data;
+        }
+        return body;
       }
       throw new Error(`Request failed with status ${response.status}`);
     },
@@ -119,11 +137,14 @@ function createRequestClient(baseURL: string, options?: RequestClientOptions) {
   // 通用的错误处理,如果没有进入上面的错误处理逻辑，就会进入这里
   client.addResponseInterceptor(
     errorMessageResponseInterceptor((msg: string, error) => {
-      // backend 错误格式：{detail: "text"} 或 {detail: {code, message}}
+      // backend 错误格式：信封 {message}（/api/v1/c2|agent）或
+      // {detail: "text"} / {detail: {code, message}}（/v1）
       const responseData = error?.response?.data ?? {};
       const detail = responseData?.detail;
       let errorMessage = '';
-      if (typeof detail === 'string') {
+      if (typeof responseData?.message === 'string' && responseData.message) {
+        errorMessage = responseData.message;
+      } else if (typeof detail === 'string') {
         errorMessage = detail;
       } else if (detail && typeof detail === 'object') {
         errorMessage = detail.message ?? detail.code ?? '';

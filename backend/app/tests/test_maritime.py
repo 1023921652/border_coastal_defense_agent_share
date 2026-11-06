@@ -22,6 +22,17 @@ from app.agent.tool._shared.exceptions import OperatorError
 pytestmark = pytest.mark.no_db_reset
 
 
+@pytest.fixture(autouse=True)
+def _isolate_maritime_round_state():
+    """隔离图实例缓存（模块级单例）：残留会复用旧 saver，
+    checkpointer 用例 monkeypatch settings 后也须重建。"""
+    from app.agent.subagent.maritime import graph as graph_mod
+
+    graph_mod.reset_maritime_graph()
+    yield
+    graph_mod.reset_maritime_graph()
+
+
 def _snap(
     tid="T-1", iff="unknown", intent_label="正常过境", confidence=0.9,
     index=0.3, level="low", zone="公海/无管制区", maneuver="常规巡航",
@@ -344,4 +355,41 @@ class TestMaritimeGraph:
         assert len(obs["writebacks"]) == 1
         wb_headline, _wb_md = obs["writebacks"][0]
         assert wb_headline == "T-0 不明导弹快艇 威胁严重（指数 0.82）"
+        await reg.clear()
+
+    # ============ 图 checkpointer（每轮唯一 thread，state 可回看）============
+
+    async def test_graph_checkpointer_state_replayable(self, monkeypatch):
+        """图 checkpointer：每轮唯一 thread_id 快照，事后 aget_state 回看整轮
+        state（matrix/priority/card；含 targets 内 pydantic TargetSchema 的
+        序列化往返）。Redis 不可达 → skip（无 saver 降级路径由其余用例覆盖）。"""
+        from app.agent import checkpointer as cp_mod
+        from app.agent.checkpointer import get_subagent_checkpointer
+        from app.core.config import settings
+
+        monkeypatch.setattr(settings, "subagent_checkpointer_enabled", True)
+        cp_mod._saver_cache.pop("checkpoints:subagent:maritime-graph", None)
+
+        reg = await self._seed_registry(n=2)
+        self._install_operator_mocks(monkeypatch, delay=0.01)
+        from app.agent.subagent.maritime.service import ainvoke_maritime
+        r1 = await ainvoke_maritime()
+        r2 = await ainvoke_maritime()
+        # 每轮唯一 thread（同 thread 会从 checkpoint 恢复叠加旧 state，
+        # merge_dicts reducer 累积旧目标——绝对禁止）
+        assert r1["thread_id"] != r2["thread_id"]
+        assert r1["thread_id"].startswith("maritime-graph-")
+
+        saver = await get_subagent_checkpointer("maritime-graph")
+        if saver is None:
+            pytest.skip("Redis 不可达：saver=None 降级路径（图无 checkpointer 照常跑）")
+        # 调试回看姿势：图实例 aget_state（saver 本身只有 aget_tuple）
+        from app.agent.subagent.maritime.graph import get_maritime_app
+        app = await get_maritime_app()
+        snap = await app.aget_state({"configurable": {"thread_id": r1["thread_id"]}})
+        values = snap.values or {}
+        assert values.get("priority") == "P0"
+        assert "T-0" in (values.get("matrix") or {})
+        assert values.get("card") is not None
+        assert values.get("analysis_md") is not None
         await reg.clear()

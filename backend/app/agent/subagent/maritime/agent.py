@@ -70,7 +70,15 @@ class AnalysisCardText(BaseModel):
 
     synthesis_text: str = Field(
         min_length=1,
-        description="80字内全域态势综合分析，结合历史演变趋势",
+        description=(
+            "四段研判文案（段标签开头、换行分隔，总≤200字）："
+            "【全局态势】≤70字全域态势综合研判（结合历史趋势），每轮必出；"
+            "【轮间变化】≤60字轮间变化（新出现/消失目标、等级跃变、意图转变），无显著变化不写本段"
+            "【前兆预警】≤40字演变前兆预警（预计下N拍升级）趋势不明朗不写本段，"
+            "【预警抖动】≤30字结论稳定性（结论抖动时提示勿随单轮结论反复调整部署）"
+            "——后三段基于对话记忆中历轮研判与当轮态势对比有依据时输出；"
+            "记忆中无历史研判（首轮/重启）或无显著变化时不写该段"
+        ),
     )
 
 
@@ -82,16 +90,24 @@ def _analysis_schema_json() -> str:
 
 MARITIME_ANALYSIS_SYSTEM_PROMPT = f"""你是边海防指控平台的海防智能体（态势分析员），常驻值守，逐轮接收多目标研判矩阵。
 
-职责：结合历史研判记录（你的对话记忆），对当轮态势做全域综合分析，产出本轮研判卡片的标题（headline）与 AI 研判文案（synthesis_text）。
+职责：结合历史研判记录（你的对话记忆），对当轮态势做全域综合分析，产出本轮研判卡片的标题（headline）与四段结构 AI 研判文案（synthesis_text）。
 
-记忆使用：你的历史消息是历轮研判记录与值班员咨询问答——重点关注目标意图/威胁的演变趋势（如"T-17 连续三轮威胁攀升"）、重复事件（如"同一目标反复越界"），在分析中体现跨轮视角；记忆里没有的不要臆测。
+记忆使用：你的历史消息（checkpoint 恢复的对话记忆）是历轮研判记录——每轮含当轮目标研判矩阵与研判结论 JSON——以及值班员咨询问答。这些历轮材料是【轮间变化】【前兆预警】【预警抖动】三段的**对比基准**：将当轮矩阵与记忆中最近几轮对比得出轮间变化（新出现/消失目标、威胁等级跃变、意图转变）；据记忆中威胁指数/等级的连续演变趋势做外推预警；据记忆中历轮定级结论判定翻转抖动。记忆里没有的不要臆测。
 
 输出契约（严格 JSON，恰好两个字段，字段规范见下述 schema，无其它任何内容）：
 {_analysis_schema_json()}
 
+synthesis_text 四段结构（每段以段标签开头、换行分隔）：
+- 【全局态势】每轮必出，≤70字：结合历史态势与当轮矩阵的综合研判
+- 【轮间变化】≤60字：对比记忆中最近几轮研判（目标集合/威胁等级/意图/定级），写新出现或消失目标、等级跃变、意图转变；无显著变化不写本段
+- 【前兆预警】≤40字：据记忆中威胁指数/等级连续演变趋势外推的升级预警（如"预计≤N拍升级"）；趋势不明朗不写本段
+- 【预警抖动】≤30字：记忆中定级结论翻转（如 P1→P2→P1 往复）时输出，必须提示"结论抖动，建议维持现有部署，勿随单轮结论反复调整"；无翻转不写本段
+- 四段合计≤200字（超长会被系统截断）
+
 铁律：
 - 态势分级（P0/P1/P2）由态势综合算子确定性定级，你无需输出分级
 - headline 与 synthesis_text 中出现的数字（指数/等级/编号）必须取自当轮矩阵，禁止编造
+-【轮间变化】【前兆预警】【预警抖动】三段只能基于对话记忆中的历轮研判与当轮矩阵对比得出，记忆中没有的禁止编造；记忆中无历史研判记录时（首轮/记忆清空后）只输出【全局态势】段
 - score/level/position 等数据字段由系统确定性生成，禁止编造或修改
 - 研判降级的目标（结论不可信）不作为分析重点
 - 只输出 JSON 本身，禁止 markdown 围栏、前缀、解释"""
@@ -337,13 +353,19 @@ def _parse_card_text(text: str) -> AnalysisCardText | None:
         return None
 
 
-async def ainvoke_maritime_agent(matrix: dict, synthesis: dict) -> dict | None:
+async def ainvoke_maritime_agent(
+    matrix: dict,
+    synthesis: dict,
+) -> dict | None:
     """当轮分析：矩阵 + 综合算子结果 → {headline, synthesis_text, analysis_md}。
 
-    智能体只产 headline 标题与 AI 研判文案（态势分级由态势综合算子
-    global_threat_level 在智能体外部确定性定级）。任何异常（构建/LLM/
-    超时/结构化失败）→ None（不抛），调用方 headline 走模板降级、
-    ai_assess 置 None，card 必推。
+    智能体只产 headline 标题与四段结构 AI 研判文案（态势分级由态势综合算子
+    global_threat_level 在智能体外部确定性定级）。【变化】【前兆】【稳定】
+    三段由智能体凭 checkpoint 对话记忆（maritime-auto thread 历史消息中的
+    历轮矩阵与研判结论）与当轮态势对比产出；记忆中无历史（首轮/Redis 故障
+    无 checkpointer）时按 prompt 铁律只输出【研判】段，自然降级。
+    任何异常（构建/LLM/超时/结构化失败）→ None（不抛），调用方 headline
+    走模板降级、ai_assess 置 None，card 必推。
     """
     ts = now_bj_aware().strftime("%H:%M:%S")
     user = (
@@ -351,7 +373,7 @@ async def ainvoke_maritime_agent(matrix: dict, synthesis: dict) -> dict | None:
         f"态势算子：全局威胁等级「{synthesis.get('global_level_label', '低')}」，"
         f"{synthesis.get('main_attack_text', '')}\n"
         f"目标研判矩阵：\n{_matrix_lines(matrix)}\n"
-        "请结合历史推送态势输出本轮标题与分析 JSON。"
+        "请结合历史推送态势输出本轮标题与四段结构分析 JSON。"
     )
     try:
         agent = await get_maritime_analysis_agent()
@@ -373,7 +395,8 @@ async def ainvoke_maritime_agent(matrix: dict, synthesis: dict) -> dict | None:
         return None
     parsed = {
         "headline": sr.headline.strip()[:60],
-        "synthesis_text": sr.synthesis_text.strip()[:500],
+        # 四段预算 200 字 + 4 个段标签与换行余量（防极端长文拖慢推送链）
+        "synthesis_text": sr.synthesis_text.strip()[:240],
     }
     parsed["analysis_md"] = _build_analysis_md(parsed, matrix, synthesis)
     await _prune_memory(agent)

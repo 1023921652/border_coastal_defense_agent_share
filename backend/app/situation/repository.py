@@ -8,7 +8,8 @@
 - save_card：推卡落库（upsert——槽位循环复用，新态势顶替旧行）
 - get_card_by_uuid：按态势 id 取全量卡片
 - get_coa_record：按态势 id 取整行方案相关字段（含 structured / override）
-- update_coa：方案回填（同 situation_id 后写赢；structured 可选一并写）
+- update_coa：处置指令回填（targets-only 结构化载荷，同 situation_id 后写赢；
+  coa_md 列已停用——md 方案文本废除，列保留免迁移不读写）
 - update_coa_override：指挥员修改后方案回写（同行覆盖 override 列）
 - update_report：任务简报回填（任务终结链路，report_md 后写赢）
 - update_expert_review：专家评审回写（打分+纠错标注，同行覆盖）
@@ -163,18 +164,14 @@ async def get_coa_record(situation_id: str) -> dict | None:
     }
 
 
-async def update_coa(
-    situation_id: str, coa_md: str, structured: dict | None = None
-) -> bool:
-    """方案回填（与态势记录同行，多次生成后写赢）。
+async def update_coa(situation_id: str, structured: dict) -> bool:
+    """处置指令回填（与态势记录同行，多次生成后写赢）。
 
-    structured 非 None 时一并写 coa_structured_json（operator 原方案结构化快照）；
-    None 时不改动既有 structured（用于「LLM 润色成功但算子取数失败」降级路径）。
+    structured 为 targets-only 任务下发载荷（CoaStructuredOutput 契约）。
+    coa_md 列已停用（md 方案文本废除，列保留免迁移不读写）。
     不存在 → rowcount 0 → 返回 False 不抛（caller 只 WARN）。
     """
-    values: dict = {"coa_md": coa_md, "coa_generated_at": now_bj_naive()}
-    if structured is not None:
-        values["coa_structured_json"] = structured
+    values: dict = {"coa_structured_json": structured, "coa_generated_at": now_bj_naive()}
     async with async_session_factory() as s:
         result = await s.execute(
             update(SituationCardRecord)

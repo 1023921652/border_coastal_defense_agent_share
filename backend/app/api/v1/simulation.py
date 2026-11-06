@@ -1,4 +1,4 @@
-"""指控平台仿真 HTTP 端点（/api/v3/simulation/*）。
+"""指控平台仿真 HTTP 端点（/api/v1/c2/*，统一信封见 app/api/envelope.py）。
 
 分两类消费方：
 - admin 仿真页（用户消费）：``GET /state`` 1s 轮询全量快照 + events 增量
@@ -32,7 +32,8 @@ from app.simulation.state import (
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/v3/simulation", tags=["simulation"])
+# 响应统一信封由 app/api/envelope.py 的 EnvelopeMiddleware 按前缀包装（非 route_class）
+router = APIRouter(prefix="/api/v1/c2", tags=["simulation"])
 
 
 @router.get("/state")
@@ -158,3 +159,13 @@ async def get_scenario_endpoint() -> dict:
 async def get_knowledge_endpoint() -> dict:
     """防御知识库分发（指控平台系统接口：免鉴权），语义同 scenario 端点。"""
     return {"version": knowledge.KNOWLEDGE_VERSION, "data": knowledge.get_knowledge()}
+
+
+@router.get("/tactics")
+async def get_tactics_endpoint() -> dict:
+    """战术库分发（指控平台系统接口：免鉴权）。
+
+    独立端点而非并入 knowledge：知识库字典随请求直传 operator
+    generate_defense_plan（extra=forbid），战术目录混入会被算子 422 拒绝。
+    """
+    return {"version": knowledge.TACTICS_VERSION, "data": knowledge.get_tactics()}

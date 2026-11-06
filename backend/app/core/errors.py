@@ -1,5 +1,6 @@
 """全局异常处理：按路径前缀分流错误格式。
 
+/api/v1/c2/* 与 /api/v1/agent/* → 统一信封 {"code": <5位业务码>, "message": ..., "data": null}
 /v1/chat/* 与 /v1/rag/* 与 /v1/contextual_rag/* → OpenAI 错误格式 {"error": {...}}
 /v1/auth/* 与其余路径 → FastAPI 默认 {"detail": ...}（保留 dict 结构，便于客户端按 code 分支）
 """
@@ -12,6 +13,11 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from app.api.envelope import (
+    CODE_UNMAPPED,
+    STATUS_TO_CODE,
+    is_envelope_path,
+)
 from app.chat.schemas import ErrorBody, ErrorResponse
 from app.notifications.ops_alert import fire_unhandled_alert
 
@@ -19,6 +25,34 @@ logger = logging.getLogger(__name__)
 
 
 _OPENAI_PREFIXES = ("/v1/chat", "/v1/models", "/v1/rag", "/v1/contextual_rag")
+
+
+def _envelope_error(status_code: int, code: int, message: str, data=None) -> JSONResponse:
+    """信封错误体（失败仍返真实 4xx/5xx 状态码，前端 catch 链路依赖状态码）。"""
+    return JSONResponse(
+        status_code=status_code,
+        content={"code": code, "message": message, "data": data},
+    )
+
+
+def _envelope_code_and_message(status_code: int, detail) -> tuple[int, str]:
+    """HTTPException detail → (业务码, 中文 message)。
+
+    detail 为 dict（含 "code"）时端点显式细分码优先（逃生舱，供未来细分场景）；
+    否则按 HTTP 状态码中央映射，message 取 str(detail)。
+    """
+    if isinstance(detail, dict) and "code" in detail:
+        return int(detail["code"]), str(detail.get("message", "请求失败"))
+    return STATUS_TO_CODE.get(status_code, CODE_UNMAPPED), str(detail)
+
+
+def _first_validation_summary(clean_errors: list[dict]) -> str:
+    """校验错误首条的人话摘要：`loc 路径 + msg`（loc 可能含 int 下标）。"""
+    if not clean_errors:
+        return "未知"
+    first = clean_errors[0]
+    loc = ".".join(str(x) for x in first.get("loc", [])) or "body"
+    return f"{loc} {first.get('msg', '非法')}"
 
 
 def _is_openai_path(path: str) -> bool:
@@ -57,6 +91,9 @@ def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(StarletteHTTPException)
     async def http_exception_handler(request: Request, exc: StarletteHTTPException):
         # FastAPI 的 HTTPException 是 StarletteHTTPException 的子类，一并覆盖
+        if is_envelope_path(request.url.path):
+            code, message = _envelope_code_and_message(exc.status_code, exc.detail)
+            return _envelope_error(exc.status_code, code, message)
         if _is_openai_path(request.url.path):
             return _openai_error(
                 status=exc.status_code,
@@ -70,6 +107,13 @@ def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(request: Request, exc: RequestValidationError):
         clean_errors = _sanitize_validation_errors(exc.errors())
+        if is_envelope_path(request.url.path):
+            return _envelope_error(
+                422,
+                STATUS_TO_CODE[422],
+                f"参数校验失败：{_first_validation_summary(clean_errors)}",
+                data={"errors": clean_errors},
+            )
         if _is_openai_path(request.url.path):
             return _openai_error(
                 status=422,
@@ -94,6 +138,8 @@ def register_exception_handlers(app: FastAPI) -> None:
             request.url.path,
             exc,
         )
+        if is_envelope_path(request.url.path):
+            return _envelope_error(500, STATUS_TO_CODE[500], "服务器内部错误，请稍后重试")
         if _is_openai_path(request.url.path):
             return _openai_error(
                 status=500,

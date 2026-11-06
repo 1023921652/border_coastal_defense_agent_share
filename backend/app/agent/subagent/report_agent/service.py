@@ -1,8 +1,8 @@
 """任务简报生成服务核心：查态势 → 拉执行日志 → 取方案 → 智能体 → 回填 → 推帧。
 
-入口（单一）：HTTP ``GET /api/v3/situation/task-complete``（admin 仿真页
-「任务终结」按钮）→ api 层预校验（卡片存在 + 已有 coa_md）后 create_task
-fire-and-forget 调本模块。
+入口（单一）：HTTP ``GET /api/v1/agent/situation/task-complete``（admin 仿真页
+「任务终结」按钮）→ api 层预校验（卡片存在 + 已有结构化处置指令）后
+create_task fire-and-forget 调本模块。
 
 铁律：generate_and_dispatch **永不抛**——任何失败推送 report_result
 error 帧（admin 简报模态框显示错误态），api 层早已返回 dispatched。
@@ -12,15 +12,17 @@ error 帧（admin 简报模态框显示错误态），api 层早已返回 dispat
 静默去重不产重复帧）。
 
 链路数据源：
-- 执行日志：c2 客户端 GET /api/v3/simulation/task-log（模拟指控平台，
+- 执行日志：c2 客户端 GET /api/v1/c2/task-log（模拟指控平台，
   失败/未知态势返 None → error 帧）
-- 处置方案：MySQL situation_cards 同行 coa_md（真相源）
+- 处置指令：MySQL situation_cards 同行结构化指令（真相源；override 优先，
+  经 coa_agent/render.py 序列化注入智能体）
 """
 from __future__ import annotations
 
 import asyncio
 import logging
 
+from app.agent.subagent.coa_agent.render import format_structured_plan
 from app.agent.subagent.report_agent.agent import ainvoke_report_agent
 from app.agent.subagent.report_agent.exceptions import ReportAgentError
 from app.c2 import client as c2
@@ -82,7 +84,7 @@ async def generate_and_dispatch(situation_id: str) -> None:
 
 
 async def _generate(situation_id: str) -> None:
-    # 1. 查态势整行（get_coa_record 一次取全：card_json + coa_md 同行；
+    # 1. 查态势整行（get_coa_record 一次取全：card_json + 结构化指令同行；
     #    不存在/DB 故障统一走 error 帧）
     try:
         record = await get_coa_record(situation_id)
@@ -94,8 +96,9 @@ async def _generate(situation_id: str) -> None:
         await _try_publish_error(situation_id, f"态势 {situation_id} 不存在或已过期")
         return
     card = record.get("card_json") or {}
-    coa_md = record.get("coa_md")
-    if not coa_md:
+    # 处置指令读取：指挥员修改版优先（实际下发的是它），回落生成版
+    plan = record.get("coa_override_json") or record.get("coa_structured_json")
+    if not plan:
         # 无方案 → error 帧（api 层已预校验，生成期间槽位被顶替的双保险）
         await _try_publish_error(
             situation_id, f"态势 {situation_id} 尚无处置方案，无法生成简报"
@@ -109,10 +112,10 @@ async def _generate(situation_id: str) -> None:
         await _try_publish_error(situation_id, "任务执行日志获取失败，请稍后重试")
         return
 
-    # 3. 文书与报告生成智能体（日志 + 方案注入 HumanMessage → 简报 md）
+    # 3. 文书与报告生成智能体（日志 + 处置指令注入 HumanMessage → 简报 md）
     try:
         md = await ainvoke_report_agent(
-            task_log, coa_md, card.get("headline", "")
+            task_log, format_structured_plan(plan), card.get("headline", "")
         )
     except ReportAgentError as e:
         logger.warning("[report] 简报生成失败 sid=%s: %s", situation_id, e.detail)

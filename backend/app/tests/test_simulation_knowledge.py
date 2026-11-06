@@ -1,7 +1,8 @@
 """想定/知识库真相源（app/c2/knowledge.py + GET 分发端点）测试——纯内存。
 
 覆盖：
-- 端点契约：免鉴权（无 token 200）、{version, data} 信封、data 等于真相源
+- 端点契约：免鉴权（无 token 200）、统一信封 {code, message, data}、
+  data 内为 {version, data:真相源}
 - c2 客户端：scenario GET 缓存命中 / knowledge 实时拉取（无缓存每次 GET）、
   GET 失败回退 app.c2.knowledge 本地兜底（永不抛）
 - getter 深拷贝隔离：污染返回值不影响真相源与后续调用
@@ -25,19 +26,54 @@ pytestmark = pytest.mark.no_db_reset
 
 
 async def test_endpoints_no_auth_envelope(async_client):
-    r = await async_client.get("/api/v3/simulation/scenario")
+    r = await async_client.get("/api/v1/c2/scenario")
     assert r.status_code == 200
     body = r.json()
-    assert set(body) == {"version", "data"}
-    assert body["version"] == knowledge.SCENARIO_VERSION
-    assert body["data"] == knowledge.get_scenario()
+    assert set(body) == {"code", "message", "data"}
+    assert body["code"] == 0
+    assert body["message"] == "success"
+    assert body["data"] == {
+        "version": knowledge.SCENARIO_VERSION,
+        "data": knowledge.get_scenario(),
+    }
 
-    r = await async_client.get("/api/v3/simulation/knowledge")
+    r = await async_client.get("/api/v1/c2/knowledge")
     assert r.status_code == 200
     body = r.json()
-    assert set(body) == {"version", "data"}
-    assert body["version"] == knowledge.KNOWLEDGE_VERSION
-    assert body["data"] == knowledge.get_knowledge()
+    assert set(body) == {"code", "message", "data"}
+    assert body["code"] == 0
+    assert body["data"] == {
+        "version": knowledge.KNOWLEDGE_VERSION,
+        "data": knowledge.get_knowledge(),
+    }
+
+
+async def test_tactics_endpoint_no_auth_envelope(async_client):
+    """战术库独立分发端点（coa_agent 战术关联真相源，免鉴权统一信封）。"""
+    r = await async_client.get("/api/v1/c2/tactics")
+    assert r.status_code == 200
+    body = r.json()
+    assert set(body) == {"code", "message", "data"}
+    assert body["code"] == 0
+    assert body["data"] == {
+        "version": knowledge.TACTICS_VERSION,
+        "data": knowledge.get_tactics(),
+    }
+    tactics = body["data"]["data"]
+    ids = [t["tactic_id"] for t in tactics]
+    # tactic_id 唯一且有序（稳定 id：历史落库数据引用不随增删漂移）
+    assert len(ids) == len(set(ids)) and ids == sorted(ids)
+    assert all(t.get("title") and t.get("detail") for t in tactics)
+
+
+async def test_tactics_isolated_from_knowledge():
+    """tactics 刻意不并入 get_knowledge()：知识库字典随请求直传 operator
+    generate_defense_plan（extra=forbid），混入会被算子 422 拒绝；
+    get_tactics 返回深拷贝（污染不影响真相源）。"""
+    assert "tactics" not in knowledge.get_knowledge()
+    t = knowledge.get_tactics()
+    t[0]["tactic_id"] = "污染"
+    assert knowledge.get_tactics()[0]["tactic_id"] != "污染"
 
 
 # ============ c2 客户端（GET 缓存 / 失败回退）============
@@ -50,7 +86,12 @@ class _FakeResp:
         pass
 
     def json(self) -> dict:
-        return {"data": {"name": "来自指控平台的想定"}}
+        # 模拟 /api/v1/c2 信封响应（data 内为 {version, data} 原业务体）
+        return {
+            "code": 0,
+            "message": "success",
+            "data": {"version": "v", "data": {"name": "来自指控平台的想定"}},
+        }
 
 
 class _FakeC2Client:

@@ -1,7 +1,7 @@
 <script lang="ts" setup>
 import type { SimulationApi } from '#/api';
 
-import { computed, ref, watch } from 'vue';
+import { computed, reactive, ref, watch } from 'vue';
 
 import DOMPurify from 'dompurify';
 import {
@@ -9,25 +9,39 @@ import {
   ElDialog,
   ElInput,
   ElMessage,
+  ElOption,
+  ElRadioButton,
+  ElRadioGroup,
   ElRate,
+  ElSelect,
 } from 'element-plus';
 import { marked } from 'marked';
 
+import { getSituationCoaApi } from '#/api/core/simulation';
+
+import { useKnowledge } from '../composables/useKnowledge';
+
 /**
- * 任务简报模态框（任务终结闭环）：report_result 三态展示 + 专家评审表单。
+ * 任务简报模态框（任务终结闭环）：report_result 三态展示 + 专家方案合理性评审。
  *
  * - md 渲染（marked 解析 + DOMPurify 消毒防 prompt 注入 XSS，异常降级转义）
  * - error 帧红字降级
- * - 评审表单：1~5 星打分 + 可增删的纠错标注条目 + 总评文本域；
- *   提交 emit submit（POST report-review 同行覆盖 expert_review 列）
+ * - 评审核心是**处置方案合理性**：逐目标判定 合理/不合理，不合理时展开
+ *   结构化调整意见（建议战术多选 ≤3（战术库）/战术说明/装备执行建议）；
+ *   方案数据优先取父组件内存态（props.plan，override ?? structured 实际
+ *   下发版），miss 时 GET /agent/situation/{sid}/coa 兜底回读（刷新回看）
+ * - 校验与后端 model_validator 同口径：判不合理必须至少一条意见，否则
+ *   禁提交 + 行内红字；全量提交（reasonable 判定也落库）
  */
 defineOptions({ name: 'ReportDialog' });
 
 const props = defineProps<{
-  /** 评审提交中（按钮 loading 双锁） */
-  submitting?: boolean;
+  /** 实际下发方案（override ?? structured；null=内存 miss，弹框内 GET 兜底） */
+  plan: null | SimulationApi.CoaStructuredPlan;
   /** 当前展示的简报帧（null=暂无） */
   report: null | SimulationApi.ReportResult;
+  /** 评审提交中（按钮 loading 双锁） */
+  submitting?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -36,37 +50,128 @@ const emit = defineEmits<{
 
 const open = defineModel<boolean>('open', { default: false });
 
-// ============ 评审表单（弹框打开边沿重置；标注条目默认一条空行） ============
+// ============ 战术库（建议战术多选数据源，模块级单例缓存） ============
 
-const score = ref(5);
-const annotations = ref<string[]>([]);
-const comment = ref('');
+const { tactics } = useKnowledge();
+const tacticOptions = computed(() => tactics.value ?? []);
 
-function addAnnotation() {
-  annotations.value.push('');
+// ============ 方案数据（内存优先，GET 兜底） ============
+
+const planResolved = ref<null | SimulationApi.CoaStructuredPlan>(null);
+const planLoading = ref(false);
+const planError = ref('');
+
+async function ensurePlan() {
+  if (props.plan) {
+    planResolved.value = props.plan;
+    planError.value = '';
+    return;
+  }
+  const sid = props.report?.situation_id;
+  if (!sid) return;
+  planLoading.value = true;
+  planError.value = '';
+  try {
+    const ctx = await getSituationCoaApi(sid);
+    planResolved.value = ctx.override ?? ctx.structured;
+    if (!planResolved.value) {
+      planError.value = '该态势无处置方案数据';
+    }
+  } catch {
+    // 拦截器已弹错；此处给出可重试的错误态（方案是逐目标评审的前提）
+    planError.value = '处置方案加载失败';
+  } finally {
+    planLoading.value = false;
+  }
 }
 
-function removeAnnotation(idx: number) {
-  annotations.value.splice(idx, 1);
+// ============ 评审表单（弹框打开边沿重置，全部目标默认合理） ============
+
+interface TargetReviewForm {
+  equipment_note: string;
+  name: string;
+  skip_reason: string;
+  tactic_note: string;
+  tactic_suggestion_ids: string[];
+  tactics: string;
+  tid: string;
+  verdict: 'reasonable' | 'unreasonable';
+}
+
+const score = ref(5);
+const comment = ref('');
+const targetReviews = reactive<TargetReviewForm[]>([]);
+
+function initReviews(plan: null | SimulationApi.CoaStructuredPlan) {
+  targetReviews.splice(0);
+  for (const tp of plan?.targets ?? []) {
+    targetReviews.push({
+      equipment_note: '',
+      name: tp.name ?? '',
+      skip_reason: tp.skip_reason ?? '',
+      tactic_note: '',
+      tactic_suggestion_ids: [],
+      tactics: tp.tactics ?? '',
+      tid: tp.tid,
+      verdict: 'reasonable',
+    });
+  }
 }
 
 watch(open, (isOpen, wasOpen) => {
   if (isOpen && !wasOpen) {
     score.value = 5;
-    annotations.value = [''];
     comment.value = '';
+    targetReviews.splice(0);
+    planResolved.value = null;
+    planError.value = '';
+    void ensurePlan().then(() => initReviews(planResolved.value));
   }
 });
 
+// ============ 校验（与后端 model_validator 同口径） ============
+
+function opinionMissing(tr: TargetReviewForm): boolean {
+  return (
+    tr.verdict === 'unreasonable' &&
+    !(
+      (tr.tactic_suggestion_ids?.length ?? 0) > 0 ||
+      tr.tactic_note.trim() ||
+      tr.equipment_note.trim()
+    )
+  );
+}
+
+const reviewInvalid = computed(() =>
+  targetReviews.some((tr) => opinionMissing(tr)),
+);
+
+function onSuggestChange(tr: TargetReviewForm) {
+  if ((tr.tactic_suggestion_ids?.length ?? 0) > 3) {
+    tr.tactic_suggestion_ids = tr.tactic_suggestion_ids.slice(0, 3);
+  }
+}
+
 function onSubmit() {
-  const cleaned = annotations.value
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
   if (score.value < 1) {
-    ElMessage.warning('请先完成打分（1~5 星）');
+    ElMessage.warning('请先完成方案合理性打分（1~5 星）');
     return;
   }
-  emit('submit', { annotations: cleaned, comment: comment.value.trim(), score: score.value });
+  if (reviewInvalid.value) {
+    ElMessage.warning('判「不合理」的目标须至少填写一条调整意见');
+    return;
+  }
+  emit('submit', {
+    comment: comment.value.trim(),
+    score: score.value,
+    target_reviews: targetReviews.map((tr) => ({
+      equipment_note: tr.equipment_note.trim(),
+      tactic_note: tr.tactic_note.trim(),
+      tactic_suggestion_ids: tr.tactic_suggestion_ids ?? [],
+      tid: tr.tid,
+      verdict: tr.verdict,
+    })),
+  });
 }
 
 // ============ md 渲染（消毒 + 异常降级） ============
@@ -88,8 +193,8 @@ const renderedHtml = computed(() => {
 <template>
   <ElDialog
     v-model="open"
-    title="任务简报 · 专家评审"
-    width="760px"
+    title="任务简报 · 专家方案评审"
+    width="860px"
     top="5vh"
     append-to-body
     :close-on-click-modal="false"
@@ -109,50 +214,88 @@ const renderedHtml = computed(() => {
           <!-- eslint-disable-next-line vue/no-v-html -->
           <div class="md" v-html="renderedHtml"></div>
 
-          <!-- 专家评审表单（仅成功帧展示） -->
+          <!-- 专家评审（仅成功帧展示；核心是方案合理性逐目标评审） -->
           <div class="review-form">
-            <div class="review-title">专家评审</div>
+            <div class="review-title">专家评审 · 处置方案合理性</div>
+
+            <div v-if="planLoading" class="state">处置方案加载中…</div>
+            <template v-else-if="planError">
+              <div class="state error">{{ planError }}</div>
+              <ElButton size="small" plain class="retry-btn" @click="ensurePlan()">
+                重试加载
+              </ElButton>
+            </template>
+            <template v-else>
+              <div class="plan-hint">
+                评审对象为实际下发的处置指令（指挥员修改版优先）：
+                {{ targetReviews.length }} 个目标
+              </div>
+
+              <div
+                v-for="tr in targetReviews"
+                :key="tr.tid"
+                class="tr-card"
+                :class="{ bad: tr.verdict === 'unreasonable' }"
+              >
+                <div class="tr-head">
+                  <span class="mono tr-tid">{{ tr.tid }}</span>
+                  <span class="tr-name">{{ tr.name }}</span>
+                  <span
+                    class="tr-tactics"
+                    :class="{ dim: !tr.tactics }"
+                    :title="tr.tactics || tr.skip_reason"
+                  >
+                    {{ tr.tactics || '不列入处置' }}
+                  </span>
+                  <ElRadioGroup v-model="tr.verdict" size="small" class="tr-verdict">
+                    <ElRadioButton value="reasonable">合理</ElRadioButton>
+                    <ElRadioButton value="unreasonable">不合理</ElRadioButton>
+                  </ElRadioGroup>
+                </div>
+
+                <div v-if="tr.verdict === 'unreasonable'" class="tr-opinions">
+                  <div class="op-row">
+                    <span class="op-label">建议战术</span>
+                    <ElSelect
+                      v-model="tr.tactic_suggestion_ids"
+                      multiple
+                      size="small"
+                      filterable
+                      placeholder="选择建议改用的战术（最多 3 个）"
+                      class="op-select"
+                      @change="onSuggestChange(tr)"
+                    >
+                      <ElOption
+                        v-for="t in tacticOptions"
+                        :key="t.tactic_id"
+                        :label="`${t.tactic_id} ${t.title}`"
+                        :value="t.tactic_id"
+                      />
+                    </ElSelect>
+                  </div>
+                  <ElInput
+                    v-model="tr.tactic_note"
+                    size="small"
+                    maxlength="500"
+                    placeholder="战术调整说明（例：应先封堵航线再警告驱离）"
+                  />
+                  <ElInput
+                    v-model="tr.equipment_note"
+                    size="small"
+                    maxlength="500"
+                    placeholder="装备执行建议（例：无人机提前 60s 前出侦察）"
+                  />
+                  <div v-if="opinionMissing(tr)" class="op-err">
+                    判「不合理」须至少填写一条调整意见（建议战术 / 战术说明 / 装备建议）
+                  </div>
+                </div>
+              </div>
+            </template>
+
             <div class="score-row">
-              <span class="score-label">简报质量打分</span>
+              <span class="score-label">方案合理性打分</span>
               <ElRate v-model="score" :max="5" clearable />
               <span class="mono score-num">{{ score }} / 5</span>
-            </div>
-
-            <div class="ann-title">
-              纠错标注（对简报内容的具体更正意见）
-              <ElButton
-                size="small"
-                plain
-                class="add-btn"
-                @click="addAnnotation"
-              >
-                添加标注
-              </ElButton>
-            </div>
-            <div
-              v-for="(_ann, idx) in annotations"
-              :key="idx"
-              class="ann-row"
-            >
-              <span class="mono ann-idx">{{ idx + 1 }}</span>
-              <ElInput
-                v-model="annotations[idx]"
-                size="small"
-                placeholder="例：三、执行过程纪实中拦截耗时与日志 KPI 不符"
-                maxlength="200"
-              />
-              <ElButton
-                size="small"
-                type="danger"
-                plain
-                circle
-                class="del-btn"
-                title="删除该标注"
-                :disabled="annotations.length <= 1"
-                @click="removeAnnotation(idx)"
-              >
-                −
-              </ElButton>
             </div>
 
             <div class="ann-title">总评</div>
@@ -160,9 +303,9 @@ const renderedHtml = computed(() => {
               v-model="comment"
               type="textarea"
               :rows="2"
-              maxlength="500"
+              maxlength="1000"
               show-word-limit
-              placeholder="对本次任务处置与简报的总体评价（可留空）"
+              placeholder="对本次处置方案合理性的总体评价（可留空）"
             />
           </div>
         </template>
@@ -176,7 +319,7 @@ const renderedHtml = computed(() => {
         size="small"
         type="primary"
         :loading="submitting"
-        :disabled="submitting"
+        :disabled="submitting || reviewInvalid || !planResolved"
         @click="onSubmit"
       >
         提交评审
@@ -319,11 +462,109 @@ const renderedHtml = computed(() => {
   letter-spacing: 2px;
 }
 
+.retry-btn {
+  height: 22px;
+  padding: 0 8px;
+  margin-top: 4px;
+  font-size: 11px;
+}
+
+.plan-hint {
+  margin-bottom: 8px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+
+/* 逐目标评审卡 */
+.tr-card {
+  padding: 8px 10px;
+  margin-bottom: 6px;
+  background: var(--el-bg-color);
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 5px;
+}
+
+.tr-card.bad {
+  border-color: var(--el-color-danger-light-5);
+}
+
+.tr-head {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.tr-tid {
+  flex: none;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--el-color-primary);
+}
+
+.tr-name {
+  flex: none;
+  max-width: 160px;
+  overflow: hidden;
+  font-size: 12px;
+  color: var(--el-text-color-primary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tr-tactics {
+  flex: 1;
+  overflow: hidden;
+  font-size: 11px;
+  color: var(--el-text-color-regular);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tr-tactics.dim {
+  color: var(--el-text-color-placeholder);
+}
+
+.tr-verdict {
+  flex: none;
+  margin-left: auto;
+}
+
+.tr-opinions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 0 0;
+  margin-top: 8px;
+  border-top: 1px dashed var(--el-border-color-lighter);
+}
+
+.op-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.op-label {
+  flex: none;
+  font-size: 12px;
+  color: var(--el-text-color-primary);
+}
+
+.op-select {
+  flex: 1;
+  min-width: 0;
+}
+
+.op-err {
+  font-size: 12px;
+  color: var(--el-color-danger);
+}
+
 .score-row {
   display: flex;
   gap: 10px;
   align-items: center;
-  margin-bottom: 10px;
+  margin: 10px 0;
 }
 
 .score-label {
@@ -338,44 +579,11 @@ const renderedHtml = computed(() => {
 }
 
 .ann-title {
-  display: flex;
-  gap: 8px;
-  align-items: center;
   margin: 8px 0 6px;
   font-size: 12px;
   font-weight: 700;
   color: var(--el-text-color-primary);
   letter-spacing: 1px;
-}
-
-.add-btn {
-  height: 22px;
-  padding: 0 8px;
-  font-size: 11px;
-}
-
-/* 添加按钮统一推到区块标题行最右 */
-.ann-title .add-btn {
-  margin-left: auto;
-}
-
-.ann-row {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  margin-bottom: 6px;
-}
-
-.ann-idx {
-  flex: none;
-  width: 16px;
-  font-size: 12px;
-  color: var(--el-text-color-secondary);
-  text-align: center;
-}
-
-.del-btn {
-  flex: none;
 }
 
 .mono {

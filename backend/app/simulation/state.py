@@ -27,7 +27,7 @@ SNAPSHOT_LIMIT_MAX = 200
 
 
 class SimulationState:
-    """仿真状态单例；字段即 /api/v3/simulation/state 响应的数据层。"""
+    """仿真状态单例；字段即 /api/v1/c2/state 响应的数据层。"""
 
     def __init__(self) -> None:
         self._lock = asyncio.Lock()

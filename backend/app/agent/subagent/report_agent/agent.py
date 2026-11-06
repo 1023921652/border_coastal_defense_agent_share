@@ -1,7 +1,7 @@
 """文书与报告生成智能体（report agent）——一次性无记忆单实例。
 
 与 coa_agent 的差异（任务终结链路语义决定）：
-- **无 checkpointer**：每份简报的完整上下文（执行日志 + 处置方案）已随
+- **无 checkpointer**：每份简报的完整上下文（执行日志 + 处置指令）已随
   调用注入单条 HumanMessage，无跨次记忆诉求，不占 checkpoint 存储
 - **无工具**：纯文书生成，无算子/知识库调用（材料由 service 层备齐）
 - 输出纯 markdown 文本（无结构化 JSON 契约——指挥端直读渲染）
@@ -93,16 +93,17 @@ def _agent_config() -> dict:
 
 
 async def ainvoke_report_agent(
-    task_log: dict, coa_md: str, headline: str
+    task_log: dict, coa_plan_text: str, headline: str
 ) -> str:
-    """执行日志 + 处置方案 → 任务简报 markdown。
+    """执行日志 + 处置指令 → 任务简报 markdown。
 
-    单条 HumanMessage 注入（JSON 日志 + 方案 md 块 + 态势标题）；LLM 纯文本
-    输出直返。失败（构建/LLM/超时/空输出）抛 ReportAgentError。
+    单条 HumanMessage 注入（JSON 日志 + 处置指令文本块（service 层经
+    coa_agent/render.py 序列化）+ 态势标题）；LLM 纯文本输出直返。
+    失败（构建/LLM/超时/空输出）抛 ReportAgentError。
     """
     user_content = (
         f"【任务执行过程日志】\n```json\n{json.dumps(task_log, ensure_ascii=False)}\n```\n\n"
-        f"【处置方案】\n{coa_md}\n\n"
+        f"【处置指令】\n{coa_plan_text}\n\n"
         f"【态势标题】{headline}"
     )
     try:

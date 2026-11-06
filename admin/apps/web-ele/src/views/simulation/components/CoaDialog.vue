@@ -3,7 +3,6 @@ import type { SimulationApi } from '#/api';
 
 import { computed, ref, watch } from 'vue';
 
-import DOMPurify from 'dompurify';
 import {
   ElButton,
   ElCollapse,
@@ -14,43 +13,57 @@ import {
   ElOption,
   ElTag,
 } from 'element-plus';
-import { marked } from 'marked';
 
 import { useKnowledge } from '../composables/useKnowledge';
 
 /**
  * 处置方案模态框：最新 coa_result 三态展示 + 指挥员结构化编辑。
  *
- * - structured 存在：结构化表单（每目标 soft_kills + intercept_layers 下拉编辑，
- *   单目标最多 3 层拦截对齐 operator 层数预算；初值 = override ?? structured 深拷贝，
- *   与 structured 原值不等处黄色高亮 diff 标识）
- * - structured 缺失（算子取数失败）：降级 md-only v-html 渲染
- *   （marked 解析 + DOMPurify 消毒防 prompt 注入 XSS）
- * - error 帧红字降级；generating 显示中间态提示
- * - 「任务生成」emit submit（回写 MySQL coa_override_json 同行覆盖）
+ * - structured 存在：目标指令卡列表（targets-only 下发载荷渲染；每目标
+ *   战术多选 + soft_kills + intercept_layers 下拉编辑，单目标最多 3 层
+ *   拦截对齐 operator 层数预算；初值 = override ?? structured 深拷贝，
+ *   与 structured 原值不等处黄色高亮 diff 标识；每目标 ≥1 战术行内校验）
+ * - error 帧红字降级；generating 显示中间态提示（md 方案文本已废除，
+ *   无 md-only 降级分支）
+ * - 「任务生成」emit submit（回写 MySQL coa_override_json 同行覆盖）；
+ *   「下发任务」emit dispatch（本期无人协同平台接口：若有未保存修改先
+ *   PUT override 定稿，成功提示已下发）
  */
 defineOptions({ name: 'CoaDialog' });
 
 const props = defineProps<{
   coa: null | SimulationApi.CoaResult;
   generating: boolean;
+  /** 下发任务成功后的短暂展示态（按钮置「已下发」，父组件定时复位） */
+  dispatched?: boolean;
+  /** 下发任务提交中（按钮 loading 双锁） */
+  dispatching?: boolean;
   /** 任务生成提交中（按钮 loading 双锁） */
   submitting?: boolean;
 }>();
 
 const emit = defineEmits<{
+  dispatch: [plan: SimulationApi.CoaStructuredPlan, dirty: boolean];
   submit: [SimulationApi.CoaStructuredPlan];
 }>();
 
 const open = defineModel<boolean>('open', { default: false });
 
-// ============ 知识库（下拉选项来源；module-level 缓存复用） ============
-const { knowledge } = useKnowledge();
+// ============ 知识库 + 战术库（下拉选项来源；module-level 缓存复用） ============
+const { knowledge, tactics } = useKnowledge();
 
 const unitOptions = computed(() => knowledge.value?.units ?? []);
 const capabilityNames = computed(() =>
   Object.keys(knowledge.value?.capabilities ?? {}),
 );
+const tacticOptions = computed(() => tactics.value ?? []);
+
+/** 战术 id → 条目（详情展示与展示串回填） */
+const tacticById = computed(() => {
+  const m: Record<string, SimulationApi.Tactic> = {};
+  for (const t of tacticOptions.value) m[t.tactic_id] = t;
+  return m;
+});
 
 /** 指定装备的能力选项（units[].capabilities 按名引用；知识库缺载返回全量） */
 function capsForUnit(unitName: string): string[] {
@@ -82,32 +95,38 @@ const MAX_LAYERS = 3;
 /** 单目标软杀伤条目上限（防呆非业务约束：operator 原方案单条，人工扩展允多条） */
 const MAX_SOFT_KILLS = 4;
 
-/** 归一化软杀伤：structured（soft_kill 单对象/None）与 override（soft_kills 数组）统一为数组 */
+/** 战术多选上限（对齐 backend MAX_TACTICS_PER_TARGET） */
+const MAX_TACTICS = 3;
+
+/** 归一化软杀伤为数组（backend 归一层恒多条；防御历史帧残留） */
 function normalizeSoftKills(
   tp: SimulationApi.TargetPlanItem,
 ): SimulationApi.SoftKillAllocation[] {
-  if (Array.isArray(tp.soft_kills)) return tp.soft_kills;
-  if (tp.soft_kill) return [tp.soft_kill];
-  return [];
+  return Array.isArray(tp.soft_kills) ? tp.soft_kills : [];
 }
 
 // ============ 编辑态数据（初值 = override ?? structured 深拷贝） ============
 
 const editablePlan = ref<null | SimulationApi.CoaStructuredPlan>(null);
 
+/** 打开时的初始快照 JSON（dirty 判定基准） */
+let initialJson = '';
+
 /** 深拷贝初值：override 优先（指挥员上次修改），否则 structured 原方案 */
 function resetEditable() {
   const src = props.coa?.override ?? props.coa?.structured ?? null;
   if (!src) {
     editablePlan.value = null;
+    initialJson = '';
     return;
   }
   editablePlan.value = JSON.parse(JSON.stringify(src)) as SimulationApi.CoaStructuredPlan;
-  for (const tp of editablePlan.value.target_plans ?? []) {
+  for (const tp of editablePlan.value.targets ?? []) {
     // 软杀伤统一多条模型（override 只存 soft_kills，防双字段并存漂移）
     tp.soft_kills = normalizeSoftKills(tp);
-    delete tp.soft_kill;
+    tp.tactic_ids = tp.tactic_ids ?? [];
   }
+  initialJson = JSON.stringify(editablePlan.value);
 }
 
 // 弹框打开边沿必重建初值（关闭期间真相源可能已被新帧刷新）；打开期间
@@ -125,20 +144,30 @@ watch(
   { immediate: true },
 );
 
+/** 是否有未保存修改（下发任务时决定是否先 PUT override 定稿） */
+const dirty = computed(
+  () =>
+    Boolean(editablePlan.value) &&
+    initialJson !== '' &&
+    JSON.stringify(editablePlan.value) !== initialJson,
+);
+
 // ============ diff 标识（与 structured 原方案对比，按 tid 匹配目标） ============
 
-const structuredPlans = computed(() => props.coa?.structured?.target_plans ?? []);
+const structuredTargets = computed(() => props.coa?.structured?.targets ?? []);
 
 function origPlan(tid: string): SimulationApi.TargetPlanItem | undefined {
-  return structuredPlans.value.find((p) => p.tid === tid);
+  return structuredTargets.value.find((p) => p.tid === tid);
+}
+
+function curPlan(tid: string): SimulationApi.TargetPlanItem | undefined {
+  return editablePlan.value?.targets.find((p) => p.tid === tid);
 }
 
 /** 软杀伤行字段是否被修改（orig 经归一化按索引比较；新增行整体标 modified） */
 function softKillsModified(tid: string, idx: number, key: string): boolean {
   const orig = normalizeSoftKills(origPlan(tid) ?? ({ tid } as SimulationApi.TargetPlanItem));
-  const cur = editablePlan.value?.target_plans
-    .find((p) => p.tid === tid)
-    ?.soft_kills?.[idx];
+  const cur = curPlan(tid)?.soft_kills?.[idx];
   if (!cur) return false;
   const o = orig[idx];
   if (!o) return true; // 新增行整体标 modified
@@ -148,20 +177,21 @@ function softKillsModified(tid: string, idx: number, key: string): boolean {
 /** 拦截层行字段是否被修改（行数变化→新行整体标 modified；按索引比较） */
 function layerModified(tid: string, idx: number, key: string): boolean {
   const origLayers = origPlan(tid)?.intercept_layers ?? [];
-  const cur = editablePlan.value?.target_plans
-    .find((p) => p.tid === tid)
-    ?.intercept_layers?.[idx];
+  const cur = curPlan(tid)?.intercept_layers?.[idx];
   if (!cur) return false;
   const orig = origLayers[idx];
-  if (!orig) return true; // 新增行整体标 modified
+  if (!orig) return true; // 新行整体标 modified
   return orig[key as keyof typeof orig] !== cur[key as keyof typeof cur];
 }
 
 /** 目标整体是否有任何修改（头部角标「已修改」） */
 function targetModified(tid: string): boolean {
   const orig = origPlan(tid);
-  const cur = editablePlan.value?.target_plans.find((p) => p.tid === tid);
+  const cur = curPlan(tid);
   if (!orig || !cur) return Boolean(cur);
+  if ((orig.tactic_ids ?? []).join(',') !== (cur.tactic_ids ?? []).join(',')) {
+    return true;
+  }
   const origSkLen = normalizeSoftKills(orig).length;
   const curSkLen = (cur.soft_kills ?? []).length;
   if (origSkLen !== curSkLen) return true;
@@ -181,10 +211,38 @@ function targetModified(tid: string): boolean {
   return false;
 }
 
+// ============ 校验（列入处置目标 ≥1 战术，行内红字 + 提交按钮禁用） ============
+
+/** 与 backend 归一层同口径：仅监视/跳过目标（我方平台等）无处置行动，不强制战术 */
+function needsTactics(tp: SimulationApi.TargetPlanItem): boolean {
+  return !(tp.monitor_only || (tp.skip_reason ?? '').trim());
+}
+
+function tacticsMissing(tid: string): boolean {
+  const cur = curPlan(tid);
+  if (!cur) return false;
+  return needsTactics(cur) && (cur.tactic_ids?.length ?? 0) === 0;
+}
+
+const tacticsInvalid = computed(() =>
+  (editablePlan.value?.targets ?? []).some((tp) => needsTactics(tp) && (tp.tactic_ids?.length ?? 0) === 0),
+);
+
 // ============ 编辑操作 ============
 
+/** 战术多选变更：同步展示串（标题按 id 回填，与 backend 归一层同口径） */
+function onTacticsChange(tp: SimulationApi.TargetPlanItem) {
+  if (tp.tactic_ids && tp.tactic_ids.length > MAX_TACTICS) {
+    tp.tactic_ids = tp.tactic_ids.slice(0, MAX_TACTICS);
+  }
+  tp.tactics = (tp.tactic_ids ?? [])
+    .map((id) => tacticById.value[id]?.title ?? '')
+    .filter(Boolean)
+    .join('+');
+}
+
 function addLayer(tid: string) {
-  const tp = editablePlan.value?.target_plans.find((p) => p.tid === tid);
+  const tp = curPlan(tid);
   if (!tp || (tp.intercept_layers ?? []).length >= MAX_LAYERS) return;
   tp.intercept_layers = tp.intercept_layers ?? [];
   tp.intercept_layers.push({
@@ -202,14 +260,14 @@ function addLayer(tid: string) {
 }
 
 function removeLayer(tid: string, idx: number) {
-  const tp = editablePlan.value?.target_plans.find((p) => p.tid === tid);
+  const tp = curPlan(tid);
   if (!tp) return;
   tp.intercept_layers?.splice(idx, 1);
 }
 
 /** 添加软杀伤条目（多条模型；超上限静默不添，按钮已同步 disabled） */
 function addSoftKill(tid: string) {
-  const tp = editablePlan.value?.target_plans.find((p) => p.tid === tid);
+  const tp = curPlan(tid);
   if (!tp) return;
   tp.soft_kills = tp.soft_kills ?? [];
   if (tp.soft_kills.length >= MAX_SOFT_KILLS) return;
@@ -226,14 +284,13 @@ function addSoftKill(tid: string) {
 
 /** 删除软杀伤条目 */
 function removeSoftKill(tid: string, idx: number) {
-  const tp = editablePlan.value?.target_plans.find((p) => p.tid === tid);
-  tp?.soft_kills?.splice(idx, 1);
+  curPlan(tid)?.soft_kills?.splice(idx, 1);
 }
 
-function onSubmit() {
-  if (!editablePlan.value) return;
-  // 提交前同步派生字段：layer→layer_name、unit_name→unit_uid（审计口径完整）
-  for (const tp of editablePlan.value.target_plans ?? []) {
+/** 提交前同步派生字段：layer→layer_name、unit_name→unit_uid（审计口径完整） */
+function deriveFields() {
+  for (const tp of editablePlan.value?.targets ?? []) {
+    onTacticsChange(tp);
     for (const item of [...(tp.intercept_layers ?? []), ...(tp.soft_kills ?? [])]) {
       item.layer_name = LAYER_NAMES[item.layer ?? 0] ?? item.layer_name ?? '';
       item.unit_uid =
@@ -242,35 +299,30 @@ function onSubmit() {
         '';
     }
   }
+}
+
+function onSubmit() {
+  if (!editablePlan.value || tacticsInvalid.value) return;
+  deriveFields();
   emit('submit', editablePlan.value);
 }
 
-// ============ md-only 降级渲染（structured 缺失时的 fallback） ============
+/** 下发任务（本期无人协同平台接口不实现：若有修改先 PUT 定稿，成功由
+ * 父组件提示「已下发」；dirty=false 免 PUT 直接确认） */
+function onDispatch() {
+  if (!editablePlan.value || tacticsInvalid.value) return;
+  if (dirty.value) deriveFields();
+  emit('dispatch', editablePlan.value, dirty.value);
+}
+
+// ============ 展示态 ============
 
 const showStructured = computed(
   () =>
     !props.generating &&
     !props.coa?.error &&
-    (props.coa?.structured?.target_plans?.length ?? 0) > 0,
+    (props.coa?.structured?.targets?.length ?? 0) > 0,
 );
-
-/** 方案综述（智能体 overview：算子底稿结果 + 战术选择依据 + 指令/约束采纳说明） */
-const overviewText = computed(
-  () => editablePlan.value?.overview || props.coa?.structured?.overview || '',
-);
-
-const renderedHtml = computed(() => {
-  const md = props.coa?.md || '';
-  if (!md) return '';
-  try {
-    return DOMPurify.sanitize(marked.parse(md, { async: false }) as string);
-  } catch {
-    // marked 意外异常（极端输入）时降级为转义纯文本，保证内容可见
-    return DOMPurify.sanitize(
-      md.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('\n', '<br>'),
-    );
-  }
-});
 
 function fmtSec(v: null | number | undefined): string {
   return typeof v === 'number' && !Number.isNaN(v) ? `${Math.round(v)}s` : '-';
@@ -299,7 +351,7 @@ function fmtPk(v: null | number | undefined): string {
   >
     <div class="coa-body">
       <div v-if="generating" class="state generating">
-        方案生成中（规则底稿 + 智能体润色，约需十余秒）…
+        方案生成中（规则底稿 + 智能体调整，约需十余秒）…
       </div>
 
       <template v-else-if="coa">
@@ -316,21 +368,17 @@ function fmtPk(v: null | number | undefined): string {
             </span>
           </div>
 
-          <!-- 结构化编辑表单（structured 存在时） -->
+          <!-- 目标指令卡列表（targets-only 下发载荷；md 方案文本已废除） -->
           <template v-if="showStructured && editablePlan">
-            <div v-if="overviewText" class="overview">
-              <div class="overview-title">方案综述</div>
-              <div class="overview-text">{{ overviewText }}</div>
-            </div>
-
             <div class="edit-hint">
               直接修改各目标处置参数（下拉选择）；黄色高亮 = 与原方案不同；
-              每目标最多 {{ MAX_LAYERS }} 层拦截（对齐算子硬约束）
+              每目标须关联 1~{{ MAX_TACTICS }} 个战术，最多
+              {{ MAX_LAYERS }} 层拦截（对齐算子硬约束）
             </div>
 
             <ElCollapse class="targets">
               <ElCollapseItem
-                v-for="tp in editablePlan.target_plans"
+                v-for="tp in editablePlan.targets"
                 :key="tp.tid"
                 :name="tp.tid"
               >
@@ -342,13 +390,6 @@ function fmtPk(v: null | number | undefined): string {
                       仅监视
                     </ElTag>
                     <ElTag
-                      v-else-if="tp.assigned === false"
-                      size="small"
-                      type="warning"
-                    >
-                      分配失败
-                    </ElTag>
-                    <ElTag
                       v-if="targetModified(tp.tid)"
                       size="small"
                       type="danger"
@@ -356,21 +397,48 @@ function fmtPk(v: null | number | undefined): string {
                     >
                       已修改
                     </ElTag>
-                    <span class="tgt-meta">
-                      {{ tp.intent_label || '-' }} · 威胁
-                      {{ tp.threat_level_label || '-' }}
-                      {{ typeof tp.threat_index === 'number' ? `(${tp.threat_index.toFixed(2)})` : '' }}
-                      · TCPA {{ fmtSec(tp.tcpa_s) }}
-                    </span>
                   </span>
                 </template>
 
-                <div v-if="tp.tactics" class="tactics-line">
-                  <span class="tactics-label">战术</span>
-                  <span class="tactics-value">{{ tp.tactics }}</span>
+                <!-- 战术关联（多选下拉；≥1 行内校验） -->
+                <div class="tactics-block" :class="{ invalid: tacticsMissing(tp.tid) }">
+                  <span class="tactics-label">关联战术</span>
+                  <ElSelect
+                    v-model="tp.tactic_ids"
+                    multiple
+                    size="small"
+                    filterable
+                    placeholder="选择战术（1~3 个）"
+                    class="tactics-sel"
+                    @change="onTacticsChange(tp)"
+                  >
+                    <ElOption
+                      v-for="t in tacticOptions"
+                      :key="t.tactic_id"
+                      :label="`${t.tactic_id} ${t.title}`"
+                      :value="t.tactic_id"
+                    />
+                  </ElSelect>
+                  <span v-if="tacticsMissing(tp.tid)" class="tactics-err">
+                    须关联至少 1 个战术
+                  </span>
+                  <span
+                    v-else-if="!needsTactics(tp) && (tp.tactic_ids?.length ?? 0) === 0"
+                    class="tactics-optional"
+                  >
+                    不列入处置，无需关联战术
+                  </span>
                 </div>
+                <div
+                  v-for="id in tp.tactic_ids ?? []"
+                  :key="id"
+                  class="tactic-detail"
+                >
+                  [{{ id }}] {{ tacticById[id]?.title }}：{{ tacticById[id]?.detail }}
+                </div>
+
                 <div v-if="tp.policy_note" class="policy-note">
-                  {{ tp.policy_note }}
+                  策略：{{ tp.policy_note }}
                 </div>
                 <div v-if="tp.skip_reason" class="skip-reason">
                   {{ tp.skip_reason }}
@@ -380,6 +448,20 @@ function fmtPk(v: null | number | undefined): string {
                 <div v-if="tp.monitor_only" class="ro-hint">
                   算法建议仅监视跟踪；指挥员可人工调整处置资源
                 </div>
+
+                <!-- 行动序列（只读展示；编辑走 actions 字段的后续迭代） -->
+                <template v-if="tp.actions?.length">
+                  <div class="sec-title">行动序列</div>
+                  <div
+                    v-for="(a, ai) in tp.actions"
+                    :key="a.action_id || ai"
+                    class="action-line mono"
+                  >
+                    {{ a.action_id || `A${ai + 1}` }}｜{{ a.actor || '-' }}｜T+{{
+                      fmtSec(a.time_offset)
+                    }}｜{{ a.instruction || '-' }}
+                  </div>
+                </template>
 
                 <!-- 警告查证行动（多条模型；添加按钮在标题行右侧） -->
                 <div class="sec-title">
@@ -577,10 +659,8 @@ function fmtPk(v: null | number | undefined): string {
             </ElCollapse>
           </template>
 
-          <!-- 降级：structured 缺失时 md-only 渲染 -->
-          <!-- 内容已经 DOMPurify 消毒（见 renderedHtml），v-html 安全 -->
-          <!-- eslint-disable-next-line vue/no-v-html -->
-          <div v-else class="md" v-html="renderedHtml"></div>
+          <!-- structured 缺失且非 error 帧（异常防御，正常链路不可达） -->
+          <div v-else class="state empty">暂无结构化处置指令</div>
         </template>
       </template>
 
@@ -593,10 +673,19 @@ function fmtPk(v: null | number | undefined): string {
         size="small"
         type="primary"
         :loading="submitting"
-        :disabled="submitting"
+        :disabled="submitting || dispatching || tacticsInvalid"
         @click="onSubmit"
       >
         任务生成
+      </ElButton>
+      <ElButton
+        size="small"
+        type="success"
+        :loading="dispatching"
+        :disabled="submitting || dispatched || tacticsInvalid"
+        @click="onDispatch"
+      >
+        {{ dispatched ? '已下发' : '下发任务' }}
       </ElButton>
     </template>
   </ElDialog>
@@ -656,48 +745,49 @@ function fmtPk(v: null | number | undefined): string {
   border-radius: 4px;
 }
 
-/* 方案综述区（智能体 overview，置顶展示） */
-.overview {
-  padding: 8px 12px;
-  margin-bottom: 8px;
-  background: color-mix(in srgb, var(--el-color-primary) 4%, transparent);
-  border-left: 3px solid var(--el-color-primary);
+/* 战术关联块（多选下拉 + 行内校验红字） */
+.tactics-block {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  padding: 6px 8px;
+  margin-bottom: 4px;
+  background: color-mix(in srgb, var(--el-color-primary) 3%, transparent);
   border-radius: 4px;
 }
 
-.overview-title {
-  margin-bottom: 4px;
-  font-size: 12px;
-  font-weight: 700;
-  color: var(--el-color-primary);
-  letter-spacing: 1px;
-}
-
-.overview-text {
-  font-size: 13px;
-  line-height: 1.8;
-  color: var(--el-text-color-primary);
-  white-space: pre-wrap;
-}
-
-/* 每目标战术行（智能体从战术库选取） */
-.tactics-line {
-  display: flex;
-  gap: 8px;
-  align-items: baseline;
-  margin-bottom: 6px;
-  font-size: 12px;
-  line-height: 1.7;
+.tactics-block.invalid {
+  background: color-mix(in srgb, var(--el-color-danger) 8%, transparent);
 }
 
 .tactics-label {
   flex-shrink: 0;
+  font-size: 12px;
   font-weight: 700;
   color: var(--el-color-primary);
 }
 
-.tactics-value {
-  color: var(--el-text-color-primary);
+.tactics-sel {
+  min-width: 360px;
+  flex: 1;
+}
+
+.tactics-err {
+  font-size: 12px;
+  color: var(--el-color-danger);
+}
+
+.tactics-optional {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+
+.tactic-detail {
+  margin: 0 8px 2px;
+  font-size: 11px;
+  line-height: 1.7;
+  color: var(--el-text-color-secondary);
 }
 
 .targets :deep(.el-collapse-item__header) {
@@ -723,11 +813,6 @@ function fmtPk(v: null | number | undefined): string {
   color: var(--el-text-color-primary);
 }
 
-.tgt-meta {
-  font-size: 11px;
-  color: var(--el-text-color-secondary);
-}
-
 .mod-tag {
   margin-left: 2px;
 }
@@ -750,6 +835,12 @@ function fmtPk(v: null | number | undefined): string {
   color: var(--el-text-color-secondary);
   background: var(--el-fill-color-light);
   border-radius: 4px;
+}
+
+.action-line {
+  margin-bottom: 4px;
+  font-size: 12px;
+  color: var(--el-text-color-primary);
 }
 
 .sec-title {
@@ -833,87 +924,6 @@ function fmtPk(v: null | number | undefined): string {
   padding: 6px 10px;
   font-size: 12px;
   color: var(--el-text-color-secondary);
-}
-
-/* v-html 注入内容无 scope 属性，排版规则须经 :deep() 穿透；
-   配色全部走 EP 主题变量，明暗主题自动适配 */
-.md :deep(h1),
-.md :deep(h2),
-.md :deep(h3),
-.md :deep(h4) {
-  margin: 12px 0 6px;
-  color: var(--el-color-primary);
-  font-weight: 700;
-}
-
-.md :deep(h1) {
-  font-size: 16px;
-}
-
-.md :deep(h2) {
-  font-size: 15px;
-}
-
-.md :deep(h3) {
-  font-size: 14px;
-}
-
-.md :deep(h4) {
-  font-size: 13px;
-}
-
-.md :deep(:first-child) {
-  margin-top: 0;
-}
-
-.md :deep(p) {
-  margin: 4px 0;
-  font-size: 13px;
-  line-height: 1.8;
-  color: var(--el-text-color-primary);
-}
-
-.md :deep(ul),
-.md :deep(ol) {
-  margin: 4px 0;
-  padding-left: 22px;
-}
-
-.md :deep(li) {
-  font-size: 13px;
-  line-height: 1.8;
-  color: var(--el-text-color-primary);
-}
-
-.md :deep(strong) {
-  font-weight: 700;
-  color: var(--el-text-color-primary);
-}
-
-.md :deep(code) {
-  padding: 0 4px;
-  font-family: 'Consolas', monospace;
-  font-size: 12px;
-  background: var(--el-fill-color-light);
-  border-radius: 3px;
-}
-
-.md :deep(table) {
-  margin: 6px 0;
-  border-collapse: collapse;
-}
-
-.md :deep(th),
-.md :deep(td) {
-  padding: 3px 8px;
-  font-size: 12px;
-  border: 1px solid var(--el-border-color);
-}
-
-.md :deep(hr) {
-  margin: 10px 0;
-  border: none;
-  border-top: 1px dashed var(--el-border-color);
 }
 
 .mono {

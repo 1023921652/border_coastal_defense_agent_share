@@ -778,6 +778,8 @@ function posText(p?: SimulationApi.TargetPosition): string {
   font-size: 12px;
   line-height: 1.7;
   color: var(--el-text-color-primary);
+  /* 四段结构（【研判】【变化】【前兆】【稳定】）以换行分隔，保留 \n 分行渲染 */
+  white-space: pre-line;
 }
 
 /* synthesis 综合块 */

@@ -1,4 +1,4 @@
-"""tracks 接入链测试：TrackWindowRegistry（TTL/硬上限/乱序插入/并发）+ publish 端点（鉴权/发布/超限/校验）。"""
+"""tracks 接入链测试：TrackWindowRegistry（TTL/硬上限/乱序插入/并发）+ publish 端点（免鉴权直连/发布/超限/校验）。"""
 from __future__ import annotations
 
 import asyncio
@@ -154,13 +154,17 @@ async def _bootstrap_headers(client: AsyncClient):
 
 
 class TestPublishEndpoint:
-    async def test_no_token_401(self):
+    async def test_no_token_allowed(self):
+        """免鉴权（认证预留）：无 token 直连空批 200 + 信封 accepted=0。"""
         from app.main import app
         async with AsyncClient(
             transport=ASGITransport(app=app), base_url="http://test"
         ) as c:
-            r = await c.post("/api/v3/tracks/publish", json={"batch_timestamp": 0, "targets": []})
-            assert r.status_code == 401
+            r = await c.post("/api/v1/agent/tracks/publish", json={"batch_timestamp": 0, "targets": []})
+            assert r.status_code == 200
+            body = r.json()
+            assert body["code"] == 0
+            assert body["data"] == {"accepted": 0, "subscribers": 0}
 
     async def test_publish_ok(self, monkeypatch):
         from app.main import app
@@ -178,10 +182,11 @@ class TestPublishEndpoint:
         ) as c:
             headers = await _bootstrap_headers(c)
             body = _stream([_pt("T-17", iff="hostile")])
-            r = await c.post("/api/v3/tracks/publish", json=body, headers=headers)
+            r = await c.post("/api/v1/agent/tracks/publish", json=body, headers=headers)
             assert r.status_code == 200, r.text
             data = r.json()
-            assert data == {"accepted": 1, "subscribers": 1}
+            assert data["code"] == 0
+            assert data["data"] == {"accepted": 1, "subscribers": 1}
 
         assert len(calls) == 1
         assert calls[0][0] == settings.tracks_channel
@@ -205,9 +210,9 @@ class TestPublishEndpoint:
             transport=ASGITransport(app=app), base_url="http://test"
         ) as c:
             headers = await _bootstrap_headers(c)
-            r = await c.post("/api/v3/tracks/publish", json=_stream([]), headers=headers)
+            r = await c.post("/api/v1/agent/tracks/publish", json=_stream([]), headers=headers)
             assert r.status_code == 200
-            assert r.json() == {"accepted": 0, "subscribers": 0}
+            assert r.json()["data"] == {"accepted": 0, "subscribers": 0}
         assert called == []
 
     async def test_oversize_batch_413(self):
@@ -217,8 +222,10 @@ class TestPublishEndpoint:
         ) as c:
             headers = await _bootstrap_headers(c)
             body = _stream([_pt(f"T-{i}") for i in range(201)])
-            r = await c.post("/api/v3/tracks/publish", json=body, headers=headers)
+            r = await c.post("/api/v1/agent/tracks/publish", json=body, headers=headers)
             assert r.status_code == 413
+            assert r.json()["code"] == 41301
+            assert r.json()["data"] is None
 
     async def test_bad_point_422(self):
         from app.main import app
@@ -228,5 +235,7 @@ class TestPublishEndpoint:
             headers = await _bootstrap_headers(c)
             bad = _pt().model_dump() | {"position": {"x": 1.0, "y": 2.0, "lon": 999, "lat": 31.21, "alt": 0.0}}
             body = _stream([]) | {"targets": [bad]}
-            r = await c.post("/api/v3/tracks/publish", json=body, headers=headers)
+            r = await c.post("/api/v1/agent/tracks/publish", json=body, headers=headers)
             assert r.status_code == 422
+            assert r.json()["code"] == 40001
+            assert r.json()["data"]["errors"]  # 校验明细列表

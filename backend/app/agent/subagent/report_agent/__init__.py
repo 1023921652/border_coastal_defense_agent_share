@@ -1,6 +1,6 @@
 """文书与报告生成智能体（report_agent）——任务终结闭环的简报生成核心（一次性）。
 
-结构：service.generate_and_dispatch（入口：GET /api/v3/situation/task-complete
+结构：service.generate_and_dispatch（入口：GET /api/v1/agent/situation/task-complete
 → api 层 create_task fire-and-forget）
   查态势卡 → c2 拉任务执行日志 → 取 MySQL 处置方案 → 智能体产出简报 md
   → report_md 同行回填 → c2 推 report_result 帧（admin 简报模态框）

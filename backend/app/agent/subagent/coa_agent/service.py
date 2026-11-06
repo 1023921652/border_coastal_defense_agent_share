@@ -1,7 +1,7 @@
 """方案生成服务核心（双入口共用）：查态势 → 注入智能体 → 回填 MySQL → 推送方案帧。
 
 双入口：
-- 入口1（大屏按钮）：HTTP ``POST /api/v3/situation/coa-request`` → api 层
+- 入口1（大屏按钮）：HTTP ``POST /api/v1/agent/situation/coa-request`` → api 层
   create_task 调本模块
 - 入口2（值班员对话）：主控 route_to_coa(situation_id) @tool → 同一核心
 
@@ -12,12 +12,13 @@
 并发去重：同一态势生成中时，后续请求直接返回「生成中」文案——防值班员
 连点触发双算子双 LLM。
 
-结构化方案：智能体直接输出结构化数据（CoaStructuredOutput 契约：overview
-综述 + target_plans 逐目标战术/soft_kills 多条/intercept_layers + timeline +
-resource_usage），调用时注入战术库（coa_agent/tactics.py）与知识库
+结构化处置指令：智能体只输出结构化数据（CoaStructuredOutput 契约，targets-only
+任务下发载荷：逐目标 tactic_ids 战术关联/soft_kills 多条/intercept_layers/
+actions），调用时注入战术库（app/c2/knowledge.py::COA_TACTICS）与知识库
 （aget_knowledge 实时数据，弹药量需最新）。智能体结合值班员指令/约束在
-算子底稿上调整——以指令和约束为最高优先级。解析失败降级 md-only
-（structured=None，见 agent.py::_parse_structured）。
+算子底稿上调整——以指令和约束为最高优先级。解析/归一失败整包拒绝
+（raise CoaAgentError → error 帧，无 md 文本保底，见 agent.py）。
+对话回显由 render.summarize_structured_plan 产单行短摘要（md 已废除）。
 """
 from __future__ import annotations
 
@@ -26,6 +27,7 @@ import logging
 
 from app.agent.subagent.coa_agent.agent import invoke_coa_agent
 from app.agent.subagent.coa_agent.exceptions import CoaAgentError
+from app.agent.subagent.coa_agent.render import summarize_structured_plan
 from app.c2 import client as c2
 from app.c2.client import aget_knowledge
 from app.situation.repository import (
@@ -146,11 +148,10 @@ async def generate_and_dispatch(
     """凭态势 id 生成处置方案：查库 → 智能体 → 回填 → publish coa_result 帧。
 
     suggestion 为值班员人工处置指令、constraints 为人工处置约束（大屏确认
-    对话框 / 值班员口头指令），均可留空——建议空则按态势数据直接生成。两者
-    随方案 md 采纳后自然入档（coa_md 回填），不单独立库列。
+    对话框 / 值班员口头指令），均可留空——建议空则按态势数据直接生成。
     态势卡是系统级数据（后台研判链产出，租户恒 tracks_system_tenant_id，
     见 app/situation/repository.py 模块说明）——本函数与调用方租户无关。
-    永不抛；返回方案 markdown（成功）或 ⚠️ 文案（失败/生成中）。
+    永不抛；返回处置指令短摘要（成功）或 ⚠️ 文案（失败/生成中）。
     """
     async with _in_flight_lock:
         if situation_id in _in_flight:
@@ -177,9 +178,9 @@ async def _generate(situation_id: str, suggestion: str, constraints: str) -> str
         await _try_publish_error(situation_id, msg)
         return f"⚠️ {msg}"
 
-    # 2. 方案智能体（结构化输出；战术库由 agent 层静态注入，知识库实时注入）
+    # 2. 方案智能体（纯结构化输出；战术库由 agent 层静态注入，知识库实时注入）
     try:
-        md, structured = await invoke_coa_agent(
+        structured = await invoke_coa_agent(
             _situation_md(card, suggestion, constraints),
             _knowledge_md(await aget_knowledge()),
         )
@@ -188,9 +189,12 @@ async def _generate(situation_id: str, suggestion: str, constraints: str) -> str
         await _try_publish_error(situation_id, "处置方案生成失败，请稍后重试或联系运维")
         return f"⚠️ 态势 {situation_id} 方案生成失败（{e.detail or e.user_msg}）"
 
-    # 3. 回填 MySQL（md + structured 同行；structured=None 不改动既有列）
+    # 载荷自包含（下发关联），situation_id 服务端定值不信 LLM 输出
+    structured["situation_id"] = situation_id
+
+    # 3. 回填 MySQL（structured 同行后写赢；解析失败已在上游转 error 帧不会走到这）
     try:
-        if not await update_coa(situation_id, md, structured):
+        if not await update_coa(situation_id, structured):
             logger.warning("[coa] 方案回填未命中行 sid=%s（记录可能已被清理）", situation_id)
     except Exception:  # noqa: BLE001
         logger.warning("[coa] 方案回填失败 sid=%s（不影响下发）", situation_id, exc_info=True)
@@ -206,7 +210,6 @@ async def _generate(situation_id: str, suggestion: str, constraints: str) -> str
     envelope = {
         "type": "coa_result",
         "situation_id": situation_id,
-        "md": md,
         "card": _card_summary(card),
         "structured": structured,
         "override": record.get("coa_override_json") if record else None,
@@ -217,11 +220,11 @@ async def _generate(situation_id: str, suggestion: str, constraints: str) -> str
         logger.warning("[coa] 方案帧推送失败（方案内容仍返回调用方）sid=%s", situation_id)
 
     logger.info(
-        "[coa] 方案已生成下发 sid=%s len=%d structured=%s override=%s",
-        situation_id, len(md), structured is not None,
+        "[coa] 处置指令已生成下发 sid=%s targets=%d override=%s",
+        situation_id, len(structured.get("targets") or []),
         bool(record and record.get("coa_override_json")),
     )
-    return md
+    return summarize_structured_plan(structured)
 
 
 async def _try_publish_error(situation_id: str, error: str) -> None:
@@ -235,7 +238,7 @@ async def _try_publish_error(situation_id: str, error: str) -> None:
 async def refresh_override_and_publish(situation_id: str) -> bool:
     """指挥员修改后方案回写后刷新大屏：取整行 → 组装 envelope（含 structured + 新 override）→ 推 coa_result 帧。
 
-    供 PUT /api/v3/situation/{sid}/coa 端点调用（写库由调用方完成 update_coa_override，
+    供 PUT /api/v1/agent/situation/{sid}/coa 端点调用（写库由调用方完成 update_coa_override，
     本函数只负责 envelope 组装与推送）。复用 _card_summary 保持摘要字段一致。
     返回推送是否成功（False 仅 WARN，调用方仍返回 200——写库已成功，大屏下一拍轮询自然刷新）。
     """
@@ -246,7 +249,6 @@ async def refresh_override_and_publish(situation_id: str) -> bool:
     envelope = {
         "type": "coa_result",
         "situation_id": situation_id,
-        "md": record.get("coa_md") or "",
         "card": _card_summary(record.get("card_json") or {}),
         "structured": record.get("coa_structured_json"),
         "override": record.get("coa_override_json"),

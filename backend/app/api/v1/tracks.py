@@ -1,11 +1,11 @@
 """增量航迹发布端点（指控平台仿真（app/simulation 剧本）→ backend）。
 
-数据流：POST /api/v3/tracks/publish → Redis pubsub（tracks:incremental）
+数据流：POST /api/v1/agent/tracks/publish → Redis pubsub（tracks:incremental）
 → lifespan subscriber（app/agent/tracks/subscriber.py）入队 TrackWindowRegistry。
 发布端只 publish 不直接写 Registry：单一消费入口，多 worker 部署语义一致。
 
 请求体是 UpstreamEventStream 整包对象（batch_timestamp + targets 数组），
-payload 原样整包 JSON 透传。
+payload 原样整包 JSON 透传（响应为统一信封，见 app/api/envelope.py）。
 """
 
 from __future__ import annotations
@@ -16,20 +16,20 @@ import logging
 from fastapi import APIRouter, HTTPException
 
 from app.agent.tracks.schemas import UpstreamEventStream
-from app.auth.deps import CurrentUser
 from app.core.config import settings
 from app.db.redis.clients import str_redis_client
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/v3/tracks", tags=["tracks"])
+# 响应统一信封由 app/api/envelope.py 的 EnvelopeMiddleware 按前缀包装（非 route_class）
+router = APIRouter(prefix="/api/v1/agent/tracks", tags=["tracks"])
 
 # 单批上限：1Hz 节奏下正常每秒 ≤50 目标；超限视为异常批（防内存/带宽滥用）
 MAX_TARGETS_PER_BATCH = 200
 
 
 @router.post("/publish")
-async def publish_tracks(stream: UpstreamEventStream, ctx: CurrentUser) -> dict:
+async def publish_tracks(stream: UpstreamEventStream) -> dict:
     """指控平台每秒推送多目标增量航迹事件流（UpstreamEventStream 整包）。"""
     if not stream.targets:
         return {"accepted": 0, "subscribers": 0}

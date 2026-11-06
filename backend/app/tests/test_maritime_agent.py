@@ -44,10 +44,12 @@ class FakeAgent:
         self.reply = final if final is not None else {"messages": [AIMessage(content=reply_text)]}
         self.state_messages = state_messages or []
         self.config_seen = None
+        self.messages_seen = None
         self.updates: list[tuple[dict, str]] = []
 
     async def ainvoke(self, messages, config):
         self.config_seen = config
+        self.messages_seen = messages
         return self.reply
 
     async def aget_state(self, config):
@@ -113,8 +115,16 @@ class TestPromptIsolation:
         assert "分级职责" not in p
         # 分级已外移：铁律声明无需输出分级
         assert "无需输出分级" in p
-        # 历史态势记忆视角保留（synthesis_text 的核心价值）
-        assert "演变趋势" in p
+        # 历史态势记忆视角保留（四段取材核心）
+        assert "演变趋势" in p and "不要臆测" in p and "禁止编造" in p
+        # 四段结构契约：【研判】每轮必出，后三段对话记忆驱动
+        assert "【研判】" in p and "每轮必出" in p
+        assert "【变化】" in p and "【前兆】" in p and "【稳定】" in p
+        # 三段取材源 = checkpoint 对话记忆与当轮对比；无记忆只出【研判】
+        assert "对话记忆" in p and "对比" in p
+        assert "记忆中无历史研判记录" in p and "只输出【研判】段" in p
+        assert "结论抖动" in p and "勿随单轮结论反复调整" in p
+        assert "200字" in p
 
     def test_consult_prompt_is_natural_language(self):
         p = ana.MARITIME_CONSULT_SYSTEM_PROMPT
@@ -221,6 +231,10 @@ class TestAinvoke:
         cfg = agent.config_seen["configurable"]
         assert cfg["thread_id"] == ana.MARITIME_AGENT_THREAD_ID
         assert cfg["tenant_id"] > 0 and cfg["user_id"] > 0
+        # facts 注入段已废除：user message 只含当轮矩阵/态势，三段凭 checkpoint 记忆
+        text = _human_text(agent)
+        assert "目标研判矩阵" in text
+        assert "轮间变化事实" not in text
 
     async def test_build_failure_degrades_to_none(self, monkeypatch):
         async def boom():
@@ -246,6 +260,25 @@ class TestAinvoke:
 
         monkeypatch.setattr(ana, "get_maritime_analysis_agent", fake_get)
         assert await ana.ainvoke_maritime_agent(_MATRIX, _SYNTHESIS) is None
+
+
+# ============ user message 组装（三段凭 checkpoint 记忆，无 facts 注入段） ============
+
+
+def _human_text(agent: FakeAgent) -> str:
+    return agent.messages_seen["messages"][0].content
+
+
+async def test_overlong_synthesis_text_truncated_240(monkeypatch):
+    long_json = '{"headline": "h", "synthesis_text": "%s"}' % ("长" * 300)
+    agent = FakeAgent(reply_text=long_json)
+
+    async def fake_get():
+        return agent
+
+    monkeypatch.setattr(ana, "get_maritime_analysis_agent", fake_get)
+    r = await ana.ainvoke_maritime_agent(_MATRIX, _SYNTHESIS)
+    assert len(r["synthesis_text"]) == 240
 
 
 # ============ 记忆滑窗（按完整轮，含工具轮） ============

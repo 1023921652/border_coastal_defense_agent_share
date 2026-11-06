@@ -4,13 +4,14 @@
 未来真实指控系统按同一 HTTP 契约对接时只改 c2_base_url，本模块与全部
 调用点不动。
 
-四个接口（系统间接口免鉴权，须部署层网络隔离）：
-- POST /api/v3/simulation/card         态势卡推送（maritime 研判链每轮）
-- POST /api/v3/simulation/coa-result   处置方案结果推送（coa_agent 成功帧/error 帧）
-- POST /api/v3/simulation/report-result 任务简报推送（report_agent 成功帧/error 帧）
-- GET  /api/v3/simulation/task-log     任务执行过程日志（任务终结闭环回调）
-- GET  /api/v3/simulation/scenario     海防想定上下文
-- GET  /api/v3/simulation/knowledge    防御知识库
+六个接口（系统间接口免鉴权，须部署层网络隔离；响应为统一信封
+``{"code":0,"message":"success","data":...}``，见 app/api/envelope.py）：
+- POST /api/v1/c2/card         态势卡推送（maritime 研判链每轮）
+- POST /api/v1/c2/coa-result   处置方案结果推送（coa_agent 成功帧/error 帧）
+- POST /api/v1/c2/report-result 任务简报推送（report_agent 成功帧/error 帧）
+- GET  /api/v1/c2/task-log     任务执行过程日志（任务终结闭环回调）
+- GET  /api/v1/c2/scenario     海防想定上下文
+- GET  /api/v1/c2/knowledge    防御知识库
 
 推送零重试：服务端 append_frame 非幂等（重复帧会重复入 events 环形缓冲），
 read-timeout 后宁丢一帧——态势卡下一拍（默认 30s）自然重推，方案结果的
@@ -78,8 +79,20 @@ async def close_c2_client() -> None:
     _client = None
 
 
+def _unwrap_envelope(resp: httpx.Response) -> dict:
+    """解 /api/v1/c2 统一信封：校验 code==0 后返回 data 字段（dict 形态）。
+
+    code!=0 / 非信封结构抛 ValueError，由调用方现有 except 兜底
+    （fetch 转 None / scenario、knowledge 回退本地真相源）。
+    """
+    body = resp.json()
+    if body.get("code") != 0 or not isinstance(body.get("data"), dict):
+        raise ValueError(f"信封异常: code={body.get('code')!r}")
+    return body["data"]
+
+
 async def _post_once(endpoint: str, payload: dict) -> bool:
-    """单次 POST（零重试）：2xx 返 True；任何失败 WARN 返 False，永不抛。"""
+    """单次 POST（零重试）：2xx 且信封 code==0 返 True；任何失败 WARN 返 False，永不抛。"""
     client = await get_c2_client()
     start = time.perf_counter()
     try:
@@ -100,25 +113,34 @@ async def _post_once(endpoint: str, payload: dict) -> bool:
             "[c2] %s 返回 %d: %s", endpoint, resp.status_code, resp.text[:300]
         )
         return False
+    # 信封业务码校验：防「HTTP 200 但业务失败」被误判成功；非 JSON body 以 2xx 为准
+    try:
+        if resp.json().get("code") != 0:
+            logger.warning(
+                "[c2] %s 信封 code 非 0: %s", endpoint, resp.text[:300]
+            )
+            return False
+    except ValueError:
+        pass
     return True
 
 
 async def push_situation_card(card: dict) -> bool:
     """态势卡推送（maritime 研判链每轮）。失败 WARN 返 False——与旧 Redis
     publish 失败仅 WARN 语义等价，落库主链路不受影响。"""
-    return await _post_once("/api/v3/simulation/card", card)
+    return await _post_once("/api/v1/c2/card", card)
 
 
 async def push_coa_result(envelope: dict) -> bool:
     """方案结果帧推送（成功帧/error 帧共用，envelope 含 type 键）。失败 WARN
     返 False——方案 md 已返回调用方并回填 MySQL，帧丢失只影响大屏弹窗。"""
-    return await _post_once("/api/v3/simulation/coa-result", envelope)
+    return await _post_once("/api/v1/c2/coa-result", envelope)
 
 
 async def push_report_result(envelope: dict) -> bool:
     """任务简报帧推送（成功帧/error 帧共用，envelope 含 type 键）。失败 WARN
     返 False——简报 md 已回填 MySQL（真相源），帧丢失只影响大屏弹窗。"""
-    return await _post_once("/api/v3/simulation/report-result", envelope)
+    return await _post_once("/api/v1/c2/report-result", envelope)
 
 
 async def fetch_task_log(situation_id: str) -> Optional[dict]:
@@ -129,10 +151,10 @@ async def fetch_task_log(situation_id: str) -> Optional[dict]:
     try:
         client = await get_c2_client()
         resp = await client.get(
-            "/api/v3/simulation/task-log", params={"situation_id": situation_id}
+            "/api/v1/c2/task-log", params={"situation_id": situation_id}
         )
         resp.raise_for_status()
-        return resp.json().get("data")
+        return _unwrap_envelope(resp).get("data")
     except Exception:  # noqa: BLE001 —— 永不抛：调用方走 error 帧
         logger.warning(
             "[c2] 任务执行日志拉取失败 sid=%s（转 error 帧）", situation_id,
@@ -150,9 +172,9 @@ async def aget_scenario() -> dict:
     if _scenario_cache is None:
         try:
             client = await get_c2_client()
-            resp = await client.get("/api/v3/simulation/scenario")
+            resp = await client.get("/api/v1/c2/scenario")
             resp.raise_for_status()
-            _scenario_cache = resp.json()["data"]
+            _scenario_cache = _unwrap_envelope(resp)["data"]
         except Exception:  # noqa: BLE001 —— 永不抛：调用方只 catch OperatorError
             logger.warning("[c2] 想定拉取失败，回退本地兜底", exc_info=True)
     if _scenario_cache is not None:
@@ -166,9 +188,9 @@ async def aget_knowledge() -> dict:
     失败回退 app.c2.knowledge 本地兜底（永不抛）。"""
     try:
         client = await get_c2_client()
-        resp = await client.get("/api/v3/simulation/knowledge")
+        resp = await client.get("/api/v1/c2/knowledge")
         resp.raise_for_status()
-        return resp.json()["data"]
+        return _unwrap_envelope(resp)["data"]
     except Exception:  # noqa: BLE001 —— 永不抛：调用方（@tool/graph 节点）只 catch OperatorError
         logger.warning("[c2] 知识库拉取失败，回退本地兜底", exc_info=True)
         return get_knowledge()

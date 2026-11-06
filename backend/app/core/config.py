@@ -426,7 +426,7 @@ class Settings(BaseSettings):
     tracks_auto_activation_enabled: bool = True
     # 海防研判定时器周期（秒）：到点且近端有推送才跑海防 graph（对齐 P2 心跳节奏，
     # 智能体 LLM 约 12s 耗时须留余量；改小前先算成本：默认 2880 轮/天）
-    tracks_maritime_interval_sec: float = 2
+    tracks_maritime_interval_sec: float = 10
     # 近端推送活跃闸（秒）：近 N 秒 subscriber 有收包才跑海防 graph（窗口 300s TTL
     # 太粗，剧本停推后最长 5 分钟仍白跑 LLM；本闸停推即秒级静默）。须 ≤ 定时周期
     tracks_push_fresh_sec: float = 5.0

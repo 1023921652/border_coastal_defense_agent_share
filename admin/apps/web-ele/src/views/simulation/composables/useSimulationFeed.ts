@@ -351,7 +351,7 @@ export function useSimulationFeed() {
     }
   }
 
-  /** 专家评审提交（打分+纠错标注；落 expert_review 列，无帧回流） */
+  /** 专家评审提交（逐目标合理性 + 调整意见；落 expert_review 列，无帧回流） */
   async function submitReportReview(
     sid: string,
     params: SimulationApi.ReportReviewParams,
@@ -377,6 +377,7 @@ export function useSimulationFeed() {
     // 数据面
     activeCard,
     coaArrivedSid,
+    coaBySid,
     coaStateFor,
     currentCoa,
     currentCoaGenerating,

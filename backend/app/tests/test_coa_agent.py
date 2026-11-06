@@ -1,16 +1,19 @@
 """方案生成智能体（coa_agent）单测：prompt 契约 / 单例缓存 / 结构化解析链 /
+归一管线（tactic id 回填/0 战术整包拒绝/soft_kill 归一/全局键剥离）/
 generate_coa @tool（成功/卡不存在/窗口过期/部分过期/算子不可达）/
 generate_and_dispatch 五态（查不到 / 成功帧+回填 / LLM 失败 / 推送失败 /
-DB 故障）+ 智能体结构化输出入库与帧透传 / 并发去重 / route_to_coa。
+DB 故障）+ 结构化入库与帧透传 / 并发去重 / route_to_coa。
 
 纯内存（service/tools 命名空间 mock，不触 MySQL/Redis/LLM/HTTP）。
 """
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 
 import pytest
+from langchain_core.messages import AIMessage
 
 from app.agent.subagent.coa_agent import agent as agent_mod
 from app.agent.subagent.coa_agent import service as svc
@@ -18,7 +21,9 @@ from app.agent.subagent.coa_agent import tools as tools_mod
 from app.agent.subagent.coa_agent.agent import reset_coa_agent
 from app.agent.subagent.coa_agent.exceptions import CoaAgentError
 from app.agent.subagent.coa_agent.prompts import COA_AGENT_SYSTEM_PROMPT
+from app.agent.subagent.coa_agent.render import summarize_structured_plan
 from app.c2 import client as c2_mod
+from app.c2.knowledge import get_tactics
 
 pytestmark = pytest.mark.no_db_reset
 
@@ -28,7 +33,6 @@ PLAN_TEXT = (
     "### T-21\n- 光电侦察取证\n\n## 统一步调时间线\n- t+60s 软杀伤先行\n\n"
     "## 资源占用与审计\n- 海巡3102 消耗弹药 1/2\n方案须经值班指挥员确认（ROE）"
 )
-COA_MD = "## 态势综述\n全域威胁「严重」。\n\n## 逐目标策略与分配\n### T-17\n- VHF 通告驱离（值班员指令：保持 500 米距离）"
 
 CARD = {
     "situation_id": SID,
@@ -60,6 +64,35 @@ CARD = {
     },
     "degraded_targets": ["T-21"],
 }
+
+# 智能体结构化输出（CoaStructuredOutput 契约样本：targets-only 下发载荷，
+# tactic_ids 引用战术库真实 id T04/T06）
+STRUCTURED_OUT = {
+    "situation_id": SID,
+    "targets": [
+        {
+            "tid": "T-17", "name": "不明导弹艇", "tactic_ids": ["T04", "T06"],
+            "tactics": "VHF双语通告+航线封堵拦截",
+            "policy_note": "采纳值班员指令保持 500 米距离",
+            "monitor_only": False, "skip_reason": None,
+            "soft_kills": [
+                {"unit_name": "海警执法艇", "capability": "VHF双语通告",
+                 "layer_name": "软杀伤先导", "distance_km": 4.2,
+                 "launch_t_s": 30.0, "pk_effective": 0.5},
+            ],
+            "intercept_layers": [
+                {"layer": 2, "layer_name": "第2层·中程", "unit_name": "无人拦截艇",
+                 "capability": "航线封堵拦截", "distance_km": 6.5,
+                 "launch_t_s": 60.0, "intercept_t_s": 300.0, "pk_effective": 0.75},
+            ],
+            "actions": [
+                {"action_id": "A1", "actor": "海警执法艇", "time_offset": 30,
+                 "instruction": "VHF 双语通告驱离"},
+            ],
+        },
+    ],
+}
+SUMMARY = summarize_structured_plan(STRUCTURED_OUT)
 
 # build_target_schema 重建出的 TargetSchema（tools 命名空间 mock 用）
 SCHEMA_T17 = {
@@ -118,19 +151,6 @@ OPERATOR_RESULT = {
     "plan_text": PLAN_TEXT,
 }
 
-# 智能体结构化输出（CoaStructuredOutput.model_dump 契约样本）
-STRUCTURED_OUT = {
-    "overview": "底稿包夹管控；采纳值班员指令保持 500 米距离。",
-    "summary": {"n_targets": 2},
-    "target_plans": [
-        {"tid": "T-17", "tactics": "VHF通告驱离+双艇协同管控",
-         "soft_kills": [], "intercept_layers": [], "actions": [],
-         "monitor_only": False, "policy_note": "", "skip_reason": None},
-    ],
-    "timeline": [],
-    "resource_usage": [],
-}
-
 # aget_knowledge 返回体样本（service 层 _knowledge_md 格式化源；2026-11 规范 v2 字典结构）
 KNOWLEDGE = {
     "units": [{"uid": "U-01", "name": "海警执法艇", "kind": "hard", "domain": "surface",
@@ -182,15 +202,22 @@ class TestPrompt:
         # 工具使用（必调 + 结构化底稿 + 禁编造）
         assert "generate_coa" in p and "底稿" in p and "禁止编造" in p
         assert "梯次" in p  # plan_generation 知识图谱分层梯次防御语义
-        # 输出契约 schema 嵌入（CoaStructuredOutput 单一真相源）
-        assert '"overview"' in p and '"tactics"' in p and '"target_plans"' in p
+        # 输出契约 schema 嵌入（CoaStructuredOutput 单一真相源：targets-only）
+        assert '"targets"' in p and '"tactic_ids"' in p and '"situation_id"' in p
+        assert '"overview"' not in p and '"target_plans"' not in p
         assert "只输出一个 JSON 代码块" in p
         # 值班员指令/约束最高优先级（与算子底稿冲突以指令为准）
         assert "最高优先级" in p and "以指令和约束为准" in p
-        # 战术库选取铁律（tactics 字段来源约束）
-        assert "【战术库】" in p and "tactics" in p
+        # 战术库关联铁律（tactic_ids 只能取库内 id）
+        assert "【战术库】" in p and "tactic_ids" in p
         # 弹药上限铁律
         assert "magazine" in p
+
+    def test_tactics_md_carries_ids(self):
+        from app.agent.subagent.coa_agent.tactics import format_tactics_md
+        md = format_tactics_md()
+        assert "【战术库】" in md and "[T01]" in md and "[T12]" in md
+        assert "红外广域搜索确认" in md  # 标题随 id 展示
 
 
 # ============ 单例缓存 ============
@@ -216,24 +243,25 @@ class TestSingleton:
 
 # ============ 结构化输出解析链（剥围栏→loads→正则提块→validate） ============
 
-_VALID_OBJ = {"overview": "综述", "target_plans": [{"tid": "T-17"}]}
+_VALID_OBJ = {"situation_id": "37",
+              "targets": [{"tid": "T-17", "tactic_ids": ["T04"]}]}
 
 
 class TestParseStructured:
     def test_plain_json(self):
         out = agent_mod._parse_structured(json.dumps(_VALID_OBJ, ensure_ascii=False))
-        assert out is not None and out.overview == "综述"
+        assert out is not None and out.situation_id == "37"
 
     def test_fenced_json(self):
         text = f"```json\n{json.dumps(_VALID_OBJ, ensure_ascii=False)}\n```"
         out = agent_mod._parse_structured(text)
-        assert out is not None and out.target_plans[0].tid == "T-17"
+        assert out is not None and out.targets[0].tid == "T-17"
 
     def test_json_embedded_in_text(self):
         """loads 失败后正则提取首个大括号块再 loads。"""
         text = f"方案如下：\n{json.dumps(_VALID_OBJ, ensure_ascii=False)}\n以上。"
         out = agent_mod._parse_structured(text)
-        assert out is not None and out.overview == "综述"
+        assert out is not None and out.situation_id == "37"
 
     def test_invalid_json_returns_none(self):
         assert agent_mod._parse_structured("这不是 JSON") is None
@@ -242,8 +270,189 @@ class TestParseStructured:
         assert agent_mod._parse_structured("[1, 2, 3]") is None
 
     def test_contract_violation_returns_none(self):
-        """target_plan 缺 tid 必填字段 → 契约校验失败 → None（降级 md-only）。"""
-        assert agent_mod._parse_structured('{"overview": "x", "target_plans": [{}]}') is None
+        """targets 条目缺 tid 必填字段 → 契约校验失败 → None（整包拒绝）。"""
+        assert agent_mod._parse_structured(
+            '{"situation_id": "37", "targets": [{}]}'
+        ) is None
+
+
+# ============ 归一管线 _normalize_structured ============
+
+
+def _mk_output(payload: dict):
+    parsed = agent_mod._parse_structured(json.dumps(payload, ensure_ascii=False))
+    assert parsed is not None
+    return parsed
+
+
+class TestNormalizeStructured:
+    def test_invalid_tactic_id_title_fallback(self):
+        """无效 id 按战术标题精确匹配回填 + 展示串按 id 回填。"""
+        parsed = _mk_output({
+            "situation_id": SID,
+            "targets": [{"tid": "T-17", "tactic_ids": ["T04", "航线封堵拦截"],
+                         "tactics": "随便写的"}],
+        })
+        out = agent_mod._normalize_structured(parsed)
+        assert out is not None
+        tp = out.targets[0]
+        assert tp.tactic_ids == ["T04", "T06"]
+        assert tp.tactics == "VHF双语通告+航线封堵拦截"
+
+    def test_tactics_text_fallback(self):
+        """id 全无效但 tactics 自由文本含库内标题 → 从文本回填。"""
+        parsed = _mk_output({
+            "situation_id": SID,
+            "targets": [{"tid": "T-17", "tactic_ids": ["T99"],
+                         "tactics": "先声光警告驱离再登临检查执法"}],
+        })
+        out = agent_mod._normalize_structured(parsed)
+        assert out is not None
+        assert out.targets[0].tactic_ids == ["T05", "T09"]
+
+    def test_zero_valid_tactics_rejects_whole_package(self):
+        """0 有效战术 → 整包 None（宁重试不可产出无战术关联指令）。"""
+        parsed = _mk_output({
+            "situation_id": SID,
+            "targets": [{"tid": "T-17", "tactic_ids": ["T99"], "tactics": "无战术"}],
+        })
+        assert agent_mod._normalize_structured(parsed) is None
+
+    def test_skip_target_empty_tactics_passes(self):
+        """skip_reason 非空（我方平台等）/ monitor_only 目标无处置行动，空战术放行。"""
+        parsed = _mk_output({
+            "situation_id": SID,
+            "targets": [
+                {"tid": "T-01", "tactic_ids": [], "tactics": "我方目标不处置",
+                 "skip_reason": "我方目标，不列入处置"},
+                {"tid": "T-05", "tactic_ids": [], "monitor_only": True},
+                {"tid": "T-17", "tactic_ids": ["T04"]},
+            ],
+        })
+        out = agent_mod._normalize_structured(parsed)
+        assert out is not None and len(out.targets) == 3
+        assert out.targets[0].tactic_ids == [] and out.targets[0].tactics == ""
+        assert out.targets[1].tactic_ids == [] and out.targets[1].tactics == ""
+        assert out.targets[2].tactic_ids == ["T04"] and out.targets[2].tactics
+
+    def test_skip_target_pass_but_disposal_target_still_enforced(self):
+        """skip 目标放行不救列入处置目标：后者 0 有效战术仍整包拒。"""
+        parsed = _mk_output({
+            "situation_id": SID,
+            "targets": [
+                {"tid": "T-01", "tactic_ids": [], "skip_reason": "我方目标，不列入处置"},
+                {"tid": "T-17", "tactic_ids": ["T99"], "tactics": "无战术"},
+            ],
+        })
+        assert agent_mod._normalize_structured(parsed) is None
+
+    def test_soft_kill_single_normalized_to_list(self):
+        """LLM 旧习惯单条 soft_kill → soft_kills 数组归一（代码层）。"""
+        parsed = _mk_output({
+            "situation_id": SID,
+            "targets": [{
+                "tid": "T-17", "tactic_ids": ["T04"],
+                "soft_kill": {"unit_name": "海警执法艇", "capability": "VHF双语通告"},
+            }],
+        })
+        out = agent_mod._normalize_structured(parsed)
+        assert out is not None and len(out.targets[0].soft_kills) == 1
+        assert out.targets[0].soft_kills[0].unit_name == "海警执法艇"
+
+    def test_target_plans_legacy_key_mapped(self):
+        """LLM 旧契约键 target_plans → targets 映射。"""
+        parsed = _mk_output({
+            "situation_id": SID, "targets": [],
+            "target_plans": [{"tid": "T-17", "tactic_ids": ["T04"]}],
+        })
+        out = agent_mod._normalize_structured(parsed)
+        assert out is not None and out.targets[0].tid == "T-17"
+
+    def test_global_keys_stripped(self):
+        """违规全局键（overview/summary/timeline/resource_usage）静默剥离。"""
+        parsed = _mk_output({
+            "situation_id": SID,
+            "targets": [{"tid": "T-17", "tactic_ids": ["T04"]}],
+            "overview": "综述", "summary": {}, "timeline": [], "resource_usage": [],
+        })
+        out = agent_mod._normalize_structured(parsed)
+        assert out is not None
+        dumped = out.model_dump()
+        assert set(dumped) >= {"situation_id", "targets"}
+        for k in ("overview", "summary", "timeline", "resource_usage", "target_plans"):
+            assert k not in dumped
+
+    def test_actions_and_layer_name_backfill(self):
+        """action_id 缺省补 A{idx+1}；intercept_layers 的 layer_name 缺省回填。"""
+        parsed = _mk_output({
+            "situation_id": SID,
+            "targets": [{
+                "tid": "T-17", "tactic_ids": ["T04"],
+                "actions": [{"actor": "海警执法艇"}],
+                "intercept_layers": [{"layer": 2, "unit_name": "无人拦截艇"}],
+            }],
+        })
+        out = agent_mod._normalize_structured(parsed)
+        assert out is not None
+        assert out.targets[0].actions[0].action_id == "A1"
+        assert out.targets[0].intercept_layers[0].layer_name == "第2层·中程"
+
+
+# ============ invoke_coa_agent（解析/归一失败整包拒绝 → dict 返回） ============
+
+
+class _OneShotAgent:
+    """ainvoke 返回固定文本的假 agent（aget_state/aupdate_state 供记忆滑窗）。"""
+
+    def __init__(self, content: str):
+        self._content = content
+
+    async def aget_state(self, config):
+        class _Snap:
+            values = {"messages": []}
+        return _Snap()
+
+    async def aupdate_state(self, config, values, as_node):
+        pass
+
+    async def ainvoke(self, messages, config):
+        # LangChain 真实语义：messages 是 BaseMessage 实例（_last_ai_text 访问 .content）
+        return {"messages": [AIMessage(content=self._content)]}
+
+
+class TestInvokeCoaAgent:
+    async def _run(self, monkeypatch, content: str):
+        fake = _OneShotAgent(content)
+
+        async def fake_get():
+            return fake
+
+        monkeypatch.setattr(agent_mod, "get_coa_agent", fake_get)
+        return await agent_mod.invoke_coa_agent("态势摘要", "知识库")
+
+    async def test_invoke_returns_normalized_dict(self, monkeypatch):
+        out = await self._run(
+            monkeypatch,
+            f"```json\n{json.dumps(STRUCTURED_OUT, ensure_ascii=False)}\n```",
+        )
+        assert isinstance(out, dict)
+        assert out["situation_id"] == SID
+        assert out["targets"][0]["tactic_ids"] == ["T04", "T06"]
+        assert set(out) >= {"situation_id", "targets"}  # targets-only
+        assert "overview" not in out and "timeline" not in out
+
+    async def test_invoke_parse_failure_raises(self, monkeypatch):
+        with pytest.raises(CoaAgentError, match="parse failed"):
+            await self._run(monkeypatch, "这不是 JSON")
+
+    async def test_invoke_no_valid_tactic_raises(self, monkeypatch):
+        payload = {"situation_id": SID,
+                   "targets": [{"tid": "T-17", "tactic_ids": ["T99"]}]}
+        with pytest.raises(CoaAgentError, match="no valid tactic"):
+            await self._run(
+                monkeypatch,
+                json.dumps(payload, ensure_ascii=False),
+            )
 
 
 # ============ generate_coa @tool ============
@@ -398,8 +607,8 @@ def _install_service_mocks(monkeypatch, *, card="unset", invoke="ok", fail_publi
     invoke_coa_agent / aget_knowledge / get_coa_record）。
 
     card："unset"→CARD；None→查不到；Exception→DB 故障。
-    invoke："ok"→(COA_MD, None)（解析失败降级）；Exception→抛；
-    callable→自定义 async（签名 (md, knowledge_md)）。
+    invoke："ok"→STRUCTURED_OUT（deepcopy 防 service 回填 sid 污染样本）；
+    Exception→抛 CoaAgentError；callable→自定义 async（签名 (md, knowledge_md)）。
     fail_publish：推送返 False（c2 客户端永不抛，失败以返回值承载）。
     """
     published = []
@@ -412,8 +621,8 @@ def _install_service_mocks(monkeypatch, *, card="unset", invoke="ok", fail_publi
             raise the_card
         return the_card
 
-    async def fake_update(sid, md, structured=None):
-        updates.append((sid, md, structured))
+    async def fake_update(sid, structured):
+        updates.append((sid, structured))
         return True
 
     async def fake_push(envelope):
@@ -424,7 +633,7 @@ def _install_service_mocks(monkeypatch, *, card="unset", invoke="ok", fail_publi
 
     if invoke == "ok":
         async def fake_invoke(md, knowledge_md=""):
-            return COA_MD, None
+            return copy.deepcopy(STRUCTURED_OUT)
     elif isinstance(invoke, Exception):
         async def fake_invoke(md, knowledge_md=""):
             raise CoaAgentError(f"invoke failed: {invoke}")
@@ -454,22 +663,26 @@ class TestGenerateAndDispatch:
         assert len(published) == 1
         frame = published[0]
         assert frame["type"] == "coa_result" and frame["situation_id"] == SID
-        assert frame.get("error") and "md" not in frame and "card" not in frame
+        assert frame.get("error") and "card" not in frame
         assert updates == []  # 未回填
 
-    async def test_success_publishes_frame_with_card_summary(self, monkeypatch):
+    async def test_success_publishes_structured_frame(self, monkeypatch):
         published, updates = _install_service_mocks(monkeypatch)
         r = await svc.generate_and_dispatch(SID)
-        assert r == COA_MD
-        # 回填（方案与态势关联；structured=None——默认 mock 解析失败降级）
-        assert updates == [(SID, COA_MD, None)]
-        # 帧：md + 关联态势卡摘要（后端组装）+ structured/override 字段
+        # 对话回显为单行短摘要（md 已废除）
+        assert r == SUMMARY
+        assert "T-17→" in r
+        # 回填（结构化指令与态势关联；targets-only 载荷）
+        assert updates == [(SID, STRUCTURED_OUT)]
+        # 帧：structured + 关联态势卡摘要（后端组装），无 md 键
         frame = published[0]
         assert frame["type"] == "coa_result" and frame["situation_id"] == SID
-        assert frame["md"] == COA_MD
+        assert "md" not in frame
+        assert frame["structured"]["targets"][0]["tactic_ids"] == ["T04", "T06"]
+        assert frame["structured"]["situation_id"] == SID  # 服务端定值回填
         assert frame["card"]["headline"] == CARD["headline"]
         assert {t["tid"] for t in frame["card"]["targets"]} == {"T-17", "T-21"}
-        assert frame["structured"] is None and frame["override"] is None
+        assert frame["override"] is None
         assert frame["source"] == "generate"  # 新生成帧 → 前端自动弹框
 
     async def test_suggestion_injected_into_agent_prompt(self, monkeypatch):
@@ -478,12 +691,12 @@ class TestGenerateAndDispatch:
 
         async def capture_invoke(md, knowledge_md=""):
             received.append((md, knowledge_md))
-            return COA_MD, None
+            return copy.deepcopy(STRUCTURED_OUT)
 
         _install_service_mocks(monkeypatch, invoke=capture_invoke)
         sug, cons = "派艇前出查证，保持 500 米安全距离", "夜间不开探照灯"
         r = await svc.generate_and_dispatch(SID, sug, cons)
-        assert r == COA_MD
+        assert r == SUMMARY
         assert len(received) == 1
         md, knowledge_md = received[0]
         assert "值班员处置指令" in md and sug in md
@@ -498,78 +711,81 @@ class TestGenerateAndDispatch:
 
         async def capture_invoke(md, knowledge_md=""):
             received.append(md)
-            return COA_MD, None
+            return copy.deepcopy(STRUCTURED_OUT)
 
         _install_service_mocks(monkeypatch, invoke=capture_invoke)
         r = await svc.generate_and_dispatch(SID, "", "")
-        assert r == COA_MD
+        assert r == SUMMARY
         assert "值班员处置指令" not in received[0]
         assert "值班员处置约束" not in received[0]
 
     async def test_llm_failure_publishes_error_frame(self, monkeypatch):
-        published, _ = _install_service_mocks(monkeypatch, invoke=RuntimeError("LLM 超时"))
+        published, updates = _install_service_mocks(
+            monkeypatch, invoke=RuntimeError("LLM 超时")
+        )
         r = await svc.generate_and_dispatch(SID)
         assert r.startswith("⚠️") and "方案生成失败" in r
         frame = published[0]
         assert frame["type"] == "coa_result" and frame.get("error")
+        assert updates == []  # 整包拒绝不回填
 
-    async def test_publish_failure_returns_md_anyway(self, monkeypatch):
+    async def test_publish_failure_returns_summary_anyway(self, monkeypatch):
         published, updates = _install_service_mocks(monkeypatch, fail_publish=True)
         r = await svc.generate_and_dispatch(SID)  # 不抛
-        assert r == COA_MD
-        assert updates == [(SID, COA_MD, None)]  # 回填先于 publish，不受影响
+        assert r == SUMMARY
+        assert updates == [(SID, STRUCTURED_OUT)]  # 回填先于 publish，不受影响
 
     async def test_db_failure_degrades(self, monkeypatch):
-        published, _ = _install_service_mocks(monkeypatch, card=RuntimeError("mysql down"))
+        published, _ = _install_service_mocks(
+            monkeypatch, card=RuntimeError("mysql down")
+        )
         r = await svc.generate_and_dispatch(SID)
         assert r.startswith("⚠️") and published[0].get("error")
 
 
-class TestStructuredSnapshot:
-    """智能体结构化输出链：structured 入库 + override 随帧透传 + 解析失败降级。"""
+class TestStructuredFrame:
+    """结构化指令链：入库 + override 随帧透传 + 解析失败整包拒绝。"""
 
-    async def test_agent_structured_in_frame(self, monkeypatch):
-        """智能体输出结构化 → 回填入库 + structured/override 随帧透传。"""
-        override_out = {"target_plans": [{"tid": "T-17", "intercept_layers": [], "actions": []}]}
-
-        async def fake_invoke(md, knowledge_md=""):
-            return STRUCTURED_OUT["overview"], STRUCTURED_OUT
+    async def test_override_passthrough_in_generate_frame(self, monkeypatch):
+        """生成帧透传历史 override（指挥员曾修改过的方案继续随帧下发）。"""
+        override_out = {"situation_id": SID,
+                        "targets": [{"tid": "T-17", "tactic_ids": ["T02"]}]}
 
         async def fake_record(sid):
             return {
-                "situation_id": sid, "coa_md": COA_MD,
+                "situation_id": sid,
                 "coa_structured_json": STRUCTURED_OUT,
                 "coa_override_json": override_out,
                 "coa_override_at": None, "card_json": CARD,
             }
 
-        published, updates = _install_service_mocks(monkeypatch, invoke=fake_invoke)
+        published, updates = _install_service_mocks(monkeypatch)
         monkeypatch.setattr(svc, "get_coa_record", fake_record)
 
         r = await svc.generate_and_dispatch(SID)
-        assert r == STRUCTURED_OUT["overview"]  # overview 综述作 md 返回
-        assert updates == [(SID, STRUCTURED_OUT["overview"], STRUCTURED_OUT)]
+        assert r == SUMMARY
+        assert updates == [(SID, STRUCTURED_OUT)]
         frame = published[0]
         assert frame["structured"] == STRUCTURED_OUT
         assert frame["override"] == override_out
         assert frame["source"] == "generate"
 
-    async def test_agent_parse_failure_degrades_md_only(self, monkeypatch):
-        """解析失败降级 (raw_md, None)：md 主链路正常，structured=None 入库。"""
-        raw_md = "方案纯文本叙述（LLM 未按契约输出 JSON）"
+    async def test_parse_failure_no_degradation_to_md(self, monkeypatch):
+        """解析/归一失败无 md 保底：CoaAgentError → error 帧，structured 不落库。"""
 
         async def fake_invoke(md, knowledge_md=""):
-            return raw_md, None
+            raise CoaAgentError("structured output parse failed")
 
         published, updates = _install_service_mocks(monkeypatch, invoke=fake_invoke)
         r = await svc.generate_and_dispatch(SID)
-        assert r == raw_md
-        assert updates == [(SID, raw_md, None)]
+        assert r.startswith("⚠️") and "方案生成失败" in r
+        assert updates == []
         frame = published[0]
-        assert frame["md"] == raw_md and frame["structured"] is None
+        assert frame.get("error") and "md" not in frame
+        assert "structured" not in frame
 
     async def test_refresh_override_publishes_full_envelope(self, monkeypatch):
-        """PUT 回写后的帧刷新：取整行组装 envelope（md + card + structured + 新 override）。"""
+        """PUT 回写后的帧刷新：取整行组装 envelope（structured + 新 override，无 md）。"""
         published = []
 
         async def fake_push(envelope):
@@ -577,9 +793,10 @@ class TestStructuredSnapshot:
             return True
 
         record = {
-            "situation_id": SID, "coa_md": COA_MD,
-            "coa_structured_json": {"target_plans": []},
-            "coa_override_json": {"target_plans": [{"tid": "T-17"}]},
+            "situation_id": SID,
+            "coa_structured_json": {"situation_id": SID, "targets": []},
+            "coa_override_json": {"situation_id": SID,
+                                  "targets": [{"tid": "T-17", "tactic_ids": ["T02"]}]},
             "coa_override_at": None, "card_json": CARD,
         }
 
@@ -593,9 +810,9 @@ class TestStructuredSnapshot:
         assert ok is True
         frame = published[0]
         assert frame["type"] == "coa_result" and frame["situation_id"] == SID
-        assert frame["md"] == COA_MD
-        assert frame["structured"] == {"target_plans": []}
-        assert frame["override"] == {"target_plans": [{"tid": "T-17"}]}
+        assert "md" not in frame
+        assert frame["structured"] == {"situation_id": SID, "targets": []}
+        assert frame["override"]["targets"][0]["tid"] == "T-17"
         assert frame["source"] == "override"  # 回写刷新帧 → 前端不重弹
         assert frame["card"]["headline"] == CARD["headline"]
 
@@ -613,7 +830,7 @@ class TestStructuredSnapshot:
         async def slow_invoke(md, knowledge_md=""):
             started.set()
             await release.wait()
-            return COA_MD, None
+            return copy.deepcopy(STRUCTURED_OUT)
 
         published, _ = _install_service_mocks(monkeypatch, invoke=slow_invoke)
         t1 = asyncio.create_task(svc.generate_and_dispatch(SID))
@@ -623,7 +840,7 @@ class TestStructuredSnapshot:
         assert "生成中" in r2 and r2.startswith("⚠️") is False
         release.set()
         r1 = await asyncio.wait_for(t1, timeout=2)
-        assert r1 == COA_MD
+        assert r1 == SUMMARY
         assert len(published) == 1  # 只有一帧结果
 
 
@@ -634,11 +851,11 @@ class TestRouteToCoa:
     async def test_success_wraps_result(self, monkeypatch):
         async def fake_dispatch(sid, suggestion="", constraints=""):
             assert sid == SID
-            return COA_MD
+            return SUMMARY
 
         monkeypatch.setattr(svc, "generate_and_dispatch", fake_dispatch)
         out = await tools_mod.route_to_coa.ainvoke({"situation_id": SID})
-        assert out.startswith(f"[处置方案已生成 · 态势 {SID}]") and COA_MD in out
+        assert out.startswith(f"[处置指令已生成 · 态势 {SID}]") and SUMMARY in out
 
     async def test_suggestion_and_constraints_passed_through(self, monkeypatch):
         """值班员口头指令/约束经 suggestion/constraints 参数透传到 service。"""
@@ -646,7 +863,7 @@ class TestRouteToCoa:
 
         async def fake_dispatch(sid, suggestion="", constraints=""):
             calls.append((sid, suggestion, constraints))
-            return COA_MD
+            return SUMMARY
 
         monkeypatch.setattr(svc, "generate_and_dispatch", fake_dispatch)
         sug, cons = "派艇前出查证，保持 500 米安全距离", "夜间不开探照灯"
@@ -654,7 +871,7 @@ class TestRouteToCoa:
             {"situation_id": SID, "suggestion": sug, "constraints": cons}
         )
         assert calls == [(SID, sug, cons)]
-        assert out.startswith(f"[处置方案已生成 · 态势 {SID}]")
+        assert out.startswith(f"[处置指令已生成 · 态势 {SID}]")
 
     async def test_warning_passthrough(self, monkeypatch):
         async def fake_dispatch(sid, suggestion="", constraints=""):
@@ -662,7 +879,7 @@ class TestRouteToCoa:
 
         monkeypatch.setattr(svc, "generate_and_dispatch", fake_dispatch)
         out = await tools_mod.route_to_coa.ainvoke({"situation_id": SID})
-        assert out.startswith("⚠️") and "[处置方案已生成" not in out
+        assert out.startswith("⚠️") and "[处置指令已生成" not in out
 
     async def test_service_crash_returns_warning(self, monkeypatch):
         async def boom(sid, suggestion="", constraints=""):
@@ -708,7 +925,7 @@ class TestSituationIdAndUpsert:
         assert await repo.new_situation_id() == "1"
 
     async def test_save_card_upsert_clears_coa(self, monkeypatch):
-        """upsert 语句：ON DUPLICATE KEY UPDATE 覆盖业务字段并置空 coa_md。"""
+        """upsert 语句：ON DUPLICATE KEY UPDATE 覆盖业务字段并置空方案/简报列。"""
         from sqlalchemy.dialects import mysql
 
         from app.situation import repository as repo
@@ -730,7 +947,8 @@ class TestSituationIdAndUpsert:
         compiled = captured["compiled"]
         sql = str(compiled)
         assert "ON DUPLICATE KEY UPDATE" in sql
-        # 槽位顶替必须清空旧方案（NULL 走绑定参数，查 params 而非字面量）
+        # 槽位顶替必须清空旧方案/简报（NULL 走绑定参数，查 params 而非字面量）
         assert compiled.params["coa_md"] is None
-        assert compiled.params["coa_generated_at"] is None
+        assert compiled.params["coa_structured_json"] is None
+        assert compiled.params["report_md"] is None
         assert compiled.params["headline"] == "顶替卡"  # 业务字段来自新卡

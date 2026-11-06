@@ -7,15 +7,16 @@ import logging
 import time
 from typing import Optional
 
-from app.agent.subagent.maritime.graph import maritime_app
 from app.agent.subagent.maritime.exceptions import (
     MaritimeError,
     MaritimeNoDataError,
     MaritimeTimeoutError,
     wrap_unknown,
 )
+from app.agent.subagent.maritime.graph import get_maritime_app
 from app.agent.tracks.window import track_registry
 from app.core.config import settings
+from app.core.time import now_bj_aware
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +31,7 @@ async def ainvoke_maritime() -> dict:
           "card": dict | None,              # 每轮必推（智能体失败也有模板降级卡）
           "analysis_md": str | None,        # 海防智能体分析 markdown（降级为模板版）
           "elapsed": float,
+          "thread_id": str,                 # 本轮 checkpointer thread（调试回看 state 用）
         }
     抛出：MaritimeNoDataError（窗口无目标）/ MaritimeTimeoutError / MaritimeUnknownError
     """
@@ -38,9 +40,14 @@ async def ainvoke_maritime() -> dict:
         raise MaritimeNoDataError(f"时间窗 {settings.tracks_window_sec}s 内无任何目标航迹")
 
     started = time.monotonic()
+    # 每轮唯一 thread_id（毫秒防同秒冲突）：图带 checkpointer 时可事后回看
+    # 该轮完整 state（调试用）；无 checkpointer 时 config 无害。
+    # 绝对禁止固定 thread——会从上次 checkpoint 恢复叠加旧 state
+    # （merge_dicts reducer 累积旧目标）。
+    thread_id = "maritime-graph-" + now_bj_aware().strftime("%Y%m%d-%H%M%S-%f")[:-3]
     try:
         final = await asyncio.wait_for(
-            maritime_app.ainvoke(
+            (await get_maritime_app()).ainvoke(
                 {
                     "targets": [],
                     "intent_results": {},
@@ -52,7 +59,8 @@ async def ainvoke_maritime() -> dict:
                     "agent_result": None,
                     "analysis_md": None,
                     "card": None,
-                }
+                },
+                config={"configurable": {"thread_id": thread_id}},
             ),
             timeout=settings.maritime_graph_timeout_sec,
         )
@@ -78,4 +86,5 @@ async def ainvoke_maritime() -> dict:
         "card": final.get("card"),
         "analysis_md": final.get("analysis_md"),
         "elapsed": elapsed,
+        "thread_id": thread_id,
     }

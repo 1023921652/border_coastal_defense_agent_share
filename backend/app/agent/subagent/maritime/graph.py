@@ -14,12 +14,17 @@ START → prepare → [Send×N] intent → join → [Send×N] threat → assembl
   （其余目标照常出矩阵，卡片标注「研判降级」）；Semaphore 限流防打爆 operator
 - 想定（Scenario）由 backend 定义（tracks/scenario.py），operator 纯无状态
 - assemble（态势生成）：构建研判矩阵 + assess-situation 算子 + 卡片 targets
-- analyze_node（定级 + 海防智能体）：classify_priority 把态势综合算子
-  global_threat_level 确定性映射 **P0/P1/P2**（智能体外部，LLM 不参与分级）；
-  海防智能体（LLM）只产 AI 研判文案（每轮必推；失败 → ai_assess=None
-  前端不打 AI 标签，card 必推）→ 装配卡片 → publish → 回写主控记忆
-- 图不配 checkpointer：每轮全量解算，无会话语义（海防智能体自带独立
-  checkpointer，thread=maritime-auto，嵌套 ainvoke 互不干扰）
+- analyze_node（定级 + 海防智能体）：classify_priority 把态势综合
+  算子 global_threat_level 确定性映射 **P0/P1/P2**（智能体外部，LLM 不参与
+  分级）；海防智能体（LLM）凭 checkpoint 对话记忆（maritime-auto thread
+  历史消息中的历轮矩阵与研判结论）与当轮态势对比产出四段研判文案
+  （每轮必推；失败 → ai_assess=None 前端不打 AI 标签，card 必推）
+  → 装配卡片 → publish → 回写主控记忆
+- 图配 Redis checkpointer（namespace checkpoints:subagent:maritime-graph，
+  **每轮唯一 thread_id** 快照）：仅调试回看 state 用——无会话语义，每轮仍
+  空 state 全量解算（同 thread 会叠加旧 state，merge_dicts reducer 累积旧
+  目标，绝对禁止复用）；saver 获取失败/禁用 → 无 checkpointer 照常跑
+  （海防智能体自带独立 checkpointer，thread=maritime-auto，嵌套互不干扰）
 """
 
 from __future__ import annotations
@@ -30,6 +35,7 @@ import logging
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Send
 
+from app.agent.checkpointer import get_subagent_checkpointer
 from app.agent.subagent.maritime.agent import ainvoke_maritime_agent
 from app.agent.subagent.maritime.assembly import (
     assemble_and_publish,
@@ -171,16 +177,20 @@ async def analyze_node(state: MaritimeState) -> dict:
 
     定级在智能体外部：classify_priority 把态势综合算子 global_threat_level
     直映射 P0/P1/P2，先于且独立于 LLM——LLM 失败/抖动不影响分级。
-    智能体产 headline 与 synthesis_text；失败 → agent_result=None →
-    headline 模板降级 + ai_assess=None（前端不打 AI 标签），card 必推；
-    回写失败仅 WARN。
+    智能体凭 checkpoint 对话记忆（maritime-auto thread 历轮矩阵与研判
+    结论）与当轮态势对比产出四段研判文案（【研判】恒出，【变化】【前兆】
+    【稳定】有记忆依据才写；记忆中无历史时只出【研判】段自然降级）。
+    失败 → agent_result=None → headline 模板降级 + ai_assess=None（前端
+    不打 AI 标签），card 必推；回写失败仅 WARN。
     """
     matrix = state.get("matrix") or {}
     synthesis = state.get("synthesis") or {}
 
     # 定级先于且独立于 LLM（确定性：global_threat_level 直映射）
     priority = classify_priority(synthesis.get("global_threat_level"))
+
     agent_result = await ainvoke_maritime_agent(matrix, synthesis)
+
     card, analysis_md = await assemble_and_publish(
         matrix=matrix,
         card_targets=state.get("card_targets") or [],
@@ -200,7 +210,7 @@ async def analyze_node(state: MaritimeState) -> dict:
 # ============ 图构建 ============
 
 
-def build_maritime_graph():
+def build_maritime_graph(checkpointer=None):
     g = StateGraph(MaritimeState)
     g.add_node("prepare", prepare_node)
     g.add_node("intent", intent_node)
@@ -216,8 +226,33 @@ def build_maritime_graph():
     g.add_edge("threat", "assemble")
     g.add_edge("assemble", "analyze_node")
     g.add_edge("analyze_node", END)
-    return g.compile()
+    return g.compile(checkpointer=checkpointer)
 
 
-# 模块级编译单例（图不可变，编译一次）
-maritime_app = build_maritime_graph()
+# ============ 图实例（懒构建 + 调试用 Redis checkpointer） ============
+
+_graph_instance = None
+
+
+async def get_maritime_app():
+    """图实例懒构建：带 Redis checkpointer（调试回看每轮 state）。
+
+    - saver 获取成功 → 编译带 checkpointer 的图并缓存单例
+    - saver None（Redis 故障 / subagent_checkpointer_enabled=False）→
+      返回无 checkpointer 的图**不缓存**——Redis 恢复后下一轮自动带上
+    每轮 ainvoke 由调用方（service）传唯一 thread_id（见模块 docstring）。
+    """
+    global _graph_instance
+    if _graph_instance is not None:
+        return _graph_instance
+    saver = await get_subagent_checkpointer("maritime-graph")
+    app = build_maritime_graph(checkpointer=saver)
+    if saver is not None:
+        _graph_instance = app
+    return app
+
+
+def reset_maritime_graph() -> None:
+    """清空图实例缓存（pytest 隔离用；conftest 清 saver 缓存后须同步清）。"""
+    global _graph_instance
+    _graph_instance = None

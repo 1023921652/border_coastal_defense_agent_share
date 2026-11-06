@@ -1,10 +1,11 @@
 <script lang="ts" setup>
 import type { SimulationApi } from '#/api';
 
-import { ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 
 import {
   ElButton,
+  ElMessage,
   ElMessageBox,
   ElSplitter,
   ElSplitterPanel,
@@ -35,11 +36,27 @@ const coaDialogOpen = ref(false);
 /** 方案编辑「任务生成」提交中（与 submitting 互斥的独立锁） */
 const overrideSubmitting = ref(false);
 
+/** 方案编辑「下发任务」提交中（按钮 loading 双锁之一） */
+const dispatchSubmitting = ref(false);
+
+/** 下发成功后的短暂展示态（按钮置「已下发」，定时复位；无后端下发接口，
+ * 刷新重置属本期预期） */
+const coaDispatched = ref(false);
+
 /** 任务简报模态框：简报回流（reportArrivedSid）自动弹、footer「查看简报」手动开 */
 const reportDialogOpen = ref(false);
 
 /** 简报评审提交中 */
 const reviewSubmitting = ref(false);
+
+/** 评审对象（实际下发方案）：内存 coaBySid 按 currentReport 的 sid 取
+ * override ?? structured；miss（刷新页面）时 ReportDialog 内部 GET 兜底 */
+const reportPlan = computed(() => {
+  const sid = feed.currentReport.value?.situation_id;
+  if (!sid) return null;
+  const frame = feed.coaBySid[sid];
+  return frame?.override ?? frame?.structured ?? null;
+});
 
 watch(feed.coaArrivedSid, (sid) => {
   if (!sid) return;
@@ -103,6 +120,28 @@ async function onSubmitCoaOverride(override: SimulationApi.CoaStructuredPlan) {
   }
 }
 
+/** 方案编辑「下发任务」：本期无人协同平台任务接口不实现——若有未保存
+ * 修改先 PUT override 定稿（复用回写链），成功即提示已下发 */
+async function onDispatchCoa(
+  plan: SimulationApi.CoaStructuredPlan,
+  dirty: boolean,
+) {
+  if (!feed.currentCoa.value) return;
+  dispatchSubmitting.value = true;
+  try {
+    if (dirty) await feed.submitCoaOverride(plan);
+    ElMessage.success('结构化处置指令已下发');
+    coaDispatched.value = true;
+    setTimeout(() => {
+      coaDispatched.value = false;
+    }, 2500);
+  } catch {
+    // 全局响应拦截器弹错；不提示已下发（可重试）
+  } finally {
+    dispatchSubmitting.value = false;
+  }
+}
+
 /** footer「任务终结」：以当前显示卡 sid 通知任务执行完成（简报帧回流自动弹框） */
 async function onCompleteTaskFromPanel() {
   const card = feed.displayCard.value;
@@ -114,7 +153,7 @@ async function onCompleteTaskFromPanel() {
   }
 }
 
-/** 简报模态框「提交评审」：打分+纠错标注回传（落 expert_review 列）；成功关框 */
+/** 简报模态框「提交评审」：逐目标合理性 + 调整意见回传（落 expert_review 列）；成功关框 */
 async function onSubmitReview(params: SimulationApi.ReportReviewParams) {
   const sid = feed.currentReport.value?.situation_id;
   if (!sid) return;
@@ -217,8 +256,11 @@ async function onSubmitReview(params: SimulationApi.ReportReviewParams) {
     <CoaDialog
       v-model:open="coaDialogOpen"
       :coa="feed.currentCoa.value"
+      :dispatched="coaDispatched"
+      :dispatching="dispatchSubmitting"
       :generating="feed.currentCoaGenerating.value"
       :submitting="overrideSubmitting"
+      @dispatch="onDispatchCoa"
       @submit="onSubmitCoaOverride"
     />
 
@@ -231,6 +273,7 @@ async function onSubmitReview(params: SimulationApi.ReportReviewParams) {
 
     <ReportDialog
       v-model:open="reportDialogOpen"
+      :plan="reportPlan"
       :report="feed.currentReport.value"
       :submitting="reviewSubmitting"
       @submit="onSubmitReview"
