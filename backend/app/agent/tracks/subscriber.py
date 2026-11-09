@@ -40,6 +40,10 @@ async def _handle_message(data) -> None:
 
     UpstreamEventStream 嵌套校验（targets 逐点），任一点坏整包丢弃——
     保持既有粒度：半包入队会造成时间窗点列残缺。
+
+    友方目标（iff=friendly）不参与研判链（意图/威胁/态势/方案），
+    入窗前整点丢弃——上游契约仍接受 friendly（producer 无需改造），
+    仅态势记忆不收。
     """
     if isinstance(data, bytes):
         # errors="replace" 的作用是：当字节序列无法按 UTF-8 正常解码时，不抛异常，而是用替换字符 �（U+FFFD）代替那些非法字节。
@@ -50,7 +54,13 @@ async def _handle_message(data) -> None:
         logger.warning("[tracks-subscriber] 坏包丢弃：%r", str(data)[:200])
         return
 
-    await track_registry.append_batch(stream.targets)
+    # 友方目标入窗前整点丢弃（1Hz 持续含友方，丢弃数打 DEBUG 防 INFO 刷屏）
+    targets = [t for t in stream.targets if t.iff != "friendly"]
+    dropped = len(stream.targets) - len(targets)
+    if dropped:
+        logger.debug("[tracks-subscriber] 丢弃 %d 个友方目标（不参与研判链）", dropped)
+
+    await track_registry.append_batch(targets)
 
     # 刷新近端推送时间戳：供 activator 第③闸近端活跃判定（入队成功才刷，
     # 坏包丢弃路径不触发；passive 进程也刷——升级 active 时本地 ts 是真实值。

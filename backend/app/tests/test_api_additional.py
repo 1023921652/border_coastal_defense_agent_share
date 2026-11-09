@@ -401,7 +401,7 @@ class TestDevAndMeta:
 # =====================================================
 class TestChatModelsAndValidation:
     def _install_mock_agent(self):
-        from app.api.v1.chat import get_agent, get_llm
+        from app.api.v1.chat import get_agent, get_llm_no_thinking
         from app.auth.deps import AuthContext, get_current_user
         from app.main import app
         from langchain_core.messages import AIMessage
@@ -418,7 +418,7 @@ class TestChatModelsAndValidation:
 
         a, l = _MockAgent(), _MockLLM()
         app.dependency_overrides[get_agent] = lambda: a
-        app.dependency_overrides[get_llm] = lambda: l
+        app.dependency_overrides[get_llm_no_thinking] = lambda: l
         # chat_completions 入口要求 CurrentUser（防御 tenant 隔离），override 成 mock ctx
         app.dependency_overrides[get_current_user] = lambda: AuthContext(
             user_id=1, tenant_id=1, roles=["owner"], scopes=["*"],
@@ -447,7 +447,7 @@ class TestChatModelsAndValidation:
         """
         from fastapi.testclient import TestClient
         from app.main import app
-        from app.api.v1.chat import get_agent, get_llm
+        from app.api.v1.chat import get_agent, get_llm_no_thinking
         from app.auth.deps import get_current_user, AuthContext
 
         def _mock_ctx() -> AuthContext:
@@ -458,7 +458,7 @@ class TestChatModelsAndValidation:
 
         app.dependency_overrides[get_current_user] = _mock_ctx
         app.dependency_overrides[get_agent] = lambda: type("A", (), {"ainvoke": None})()
-        app.dependency_overrides[get_llm] = lambda: None
+        app.dependency_overrides[get_llm_no_thinking] = lambda: None
         try:
             with TestClient(app) as c:
                 r = c.post(
@@ -480,7 +480,7 @@ class TestChatModelsAndValidation:
         """JSON body 不含 messages 字段 → 422（Pydantic 校验）。"""
         from fastapi.testclient import TestClient
         from app.main import app
-        from app.api.v1.chat import get_agent, get_llm
+        from app.api.v1.chat import get_agent, get_llm_no_thinking
         from app.auth.deps import get_current_user, AuthContext
 
         def _mock_ctx() -> AuthContext:
@@ -491,7 +491,7 @@ class TestChatModelsAndValidation:
 
         app.dependency_overrides[get_current_user] = _mock_ctx
         app.dependency_overrides[get_agent] = lambda: type("A", (), {"ainvoke": None})()
-        app.dependency_overrides[get_llm] = lambda: None
+        app.dependency_overrides[get_llm_no_thinking] = lambda: None
         try:
             with TestClient(app) as c:
                 r = c.post(

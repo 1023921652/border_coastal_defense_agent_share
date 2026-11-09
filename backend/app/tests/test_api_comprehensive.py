@@ -551,7 +551,7 @@ class TestChatEndpoints:
     """Chat 端到端测试。覆盖认证 + 拦截 + thread_id。"""
 
     def _install_mocks(self):
-        from app.api.v1.chat import get_agent, get_llm
+        from app.api.v1.chat import get_agent, get_llm_no_thinking
         from app.auth.deps import AuthContext, get_current_user
         from app.main import app
         from langchain_core.messages import AIMessage
@@ -568,7 +568,7 @@ class TestChatEndpoints:
 
         a, l = _MockAgent(), _MockLLM()
         app.dependency_overrides[get_agent] = lambda: a
-        app.dependency_overrides[get_llm] = lambda: l
+        app.dependency_overrides[get_llm_no_thinking] = lambda: l
         app.dependency_overrides[get_current_user] = lambda: AuthContext(
             user_id=1, tenant_id=1, roles=["owner"], scopes=["*"],
             jti="test-jti", exp=9999999999,
@@ -684,7 +684,7 @@ class TestChatDefenseTenant:
 
     async def test_chat_passes_tenant_ctx_to_agent_config(self, client: AsyncClient):
         """mock agent 接到的 config['configurable'] 应含 tenant_id / user_id / scopes。"""
-        from app.api.v1.chat import get_agent, get_llm
+        from app.api.v1.chat import get_agent, get_llm_no_thinking
         from app.auth.deps import AuthContext, get_current_user
         from app.main import app
         from langchain_core.messages import AIMessage
@@ -703,7 +703,7 @@ class TestChatDefenseTenant:
             pass
 
         app.dependency_overrides[get_agent] = lambda: _CaptureAgent()
-        app.dependency_overrides[get_llm] = lambda: _MockLLM()
+        app.dependency_overrides[get_llm_no_thinking] = lambda: _MockLLM()
         app.dependency_overrides[get_current_user] = lambda: AuthContext(
             user_id=42, tenant_id=7, roles=["owner"], scopes=["usage:enterprise"],
             jti="jti", exp=9999999999,
@@ -723,7 +723,7 @@ class TestChatDefenseTenant:
 
     async def test_chat_tenant_ctx_set_during_invoke(self, client: AsyncClient):
         """agent.ainvoke 执行期间 contextvar 应有 tenant_id；invoke 后被 reset。"""
-        from app.api.v1.chat import get_agent, get_llm
+        from app.api.v1.chat import get_agent, get_llm_no_thinking
         from app.auth.deps import AuthContext, get_current_user
         from app.core.context import tenant_id_ctx_var
         from app.main import app
@@ -744,7 +744,7 @@ class TestChatDefenseTenant:
 
         before = tenant_id_ctx_var.get()
         app.dependency_overrides[get_agent] = lambda: _SpyAgent()
-        app.dependency_overrides[get_llm] = lambda: _MockLLM()
+        app.dependency_overrides[get_llm_no_thinking] = lambda: _MockLLM()
         app.dependency_overrides[get_current_user] = lambda: AuthContext(
             user_id=99, tenant_id=99, roles=["owner"], scopes=["*"],
             jti="j", exp=9999999999,

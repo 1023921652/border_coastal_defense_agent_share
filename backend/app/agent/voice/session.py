@@ -49,7 +49,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable, Optional
 
-from app.agent.llm import get_llm
+from app.agent.llm import get_llm_no_thinking
 from app.agent.voice.asr import AsrStream
 from app.agent.voice.exceptions import AsrError, StateError
 from app.agent.voice.tts import TtsStream
@@ -421,7 +421,7 @@ class VoiceSession:
             # thread_id 与前端打字链路一致（= user_id）：语音消息自动进同一
             # 会话历史（stream_chat 内部 _deferred_persist 落库，可回放）
             thread_id = str(self.ctx.user_id)
-            async for raw in stream_chat(self.agent, get_llm(), req, thread_id, self.ctx):
+            async for raw in stream_chat(self.agent, get_llm_no_thinking(), req, thread_id, self.ctx):
                 for payload in self._parse_sse(raw):
                     if payload is None:
                         continue

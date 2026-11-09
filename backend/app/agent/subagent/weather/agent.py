@@ -14,7 +14,7 @@ import logging
 from langchain.agents import create_agent
 
 from app.agent.checkpointer import get_subagent_checkpointer
-from app.agent.llm import get_llm
+from app.agent.llm import get_llm_no_thinking
 from app.agent.middleware import (
     ModelCallLimitMiddleware,
     ModelRetryMiddleware,
@@ -43,7 +43,7 @@ async def get_weather_agent():
         try:
             checkpointer = await get_subagent_checkpointer("weather")
             _weather_agent = create_agent(
-                model=get_llm(),
+                model=get_llm_no_thinking(),
                 tools=list(WEATHER_TOOLS),
                 # ToolErrorMiddleware 第一位（first=outermost）：内层工具异常降级不打断；
                 # ModelCallLimit before_model 链首位超限优先；ModelRetry 最后=洋葱最内层

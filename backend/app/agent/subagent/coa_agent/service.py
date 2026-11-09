@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 
 from app.agent.subagent.coa_agent.agent import invoke_coa_agent
 from app.agent.subagent.coa_agent.exceptions import CoaAgentError
@@ -166,11 +167,16 @@ async def generate_and_dispatch(
 
 
 async def _generate(situation_id: str, suggestion: str, constraints: str) -> str:
+    # monotonic 起点：单调时钟不受系统时钟跳变（activator._last_push_ts 同范式）
+    t0 = time.monotonic()
     # 1. 查态势记录（不存在/DB 故障统一走 error 帧）
     try:
         card = await get_card_by_uuid(situation_id)
     except Exception as e:  # noqa: BLE001 —— 核心永不抛
-        logger.exception("[coa] 态势记录查询失败 sid=%s", situation_id)
+        logger.exception(
+            "[coa] 态势记录查询失败 sid=%s elapsed=%.2fs",
+            situation_id, time.monotonic() - t0,
+        )
         await _try_publish_error(situation_id, "态势记录查询失败，请稍后重试")
         return f"⚠️ 态势 {situation_id} 记录查询失败（{type(e).__name__}）"
     if card is None:
@@ -185,7 +191,10 @@ async def _generate(situation_id: str, suggestion: str, constraints: str) -> str
             _knowledge_md(await aget_knowledge()),
         )
     except CoaAgentError as e:
-        logger.warning("[coa] 方案生成失败 sid=%s: %s", situation_id, e.detail)
+        logger.warning(
+            "[coa] 方案生成失败 sid=%s elapsed=%.2fs: %s",
+            situation_id, time.monotonic() - t0, e.detail,
+        )
         await _try_publish_error(situation_id, "处置方案生成失败，请稍后重试或联系运维")
         return f"⚠️ 态势 {situation_id} 方案生成失败（{e.detail or e.user_msg}）"
 
@@ -217,12 +226,16 @@ async def _generate(situation_id: str, suggestion: str, constraints: str) -> str
         "source": "generate",
     }
     if not await _publish(envelope):
-        logger.warning("[coa] 方案帧推送失败（方案内容仍返回调用方）sid=%s", situation_id)
+        logger.warning(
+            "[coa] 方案帧推送失败（方案内容仍返回调用方）sid=%s elapsed=%.2fs",
+            situation_id, time.monotonic() - t0,
+        )
 
     logger.info(
-        "[coa] 处置指令已生成下发 sid=%s targets=%d override=%s",
+        "[coa] 处置指令已生成下发 sid=%s targets=%d override=%s elapsed=%.2fs",
         situation_id, len(structured.get("targets") or []),
         bool(record and record.get("coa_override_json")),
+        time.monotonic() - t0,
     )
     return summarize_structured_plan(structured)
 

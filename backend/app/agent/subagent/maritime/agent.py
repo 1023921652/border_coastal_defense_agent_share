@@ -35,7 +35,7 @@ from langchain_core.messages import HumanMessage, RemoveMessage
 from pydantic import BaseModel, Field, ValidationError
 
 from app.agent.checkpointer import get_subagent_checkpointer
-from app.agent.llm import get_llm
+from app.agent.llm import get_llm_no_thinking
 from app.agent.middleware import (
     ModelCallLimitMiddleware,
     ModelRetryMiddleware,
@@ -132,17 +132,6 @@ _consult_agent = None
 _build_lock = asyncio.Lock()
 
 
-def _analysis_model():
-    """分析实例模型：token_plan deepseek-v4 系是 reasoning 模型，研判卡
-    80 字综合文案不需要长思考——禁 thinking 后单次调用实测 13.7s→1.5s。
-    仅绑定在分析实例上（全局 LLM 单例不动：主控 thinking 流式协议依赖）。
-    其他 provider（dashscope/deepseek 官方）无此参数语义，原样返回。"""
-    llm = get_llm()
-    if settings.llm_provider == "token_plan":
-        return llm.bind(extra_body={"enable_thinking": False})
-    return llm
-
-
 async def _build_maritime_agent(
     system_prompt: str, name: str, tools=(), model=None
 ):
@@ -150,7 +139,7 @@ async def _build_maritime_agent(
     system_prompt 各自静态绑定、互不污染。"""
     checkpointer = await get_subagent_checkpointer("maritime")
     agent = create_agent(
-        model=model or get_llm(),
+        model=model or get_llm_no_thinking(),
         tools=list(tools),  # 分析实例保持确定性快路径；咨询实例挂最新态势工具
         middleware=[
             ToolErrorMiddleware(),
@@ -183,7 +172,7 @@ async def get_maritime_analysis_agent():
         try:
             _analysis_agent = await _build_maritime_agent(
                 MARITIME_ANALYSIS_SYSTEM_PROMPT, "maritime_agent",
-                model=_analysis_model(),
+                model=get_llm_no_thinking(),
             )
         except Exception:
             logger.exception("[maritime-agent] 分析实例构建失败（本轮降级，下次重建）")

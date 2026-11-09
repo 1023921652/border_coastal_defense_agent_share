@@ -1,6 +1,6 @@
 """对 /v1/chat/completions 的非流式/流式/OpenWebUI task 分流做 mock 测试。
 
-通过 app.dependency_overrides 同时替换 get_agent 与 get_llm，
+通过 app.dependency_overrides 同时替换 get_agent 与 get_llm_no_thinking，
 完全隔离 Redis 和 DeepSeek API。
 """
 import json
@@ -9,7 +9,7 @@ import logging
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 
-from app.api.v1.chat import get_agent, get_llm
+from app.api.v1.chat import get_agent, get_llm_no_thinking
 from app.auth.deps import AuthContext, get_current_user
 from app.main import app
 
@@ -87,11 +87,11 @@ def _mock_auth_ctx() -> AuthContext:
 
 
 def _install_mocks(agent: MockAgent | None = None, llm: MockLLM | None = None):
-    """同时 override get_agent / get_llm / get_current_user，返回传入实例（便于断言）。"""
+    """同时 override get_agent / get_llm_no_thinking / get_current_user，返回传入实例（便于断言）。"""
     a = agent or MockAgent()
     l = llm or MockLLM()
     app.dependency_overrides[get_agent] = lambda: a
-    app.dependency_overrides[get_llm] = lambda: l
+    app.dependency_overrides[get_llm_no_thinking] = lambda: l
     app.dependency_overrides[get_current_user] = _mock_auth_ctx
     return a, l
 

@@ -462,7 +462,7 @@ GET /api/v1/c2/knowledge HTTP/1.1
 | targets[].target_id | String | 是 | "T-17" | 目标唯一标识（1~64 字符） |
 | targets[].name | String | 是 | "不明武装快艇" | 目标名称/型号（1~128 字符） |
 | targets[].type | String | 是 | "fast_boat" | 目标类型代码（1~64 字符，方案生成装备适配匹配键） |
-| targets[].iff | String | 否 | "hostile" | 敌我识别：friendly / hostile / unknown（默认 unknown） |
+| targets[].iff | String | 否 | "hostile" | 敌我识别：friendly / hostile / unknown（默认 unknown）。friendly 目标按契约正常接收，但订阅端入窗前整点丢弃（不参与意图/威胁/态势研判等后续流程），推送方无需过滤 |
 | targets[].rcs | Number | 是 | 5.5 | 雷达散射截面积 m²（>0） |
 | targets[].position | Object | 是 | {"x":12.4,"y":8.1,"lon":121.76,"lat":31.27,"alt":80} | 位置：x/y 局部笛卡尔 km（指挥所为原点、x 东 y 北）；lon/lat 经纬度（±180/±90）；alt 高度 m（水面 0、空中正、潜艇负，默认 0） |
 | targets[].motion | Object | 是 | {"speed":18.5,"heading":225} | 运动：speed 对地航速 m/s（≥0）；heading 对地航向 0~360°（北 0° 顺时针） |

@@ -4,8 +4,9 @@
 拼接在 chunk 文本后面再做 embedding，提升语义召回精度。
 
 与 Anthropic 原版的差异：
-- 不使用 anthropic SDK，改走 app.agent.llm.get_llm()（默认 DeepSeek），
-  与项目其他 LLM 调用统一管理、共用 .env 配置。
+- 不使用 anthropic SDK，改走 app.agent.llm.get_llm_no_thinking()（默认
+  DeepSeek，token_plan 下禁 thinking 提速），与项目其他 LLM 调用统一管理、
+  共用 .env 配置。
 - 不显式传 prompt caching 参数；DeepSeek 服务端对相同前缀自动隐式缓存，
   doc_text 放在 prompt 开头仍能受益。
 - LLM 异常时返回空串降级，避免单 chunk 失败阻塞整批 ingest。
@@ -16,7 +17,7 @@ import logging
 
 from langchain_core.messages import HumanMessage
 
-from app.agent.llm import get_llm
+from app.agent.llm import get_llm_no_thinking
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +52,7 @@ def situate_context(doc_text: str, chunk_text: str) -> str:
             + "\n"
             + _CHUNK_TMPL.format(chunk_content=chunk_text)
         )
-        resp = get_llm().invoke([HumanMessage(content=prompt)])
+        resp = get_llm_no_thinking().invoke([HumanMessage(content=prompt)])
         context = (getattr(resp, "content", "") or "").strip()
         logger.debug(
             "situate_context ok chunk_len=%d context_len=%d",

@@ -21,7 +21,7 @@ from app.chat.schemas import (
     ModelObject,
 )
 from app.chat.service import content_to_text, nonstream_chat, stream_chat
-from app.agent.llm import get_llm
+from app.agent.llm import get_llm_no_thinking
 from app.core.config import settings
 
 router = APIRouter(tags=["openai"])
@@ -138,7 +138,7 @@ async def chat_completions(
     req: ChatCompletionRequest,
     ctx: CurrentUser,
     agent=Depends(get_agent),
-    llm=Depends(get_llm),
+    llm=Depends(get_llm_no_thinking),
 ):
     """OpenAI 兼容的 chat completions 入口。
 

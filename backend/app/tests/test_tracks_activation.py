@@ -217,6 +217,39 @@ class TestSubscriber:
         # 入队成功 → 刷新近端推送时间戳（activator 闸③依据）
         assert act_mod._last_push_ts > 0.0
 
+    @staticmethod
+    def _payload(entries: list[tuple[str, str]]) -> str:
+        """构造一批 (target_id, iff) 增量点的合法 JSON 包（ts 取当前时刻，
+        写死历史时间跨天会被 TTL 窗口清掉——踩过的坑）。"""
+        import json as _json
+        import time as _time
+
+        now = int(_time.time())
+        targets = [
+            UpstreamTargetIncrement(
+                target_id=tid, timestamp=now, name="测试目标", type="fishing",
+                iff=iff, rcs=0.8,
+                position={"x": 1.0, "y": 2.0, "lon": 121.63, "lat": 31.21, "alt": 0.0},
+                motion={"speed": 5.14, "heading": 90.0}, domain="vessel",
+            ).model_dump()
+            for tid, iff in entries
+        ]
+        return _json.dumps({"batch_timestamp": now, "targets": targets})
+
+    async def test_friendly_targets_filtered(self):
+        # 友方目标入窗前整点丢弃：混合批只留非 friendly，窗口不残留友方点
+        await sub_mod._handle_message(
+            self._payload([("T-1", "friendly"), ("T-2", "hostile"), ("T-3", "unknown")])
+        )
+        assert await track_registry.target_ids() == ["T-2", "T-3"]
+
+    async def test_friendly_only_batch_skips_enqueue_but_refreshes_activity(self):
+        # 纯友方批：不入窗（append_batch 空列表安全），但活跃闸照刷——
+        # producer 活着就是闸③依据，过滤不改变近端活跃语义
+        await sub_mod._handle_message(self._payload([("T-1", "friendly")]))
+        assert await track_registry.target_ids() == []
+        assert act_mod._last_push_ts > 0.0
+
 
 # ============ worker 锁维护（activator）：active 续期/降级 / passive 接管 ============
 

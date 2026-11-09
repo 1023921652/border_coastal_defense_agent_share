@@ -71,3 +71,24 @@ def get_llm():
     通过 Depends 注入便于测试替换；task 请求不走 agent、不写 checkpoint。
     """
     return get_default_llm()
+
+
+def get_llm_no_thinking():
+    """禁 thinking 的 LLM 变体——业务调用点默认用它（子代理/RAG 工具/
+    偏好总结/task 直连；主控 get_llm() 保留 thinking 流式展示）。
+
+    token_plan deepseek-v4 系是 reasoning 模型，短结构化输出不需要长思考，
+    禁 thinking 后单次调用实测 13.7s→1.5s。bind 产生新 Runnable 不改基础
+    单例。其他 provider（dashscope/deepseek 官方）无此参数语义，原样返回。
+    bind 失败仅 WARN 回退基础单例：禁思考是提速优化而非正确性依赖，
+    构建链炸掉（maritime 降级无 AI 文案 / coa ⚠️）代价更高。
+    """
+    provider = settings.llm_provider.strip().lower()
+    llm = get_llm()
+    if provider != "token_plan":
+        return llm
+    try:
+        return llm.bind(extra_body={"enable_thinking": False})
+    except Exception:
+        logger.warning("[llm] 禁 thinking bind 失败，回退基础单例（慢但可用）", exc_info=True)
+        return llm

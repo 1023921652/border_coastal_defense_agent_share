@@ -240,6 +240,25 @@ class TestSingleton:
         # 无冒号铁律（chat history 文件名兼容）
         assert ":" not in agent_mod.COA_AGENT_THREAD_ID
 
+    async def test_build_uses_no_thinking_model(self, monkeypatch):
+        """接线守护：create_agent 的 model 必须来自 get_llm_no_thinking
+        （token_plan 禁 thinking 提速；防回潮到带思考的 get_llm）。"""
+
+        async def fake_checkpointer(_name):
+            return None
+
+        captured = {}
+
+        def fake_create_agent(*, model, **kwargs):
+            captured["model"] = model
+            return FakeAgent()
+
+        monkeypatch.setattr(agent_mod, "get_subagent_checkpointer", fake_checkpointer)
+        monkeypatch.setattr(agent_mod, "get_llm_no_thinking", lambda: "NO_THINKING_SENTINEL")
+        monkeypatch.setattr(agent_mod, "create_agent", fake_create_agent)
+        await agent_mod._build_coa_agent()
+        assert captured["model"] == "NO_THINKING_SENTINEL"
+
 
 # ============ 结构化输出解析链（剥围栏→loads→正则提块→validate） ============
 

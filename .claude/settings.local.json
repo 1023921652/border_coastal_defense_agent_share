@@ -255,7 +255,14 @@
       "Bash(PYTHONUTF8=1 uv run pytest app/tests/test_maritime.py -v)",
       "Bash(PYTHONUTF8=1 uv run pytest app/tests/test_maritime_history.py app/tests/test_maritime_agent.py app/tests/test_maritime.py app/tests/test_maritime_supervisor_bridge.py -v)",
       "Bash(PYTHONUTF8=1 uv run pytest app/tests/test_maritime_agent.py app/tests/test_maritime.py app/tests/test_maritime_supervisor_bridge.py -v)",
-      "Bash(PYTHONUTF8=1 uv run pytest app/tests/test_maritime_agent.py app/tests/test_maritime.py app/tests/test_maritime_supervisor_bridge.py -q)"
+      "Bash(PYTHONUTF8=1 uv run pytest app/tests/test_maritime_agent.py app/tests/test_maritime.py app/tests/test_maritime_supervisor_bridge.py -q)",
+      "Bash(PYTHONUTF8=1 uv run pytest app/tests/test_tracks_activation.py app/tests/test_tracks.py -q)",
+      "Bash(PYTHONUTF8=1 uv run pytest app/tests/test_simulation_knowledge.py app/tests/test_coa_agent.py -q)",
+      "Bash(PYTHONUTF8=1 uv run pytest app/tests/test_llm_providers.py -q)",
+      "Bash(PYTHONUTF8=1 uv run pytest \"app/tests/test_llm_providers.py::test_token_plan_build_params\" -q --tb=short)",
+      "Bash(PYTHONUTF8=1 uv run pytest app/tests/test_coa_agent.py app/tests/test_llm_providers.py -q)",
+      "Bash(PYTHONUTF8=1 uv run pytest app/tests/test_maritime_agent.py app/tests/test_voice_session.py app/tests/test_chat_completions.py app/tests/test_api_comprehensive.py app/tests/test_api_additional.py app/tests/test_user_preferences.py -q)",
+      "Bash(PYTHONUTF8=1 uv run pytest app/tests/test_coa_agent.py -q)"
     ]
   }
 }

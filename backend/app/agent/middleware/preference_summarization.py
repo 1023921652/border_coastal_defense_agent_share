@@ -314,6 +314,6 @@ class PreferenceSummarizationMiddleware(AgentMiddleware):
 
     @staticmethod
     def _default_llm():
-        from app.agent.llm import get_llm
+        from app.agent.llm import get_llm_no_thinking
 
-        return get_llm()
+        return get_llm_no_thinking()

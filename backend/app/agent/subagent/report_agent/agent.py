@@ -4,6 +4,7 @@
 - **无 checkpointer**：每份简报的完整上下文（执行日志 + 处置指令）已随
   调用注入单条 HumanMessage，无跨次记忆诉求，不占 checkpoint 存储
 - **无工具**：纯文书生成，无算子/知识库调用（材料由 service 层备齐）
+- 模型禁 thinking（get_llm_no_thinking）：token_plan 下提速，缓解 120s 超时压力
 - 输出纯 markdown 文本（无结构化 JSON 契约——指挥端直读渲染）
 - 降级铁律：ainvoke_report_agent 失败（构建/LLM/超时/空输出）抛
   ReportAgentError，由 service 层转 error 帧（generate_and_dispatch 永不抛）
@@ -17,7 +18,7 @@ import logging
 from langchain.agents import create_agent
 from langchain_core.messages import HumanMessage
 
-from app.agent.llm import get_llm
+from app.agent.llm import get_llm_no_thinking
 from app.agent.middleware import (
     ModelCallLimitMiddleware,
     ModelRetryMiddleware,
@@ -40,7 +41,7 @@ _build_lock = asyncio.Lock()
 
 async def _build_report_agent():
     agent = create_agent(
-        model=get_llm(),
+        model=get_llm_no_thinking(),
         tools=[],
         middleware=[
             ToolErrorMiddleware(),

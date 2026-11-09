@@ -3,6 +3,7 @@
 - thread=coa-auto（无冒号铁律）+ checkpointer namespace "coa_agent"：
   历次处置方案沉淀在同一 thread，同类目标处置沿革可参考（参谋席记忆）
 - 工具：generate_coa（确定性方案算子，返回结构化底稿 JSON，必调）
+- 模型禁 thinking（get_llm_no_thinking）：结构化指令输出无需长思考，token_plan 下提速
 - 调用期动态数据（战术库 + 知识库）经 user 消息注入（system_prompt 静态，
   单例懒加载不重建；效果等同系统提示词注入）
 - 输出解析：LLM 最终输出 JSON（CoaStructuredOutput 契约，targets-only 任务
@@ -29,7 +30,7 @@ from langchain.agents import create_agent
 from langchain_core.messages import HumanMessage, RemoveMessage
 
 from app.agent.checkpointer import get_subagent_checkpointer
-from app.agent.llm import get_llm
+from app.agent.llm import get_llm_no_thinking
 from app.agent.middleware import (
     ModelCallLimitMiddleware,
     ModelRetryMiddleware,
@@ -62,7 +63,7 @@ _build_lock = asyncio.Lock()
 async def _build_coa_agent():
     checkpointer = await get_subagent_checkpointer("coa_agent")
     agent = create_agent(
-        model=get_llm(),
+        model=get_llm_no_thinking(),
         tools=[generate_coa],
         middleware=[
             ToolErrorMiddleware(),
