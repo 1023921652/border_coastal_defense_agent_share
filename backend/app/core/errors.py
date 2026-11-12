@@ -40,9 +40,21 @@ def _envelope_code_and_message(status_code: int, detail) -> tuple[int, str]:
 
     detail 为 dict（含 "code"）时端点显式细分码优先（逃生舱，供未来细分场景）；
     否则按 HTTP 状态码中央映射，message 取 str(detail)。
+
+    detail["code"] 必须是 5 位 int 业务码（约定见 docs/api-envelope.md）；
+    塞了非数字值（字符串枚举等）时回退状态码中央映射 + WARN——handler
+    绝不因 detail 结构意外而自身 500（曾致 401 被吞成 500 的事故）。
     """
     if isinstance(detail, dict) and "code" in detail:
-        return int(detail["code"]), str(detail.get("message", "请求失败"))
+        message = str(detail.get("message", "请求失败"))
+        raw = detail["code"]
+        try:
+            return int(raw), message
+        except (TypeError, ValueError):
+            logger.warning(
+                "信封 detail.code 非数字业务码，回退状态码映射：%r", raw
+            )
+            return STATUS_TO_CODE.get(status_code, CODE_UNMAPPED), message
     return STATUS_TO_CODE.get(status_code, CODE_UNMAPPED), str(detail)
 
 

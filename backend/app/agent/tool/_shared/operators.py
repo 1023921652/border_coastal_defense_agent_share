@@ -32,6 +32,7 @@ from app.agent.tool._shared.exceptions import (
     OperatorTimeoutError,
 )
 from app.core.config import settings
+from app.trace import recorder
 from app.notifications.ops_alert import areport_service_error
 
 logger = logging.getLogger(__name__)
@@ -94,7 +95,9 @@ def _error_detail(resp: httpx.Response) -> str:
 async def _acall(endpoint: str, payload: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """统一调用：网络错/5xx/429 重试（指数退避）→ 状态码映射 → JSON 解析 → 运维通知。
 
-    - payload=None 走 GET（想定/知识库分发端点），否则 POST（四算子）；
+    - payload=None 走 GET（想定/知识库分发端点，无调用方仅测试触达，不埋点），
+      否则 POST（四算子，进 trace span 持久化——智能体透视大屏 W7 流水与
+      L1 Trace 全链路视图数据源；一次业务调用一条，含重试总耗时）；
       重试/慢调用告警/运维通知两条路径共用
     - 4xx 语义错误立即失败（payload 契约问题，重试无意义）
     - 5xx（含 operator 透传的 502 LLM 失败）与 429 走重试
@@ -104,6 +107,36 @@ async def _acall(endpoint: str, payload: Optional[dict[str, Any]] = None) -> dic
     client = await get_operator_client()
     max_attempts = settings.operator_max_retries + 1
     last_exc: Optional[Exception] = None
+
+    # 审计元数据（仅 POST 算子调用）：业务级计时含重试；tid 取单目标算子
+    # 请求体（多目标算子 assess_situation/generate_defense_plan 恒 None）
+    audit_operator = endpoint.rsplit("/", 1)[-1] if payload is not None else None
+    audit_tid: Optional[str] = None
+    if audit_operator is not None and isinstance(payload, dict):
+        target = payload.get("target")
+        if isinstance(target, dict):
+            audit_tid = target.get("id")
+    audit_t0 = time.perf_counter()
+
+    def _audit(ok: bool, response: Optional[dict] = None, error: Optional[Exception] = None) -> None:
+        """span 埋点（阶段Ⅲ 算子服务；纯内存永不抛，失败/成功调用均入档）。"""
+        if audit_operator is None:
+            return
+        recorder.record_span(
+            interface=audit_operator,
+            name=f"算子 {audit_operator}",
+            agent="operator",
+            stage_no=3,
+            target_id=audit_tid,
+            ok=ok,
+            duration_ms=(time.perf_counter() - audit_t0) * 1000,
+            input_summary=(
+                f"target={audit_tid}" if audit_tid else "多目标"
+            ),
+            request=payload or {},
+            response=response,
+            error=str(error) if error else None,
+        )
 
     for attempt in range(max_attempts):
         start = time.perf_counter()
@@ -150,17 +183,23 @@ async def _acall(endpoint: str, payload: Optional[dict[str, Any]] = None) -> dic
             break
 
         try:
-            return resp.json()
+            data = resp.json()
         except ValueError as e:
+            _audit(False, error=e)
             raise OperatorParseError(f"{endpoint} 响应非 JSON: {resp.text[:200]}") from e
+        _audit(True, response=data)
+        return data
 
     # 重试耗尽 / 不可重试错误 → 异常映射
     if isinstance(last_exc, OperatorHTTPError):
         # 仅 5xx/429（算子侧故障）上报运维；4xx 是我方 payload 契约错误，上报即误报
         if last_exc.status_code >= 500 or last_exc.status_code == 429:
             await areport_service_error("operator", endpoint, last_exc)
+        _audit(False, error=last_exc)
         raise last_exc
-    await areport_service_error("operator", endpoint, last_exc or OperatorTimeoutError())
+    _final = last_exc or OperatorTimeoutError()
+    await areport_service_error("operator", endpoint, _final)
+    _audit(False, error=_final)
     raise OperatorTimeoutError(f"{endpoint} 重试耗尽: {last_exc!r}") from last_exc
 
 

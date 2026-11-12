@@ -37,6 +37,7 @@ import httpx
 
 from app.core.config import settings
 from app.c2.knowledge import get_knowledge, get_scenario
+from app.trace import recorder
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +46,13 @@ _client_lock = asyncio.Lock()
 
 # scenario GET 拉取缓存（None=未拉取/上次失败；成功后常驻，重启刷新）
 _scenario_cache: Optional[dict] = None
+
+# 推送端点 → span interface（阶段Ⅴ 指控推送；未知端点兜底名防未来新增漏记）
+_POST_INTERFACES: dict[str, tuple[str, str]] = {
+    "/api/v1/c2/card": ("c2_push_card", "态势卡推送"),
+    "/api/v1/c2/coa-result": ("c2_push_coa", "处置方案结果推送"),
+    "/api/v1/c2/report-result": ("c2_push_report", "任务简报推送"),
+}
 
 
 async def get_c2_client() -> httpx.AsyncClient:
@@ -92,14 +100,49 @@ def _unwrap_envelope(resp: httpx.Response) -> dict:
 
 
 async def _post_once(endpoint: str, payload: dict) -> bool:
-    """单次 POST（零重试）：2xx 且信封 code==0 返 True；任何失败 WARN 返 False，永不抛。"""
+    """推送埋点薄包装（阶段Ⅴ 指控推送）：计时 + span 记录（失败/成功均入档，
+    response 含 HTTP 状态与信封 ack——L1 树「推送结果」节点数据源）。"""
+    interface, name = _POST_INTERFACES.get(endpoint, ("c2_post", "指控推送"))
+    t0 = time.perf_counter()
+    err: Optional[Exception] = None
+    ok = False
+    ack: dict = {}
+    try:
+        ok, ack = await _post_once_inner(endpoint, payload)
+    except Exception as e:  # noqa: BLE001 —— inner 永不抛，防御兜底同记失败
+        err = e
+        ack = {"error": repr(e)}
+    finally:
+        summary = (
+            f"priority={payload.get('priority')}" if interface == "c2_push_card"
+            else f"type={payload.get('type')}"
+        )
+        recorder.record_span(
+            interface=interface,
+            name=name,
+            agent="c2",
+            stage_no=5,
+            ok=ok,
+            duration_ms=(time.perf_counter() - t0) * 1000,
+            input_summary=summary,
+            request=payload,
+            response=ack,
+            error=str(err) if err else None,
+        )
+    return ok
+
+
+async def _post_once_inner(endpoint: str, payload: dict) -> tuple[bool, dict]:
+    """单次 POST（零重试）：2xx 且信封 code==0 返 (True, ack)；任何失败 WARN
+    返 (False, ack)，永不抛。ack = {"http_status", "body"(信封 json 或文本片段)}
+    供推送 span response 入档（L1 推送结果透视）。"""
     client = await get_c2_client()
     start = time.perf_counter()
     try:
         resp = await client.post(endpoint, json=payload)
     except httpx.HTTPError as e:
         logger.warning("[c2] %s 推送失败（不重试，防重复帧）：%r", endpoint, e)
-        return False
+        return False, {"error": repr(e)}
     elapsed = time.perf_counter() - start
     if elapsed > settings.c2_request_timeout_sec * 0.8:
         logger.warning(
@@ -108,21 +151,24 @@ async def _post_once(endpoint: str, payload: dict) -> bool:
             elapsed,
             settings.c2_request_timeout_sec,
         )
+    # body 解析一次复用（非 JSON body 记 None，2xx 时以 2xx 为准——语义同旧版）
+    try:
+        body = resp.json()
+    except ValueError:
+        body = None
     if resp.status_code >= 400:
         logger.warning(
             "[c2] %s 返回 %d: %s", endpoint, resp.status_code, resp.text[:300]
         )
-        return False
-    # 信封业务码校验：防「HTTP 200 但业务失败」被误判成功；非 JSON body 以 2xx 为准
-    try:
-        if resp.json().get("code") != 0:
-            logger.warning(
-                "[c2] %s 信封 code 非 0: %s", endpoint, resp.text[:300]
-            )
-            return False
-    except ValueError:
-        pass
-    return True
+        return False, {"http_status": resp.status_code,
+                       "body": body if body is not None else resp.text[:600]}
+    # 信封业务码校验：防「HTTP 200 但业务失败」被误判成功
+    if body is not None and body.get("code") != 0:
+        logger.warning(
+            "[c2] %s 信封 code 非 0: %s", endpoint, resp.text[:300]
+        )
+        return False, {"http_status": resp.status_code, "body": body}
+    return True, {"http_status": resp.status_code, "body": body}
 
 
 async def push_situation_card(card: dict) -> bool:
@@ -148,17 +194,31 @@ async def fetch_task_log(situation_id: str) -> Optional[dict]:
     aget_knowledge）。失败/未知态势返 None（调用方 report service 转 error
     帧），永不抛。
     """
+    t0 = time.perf_counter()
     try:
         client = await get_c2_client()
         resp = await client.get(
             "/api/v1/c2/task-log", params={"situation_id": situation_id}
         )
         resp.raise_for_status()
-        return _unwrap_envelope(resp).get("data")
-    except Exception:  # noqa: BLE001 —— 永不抛：调用方走 error 帧
+        data = _unwrap_envelope(resp).get("data")
+        recorder.record_span(
+            interface="c2_get_task_log", name="任务执行日志拉取", agent="c2",
+            stage_no=5, task_id=situation_id, ok=True,
+            duration_ms=(time.perf_counter() - t0) * 1000,
+            input_summary=f"sid={situation_id}", response=data,
+        )
+        return data
+    except Exception as e:  # noqa: BLE001 —— 永不抛：调用方走 error 帧
         logger.warning(
             "[c2] 任务执行日志拉取失败 sid=%s（转 error 帧）", situation_id,
             exc_info=True,
+        )
+        recorder.record_span(
+            interface="c2_get_task_log", name="任务执行日志拉取", agent="c2",
+            stage_no=5, task_id=situation_id, ok=False,
+            duration_ms=(time.perf_counter() - t0) * 1000,
+            input_summary=f"sid={situation_id}", error=str(e),
         )
         return None
 
@@ -166,17 +226,30 @@ async def fetch_task_log(situation_id: str) -> Optional[dict]:
 async def aget_scenario() -> dict:
     """海防想定上下文：GET 拉取（成功缓存）→ 失败/未缓存回退本地兜底。
 
-    想定相对静态、调用频率高（每轮 N 目标并发拉），故保留进程级缓存防放大；
-    knowledge 走实时拉取（见 aget_knowledge）。"""
+    想定相对静态、调用频率高（每轮 N 目标并发拉），故保留进程级缓存防放大
+    （缓存命中非接口调用，不记 span）；knowledge 走实时拉取（见 aget_knowledge）。"""
     global _scenario_cache
     if _scenario_cache is None:
+        t0 = time.perf_counter()
         try:
             client = await get_c2_client()
             resp = await client.get("/api/v1/c2/scenario")
             resp.raise_for_status()
             _scenario_cache = _unwrap_envelope(resp)["data"]
-        except Exception:  # noqa: BLE001 —— 永不抛：调用方只 catch OperatorError
+            recorder.record_span(
+                interface="c2_get_scenario", name="海防想定拉取", agent="c2",
+                stage_no=5, ok=True,
+                duration_ms=(time.perf_counter() - t0) * 1000,
+                response=_scenario_cache,
+            )
+        except Exception as e:  # noqa: BLE001 —— 永不抛：调用方只 catch OperatorError
             logger.warning("[c2] 想定拉取失败，回退本地兜底", exc_info=True)
+            recorder.record_span(
+                interface="c2_get_scenario", name="海防想定拉取", agent="c2",
+                stage_no=5, ok=False,
+                duration_ms=(time.perf_counter() - t0) * 1000,
+                error=str(e), output_summary="回退本地兜底",
+            )
     if _scenario_cache is not None:
         return copy.deepcopy(_scenario_cache)
     # cache 仍 None（首次拉取失败）：回退本地兜底（同进程数据必然一致）
@@ -186,11 +259,25 @@ async def aget_scenario() -> dict:
 async def aget_knowledge() -> dict:
     """防御知识库：实时 GET 拉取（无缓存，确保装备弹药量等最新数据）。
     失败回退 app.c2.knowledge 本地兜底（永不抛）。"""
+    t0 = time.perf_counter()
     try:
         client = await get_c2_client()
         resp = await client.get("/api/v1/c2/knowledge")
         resp.raise_for_status()
-        return _unwrap_envelope(resp)["data"]
-    except Exception:  # noqa: BLE001 —— 永不抛：调用方（@tool/graph 节点）只 catch OperatorError
+        data = _unwrap_envelope(resp)["data"]
+        recorder.record_span(
+            interface="c2_get_knowledge", name="防御知识库拉取", agent="c2",
+            stage_no=5, ok=True,
+            duration_ms=(time.perf_counter() - t0) * 1000,
+            response=data,
+        )
+        return data
+    except Exception as e:  # noqa: BLE001 —— 永不抛：调用方（@tool/graph 节点）只 catch OperatorError
         logger.warning("[c2] 知识库拉取失败，回退本地兜底", exc_info=True)
+        recorder.record_span(
+            interface="c2_get_knowledge", name="防御知识库拉取", agent="c2",
+            stage_no=5, ok=False,
+            duration_ms=(time.perf_counter() - t0) * 1000,
+            error=str(e), output_summary="回退本地兜底",
+        )
         return get_knowledge()

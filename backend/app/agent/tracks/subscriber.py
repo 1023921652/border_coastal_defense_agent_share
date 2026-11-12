@@ -2,7 +2,9 @@
 
 无人兜底的后台消费者必须自带重连：
 - 外层 while 断线重连：get_message 抛错 → sleep(1) 重建 pubsub 重订阅
-- 60s 看门狗：无任何消息强制重建（防静默半开连接——TCP 没断但服务端已丢订阅）
+- 60s 看门狗：长静默先 pubsub.ping() 探活——pong=连接健康（上游停推，
+  重置计时继续等，不空转重建）；ping 超时/异常才重建（防静默半开连接
+  ——TCP 没断但服务端已丢订阅）
 - 每包：JSON 解析（坏包 WARN 丢弃）→ track_registry 入队
 
 worker 锁与研判激活已迁 activator.py（定时器驱动）：本文件不再判定
@@ -24,7 +26,21 @@ from app.db.redis.clients import str_redis_client
 
 logger = logging.getLogger(__name__)
 
-_WATCHDOG_SEC = 60.0          # 无消息看门狗：超时强制重建连接
+_WATCHDOG_SEC = 60.0          # 无消息看门狗：超时先探活，真坏才重建
+_PING_TIMEOUT_SEC = 3.0       # 探活超时：超过视为连接已坏
+
+
+async def _connection_alive(pubsub) -> bool:
+    """pubsub 连接探活（订阅连接上直接发 PING 合法）。
+
+    只要 pong 不抛即视为健康；wait_for 取消造成的解析器残态无碍——
+    本函数返回 False 后调用方必然走重建路径，旧 pubsub 整体丢弃。
+    """
+    try:
+        await asyncio.wait_for(pubsub.ping(), timeout=_PING_TIMEOUT_SEC)
+    except Exception:
+        return False
+    return True
 
 
 async def _sleep(sec: float) -> None:
@@ -87,10 +103,19 @@ async def _subscribe_loop() -> None:
             if msg and msg.get("type") == "message":
                 last_msg_ts = now
                 await _handle_message(msg.get("data"))
-            # 看门狗：长静默强制重建（1Hz 业务下 60s 无消息 ≈ 连接已坏）
+            # 看门狗：长静默先探活再裁决（1Hz 业务下 60s 无消息要么上游停推
+            # 要么连接已坏——ping 区分两者，健康就不空转重建）
             if now - last_msg_ts > _WATCHDOG_SEC:
+                if await _connection_alive(pubsub):
+                    logger.debug(
+                        "[tracks-subscriber] %.0fs 无消息但 ping 通（上游停推），继续等待",
+                        _WATCHDOG_SEC,
+                    )
+                    last_msg_ts = now
+                    continue
                 logger.warning(
-                    "[tracks-subscriber] %.0fs 无消息，看门狗重建连接", _WATCHDOG_SEC
+                    "[tracks-subscriber] %.0fs 无消息且 ping 失败，看门狗重建连接",
+                    _WATCHDOG_SEC,
                 )
                 return
     finally:

@@ -1,0 +1,241 @@
+<script lang="ts" setup>
+import { computed, ref } from 'vue';
+
+/**
+ * 递归 JSON 树（深色自绘）：对象/数组可折叠（数组默认折叠「×N」），
+ * 数字青/字符串绿/布尔紫/null 灰；层级缩进线。
+ */
+defineOptions({ name: 'JsonTreeView' });
+
+const props = withDefaults(
+  defineProps<{
+    data?: any;
+    /** 深度（根=0；≥2 的容器默认折叠控体积） */
+    depth?: number;
+    /** 节点键名（根节点可空；数组项为 [i]） */
+    label?: string;
+  }>(),
+  { data: undefined, depth: 0, label: '' },
+);
+
+const isArray = computed(() => Array.isArray(props.data));
+const isObject = computed(
+  () => !isArray.value && props.data !== null && typeof props.data === 'object',
+);
+const kind = computed(() => {
+  if (props.data === null || props.data === undefined) return 'null';
+  const t = typeof props.data;
+  return t === 'number' || t === 'boolean' || t === 'string' ? t : 'other';
+});
+
+// 长文阈值：超过才算「长文」（收起态 200 字 + 4 行 clamp 预览，可展开全文）；
+// 短文完整显示不截断
+const LONG_TEXT_THRESHOLD = 200;
+
+const isLongText = computed(
+  () => typeof props.data === 'string' && props.data.length > LONG_TEXT_THRESHOLD,
+);
+const display = computed(() => {
+  if (props.data === null) return 'null';
+  if (props.data === undefined) return 'undefined';
+  if (typeof props.data === 'string') {
+    return props.data.length > LONG_TEXT_THRESHOLD
+      ? `${props.data.slice(0, LONG_TEXT_THRESHOLD)}…`
+      : props.data;
+  }
+  return String(props.data);
+});
+const fullText = computed(() =>
+  typeof props.data === 'string' ? props.data : display.value,
+);
+
+const entries = computed<Array<[string, any]>>(() => {
+  if (isArray.value) {
+    return props.data.map((v: any, i: number) => [`[${i}]`, v]);
+  }
+  if (isObject.value) return Object.entries(props.data);
+  return [];
+});
+
+const open = ref(
+  !isArray.value && props.depth < 2 && entries.value.length > 0,
+);
+
+const metaText = computed(() =>
+  isArray.value ? `[×${entries.value.length}]` : `{${entries.value.length}}`,
+);
+
+const expanded = ref(false);
+const copyState = ref<'idle' | 'ok' | 'fail'>('idle');
+
+async function copyFullText() {
+  try {
+    await navigator.clipboard.writeText(props.data as string);
+    copyState.value = 'ok';
+  } catch {
+    // 非安全上下文（http 内网）clipboard 不可用——降级提示不抛错
+    copyState.value = 'fail';
+  }
+  window.setTimeout(() => (copyState.value = 'idle'), 1500);
+}
+</script>
+
+<template>
+  <span
+    v-if="!isObject && !isArray"
+    class="jt-val" :class="[`jt-val--${kind}`]"
+    :title="isLongText ? undefined : fullText"
+  >
+    <span v-if="label" class="jt-key">{{ label }}:</span>
+
+    <template v-if="isLongText">
+      <span class="jt-long" :class="{ 'is-open': expanded }">
+        {{ expanded ? data : display }}
+      </span>
+      <button class="jt-long-btn" type="button" @click="expanded = !expanded">
+        {{ expanded ? '收起 ▴' : `展开全部（${data.length} 字）▾` }}
+      </button>
+      <button
+        v-if="expanded"
+        class="jt-long-btn"
+        type="button"
+        @click="copyFullText"
+      >
+        {{ copyState === 'ok' ? '已复制' : copyState === 'fail' ? '复制失败' : '复制' }}
+      </button>
+    </template>
+    <template v-else>{{ display }}</template>
+  </span>
+
+  <div v-else class="jt-node">
+    <button class="jt-toggle" type="button" @click="open = !open">
+      <span class="jt-arrow" :class="{ 'is-open': open }">▸</span>
+      <span v-if="label" class="jt-key">{{ label }}:</span>
+      <span class="jt-meta">{{ metaText }}</span>
+    </button>
+    <div v-if="open" class="jt-children">
+      <template v-if="entries.length > 0">
+        <JsonTreeView
+          v-for="[k, v] in entries"
+          :key="k"
+          :data="v"
+          :label="k"
+          :depth="depth + 1"
+        />
+      </template>
+      <span v-else class="jt-val jt-val--null">空</span>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.jt-toggle {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+  padding: 0;
+  font-family: monospace;
+  font-size: 11px;
+  color: rgba(230, 240, 255, 0.8);
+  background: none;
+  border: none;
+  cursor: pointer;
+}
+
+.jt-toggle:hover .jt-key {
+  color: #00e5ff;
+}
+
+.jt-arrow {
+  display: inline-block;
+  width: 10px;
+  color: #00e5ff;
+  transition: transform 0.12s ease;
+}
+
+.jt-arrow.is-open {
+  transform: rotate(90deg);
+}
+
+.jt-key {
+  color: rgba(0, 229, 255, 0.85);
+}
+
+.jt-meta {
+  color: rgba(230, 240, 255, 0.4);
+}
+
+.jt-children {
+  padding-left: 10px;
+  border-left: 1px solid rgba(0, 229, 255, 0.12);
+  margin-left: 4px;
+}
+
+.jt-val {
+  font-family: monospace;
+  font-size: 11px;
+  word-break: break-all;
+}
+
+.jt-val .jt-key {
+  margin-right: 4px;
+}
+
+.jt-val--number {
+  color: #00e5ff;
+}
+
+.jt-val--string {
+  color: #2ecc71;
+}
+
+.jt-val--boolean {
+  color: #a55bea;
+}
+
+.jt-val--null {
+  color: rgba(230, 240, 255, 0.35);
+}
+
+.jt-long {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  line-clamp: 4;
+  overflow: hidden;
+  white-space: pre-wrap; /* user_prompt 多行 md / synthesis_text 四段换行原样呈现 */
+  word-break: break-all;
+  vertical-align: top;
+}
+
+.jt-long.is-open {
+  display: block;
+  -webkit-line-clamp: unset;
+  line-clamp: unset;
+  max-height: 420px; /* 超长文本防撑爆右列 → 节点内滚动 */
+  overflow-y: auto;
+  margin: 2px 0;
+  padding-right: 4px;
+}
+
+.jt-long-btn {
+  margin: 0 4px;
+  padding: 0 6px;
+  font-family: monospace;
+  font-size: 10px;
+  color: rgba(0, 229, 255, 0.9);
+  background: rgba(0, 229, 255, 0.08);
+  border: 1px solid rgba(0, 229, 255, 0.25);
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+.jt-long-btn:hover {
+  color: #00e5ff;
+  border-color: rgba(0, 229, 255, 0.6);
+}
+
+.jt-node {
+  padding: 1px 0;
+}
+</style>

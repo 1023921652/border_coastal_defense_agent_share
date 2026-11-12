@@ -388,6 +388,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         from app.notifications import models as notif_models  # noqa: F401  消息系统通知表
         from app.agent.llm.token_usage import models as token_usage_models  # noqa: F401  token 用量表
         from app.situation import models as situation_models  # noqa: F401  态势卡片存储表（P0 方案链路）
+        from app.trace import models as trace_models  # noqa: F401  全链路 span 持久化表（L1/W7）
 
         # 启动期校验 MySQL 时区设置（dev 警告 / prod 拒绝启动）
         try:
@@ -672,6 +673,21 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 settings.tracks_auto_activation_enabled,
             )
 
+            # 启动 trace span flush 后台任务（内存 buffer → trace_spans 表，内嵌
+            # 保留期 GC；埋点热路径零 IO，写库失败整批回 buffer 头重试，不拖垮
+            # 研判/方案/简报主链路）
+            trace_flush_task = None
+            if settings.trace_enabled:
+                from app.trace.recorder import (
+                    trace_flush_loop as _trace_flush_loop,
+                    trace_shutdown_flush as _trace_shutdown_flush,
+                )
+                trace_flush_task = asyncio.create_task(_trace_flush_loop())
+                logger.info(
+                    "trace flush loop started (interval=%ss, retention=%dd)",
+                    settings.trace_flush_interval_sec, settings.trace_retention_days,
+                )
+
             yield
 
             # 关闭后台任务（仿真剧本最前：先停剧本推流，防关闭期继续推仿真
@@ -687,9 +703,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             mineru_doc_gc_task.cancel()
             if token_flush_task is not None:
                 token_flush_task.cancel()
+            if trace_flush_task is not None:
+                trace_flush_task.cancel()
             for t in (tracks_task, maritime_timer_task,
                       gc_task, retry_task, ttl_task, notif_gc_task,
-                      mineru_doc_gc_task, token_flush_task):
+                      mineru_doc_gc_task, token_flush_task, trace_flush_task):
                 if t is None:
                     continue
                 try:
@@ -701,6 +719,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             # flush loop 已停（无并发写竞争），关闭期最终 flush 落库
             if settings.token_usage_enabled:
                 await _token_usage_shutdown_flush()
+            # trace 尾部 span 落库（须在 mysql engine dispose 之前——公共关闭区
+            # 在本块之后执行，顺序天然满足）
+            if trace_flush_task is not None:
+                await _trace_shutdown_flush()
     except Exception:
         logger.exception(
             "mcp setup failed; starting agent without mcp tools"

@@ -28,6 +28,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 from typing import Any
 
 from langchain.agents import create_agent
@@ -46,6 +47,7 @@ from app.agent.subagent._shared import propagate_tenant_context_from_config
 from app.agent.subagent.maritime.exceptions import MaritimeError
 from app.agent.tool.maritime import refresh_maritime_assessment
 from app.core.config import settings
+from app.trace import recorder
 from app.core.time import now_bj_aware
 
 logger = logging.getLogger(__name__)
@@ -364,6 +366,21 @@ async def ainvoke_maritime_agent(
         f"目标研判矩阵：\n{_matrix_lines(matrix)}\n"
         "请结合历史推送态势输出本轮标题与四段结构分析 JSON。"
     )
+    t0 = time.perf_counter()
+
+    def _record(ok: bool, response: dict | None = None, error: str | None = None) -> None:
+        """L1 树「态势分析·海防分析智能体」节点 span（record 永不抛，
+        与本函数「任何异常返 None」降级铁律正交）。"""
+        recorder.record_span(
+            interface="maritime_agent", name="海防分析智能体", agent="research",
+            stage_no=2, ok=ok,
+            duration_ms=(time.perf_counter() - t0) * 1000,
+            input_summary=f"矩阵 {len(matrix)} 目标",
+            output_summary=response.get("headline") if response else None,
+            request={"user_prompt": user},
+            response=response, error=error,
+        )
+
     try:
         agent = await get_maritime_analysis_agent()
         config = _agent_config()
@@ -374,13 +391,15 @@ async def ainvoke_maritime_agent(
                 ),
                 timeout=settings.maritime_agent_timeout_sec,
             )
-    except Exception:
+    except Exception as e:  # noqa: BLE001 —— 降级铁律：任何异常返 None 不抛
         logger.warning("[maritime-agent] 分析降级（无 AI 文案，模板兜底）", exc_info=True)
+        _record(False, error=f"invoke failed: {type(e).__name__}: {e}")
         return None
 
     sr = _parse_card_text(_last_ai_text(final))
     if sr is None:
         logger.warning("[maritime-agent] 输出未过 AnalysisCardText 校验，降级（无 AI 文案，模板兜底）")
+        _record(False, error="输出未过 AnalysisCardText 校验（模板降级）")
         return None
     parsed = {
         "headline": sr.headline.strip()[:60],
@@ -388,6 +407,8 @@ async def ainvoke_maritime_agent(
         "synthesis_text": sr.synthesis_text.strip()[:240],
     }
     parsed["analysis_md"] = _build_analysis_md(parsed, matrix, synthesis)
+    _record(True, response={"headline": parsed["headline"],
+                            "synthesis_text": parsed["synthesis_text"]})
     await _prune_memory(agent)
     return parsed
 

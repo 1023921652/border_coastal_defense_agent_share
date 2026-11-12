@@ -24,6 +24,7 @@ from app.agent.subagent.coa_agent.prompts import COA_AGENT_SYSTEM_PROMPT
 from app.agent.subagent.coa_agent.render import summarize_structured_plan
 from app.c2 import client as c2_mod
 from app.c2.knowledge import get_tactics
+from app.trace import recorder
 
 pytestmark = pytest.mark.no_db_reset
 
@@ -472,6 +473,66 @@ class TestInvokeCoaAgent:
                 monkeypatch,
                 json.dumps(payload, ensure_ascii=False),
             )
+
+
+class TestInvokeTraceSpan:
+    """coa_agent span（L1 树「处置方案」节点数据源）：成功/失败单出口记录，
+    失败 record 后原样 re-raise（service error 帧语义零改动）。"""
+
+    @staticmethod
+    def _last_span():
+        for span in reversed(recorder._BUFFER):
+            if span["interface"] == "coa_agent":
+                return span
+        return None
+
+    async def test_success_records_span(self, monkeypatch):
+        fake = _OneShotAgent(
+            f"```json\n{json.dumps(STRUCTURED_OUT, ensure_ascii=False)}\n```"
+        )
+
+        async def fake_get():
+            return fake
+
+        monkeypatch.setattr(agent_mod, "get_coa_agent", fake_get)
+        recorder.reset_for_test()
+        try:
+            out = await agent_mod.invoke_coa_agent("[态势] T-17 抵近", "知识库参数")
+            span = self._last_span()
+        finally:
+            recorder.reset_for_test()
+        assert span is not None
+        assert span["ok"] is True
+        assert span["agent"] == "plan" and span["stage_no"] == 4
+        assert span["name"] == "方案生成智能体"
+        assert span["input_summary"] == "[态势] T-17 抵近"
+        assert span["output_summary"] == "1 目标指令"
+        # request = 注入 LLM 的完整 user 消息（战术库 + 知识库 + 态势摘要）
+        prompt = span["request"]["user_prompt"]
+        assert "[态势] T-17 抵近" in prompt and "知识库参数" in prompt
+        assert get_tactics()[0]["tactic_id"] in prompt  # 战术库已注入
+        # response = 归一后结构化指令全量（与返回值一致）
+        assert span["response"]["situation_id"] == out["situation_id"]
+        assert span["response"]["targets"][0]["tactic_ids"] == ["T04", "T06"]
+        assert span["error_text"] is None
+
+    async def test_parse_failure_records_error_span(self, monkeypatch):
+        fake = _OneShotAgent("这不是 JSON")
+
+        async def fake_get():
+            return fake
+
+        monkeypatch.setattr(agent_mod, "get_coa_agent", fake_get)
+        recorder.reset_for_test()
+        try:
+            with pytest.raises(CoaAgentError, match="parse failed"):
+                await agent_mod.invoke_coa_agent("态势摘要", "知识库")
+            span = self._last_span()
+        finally:
+            recorder.reset_for_test()
+        assert span is not None and span["ok"] is False
+        assert "parse failed" in span["error_text"]
+        assert span["response"] is None and span["output_summary"] is None
 
 
 # ============ generate_coa @tool ============

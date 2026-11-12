@@ -31,11 +31,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Send
 
 from app.agent.checkpointer import get_subagent_checkpointer
+from app.trace import recorder
 from app.agent.subagent.maritime.agent import ainvoke_maritime_agent
 from app.agent.subagent.maritime.assembly import (
     assemble_and_publish,
@@ -68,6 +70,7 @@ _operator_sem = asyncio.Semaphore(settings.maritime_operator_concurrency)
 
 async def prepare_node(state: MaritimeState) -> dict:
     """时间窗快照 → targets 列表（TargetSchema 组装 + 最新增量点；<2 点跳过）。"""
+    t0 = time.perf_counter()
     snap = await track_registry.snapshot()
     targets = []
     for tid, pts in snap.items():
@@ -75,6 +78,16 @@ async def prepare_node(state: MaritimeState) -> dict:
         if schema is None:
             continue
         targets.append({"target_id": tid, "schema": schema, "latest": pts[-1]})
+    # 阶段Ⅰ 航迹接入 span：全量窗口快照入 payload（L1 树「航迹窗口」节点数据源；
+    # 放 request 键——payload 降载顺序丢 attributes→response，request 保留最久）
+    recorder.record_span(
+        interface="tracks_window", name="航迹窗口快照", agent="research", stage_no=1,
+        ok=True, duration_ms=(time.perf_counter() - t0) * 1000,
+        input_summary="；".join(f"{tid}:{len(pts)}点" for tid, pts in snap.items()),
+        output_summary=f"组装 {len(targets)} 个 TargetSchema",
+        request={"snapshot": snap},
+        attributes={"target_ids": [t["target_id"] for t in targets]},
+    )
     return {"targets": targets, "intent_results": {}, "threat_results": {}}
 
 
@@ -185,6 +198,7 @@ async def analyze_node(state: MaritimeState) -> dict:
     """
     matrix = state.get("matrix") or {}
     synthesis = state.get("synthesis") or {}
+    t0 = time.perf_counter()
 
     # 定级先于且独立于 LLM（确定性：global_threat_level 直映射）
     priority = classify_priority(synthesis.get("global_threat_level"))
@@ -199,6 +213,17 @@ async def analyze_node(state: MaritimeState) -> dict:
         agent_result=agent_result,
     )
     await writeback_to_supervisor(card, analysis_md)
+    # 阶段Ⅱ 研判收尾 span：定级 + AI 文案降级态 + 推卡（算子调用另有 span）
+    recorder.record_span(
+        interface="maritime_analyze", name="定级与AI文案", agent="research", stage_no=2,
+        ok=True, duration_ms=(time.perf_counter() - t0) * 1000,
+        input_summary=f"global_level={synthesis.get('global_threat_level') or '-'}",
+        output_summary=(
+            f"priority={priority} ai={'产出' if agent_result else '降级模板'}"
+            f" sid={card.get('situation_id') or '-'}"
+        ),
+        task_id=card.get("situation_id"),
+    )
     return {
         "agent_result": agent_result,
         "analysis_md": analysis_md,

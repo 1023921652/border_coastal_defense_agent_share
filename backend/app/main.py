@@ -27,6 +27,7 @@ from app.api.v1.user_preferences import router as user_preferences_router
 from app.api.v1.tracks import router as tracks_router
 from app.api.v1.situation import router as situation_router
 from app.api.v1.simulation import router as simulation_router
+from app.api.v1.insight import router as insight_router
 from app.api.envelope import EnvelopeMiddleware
 from app.core.errors import register_exception_handlers
 from app.core.lifespan import lifespan
@@ -80,6 +81,7 @@ app.include_router(user_preferences_router)
 app.include_router(tracks_router)
 app.include_router(situation_router)
 app.include_router(simulation_router)
+app.include_router(insight_router)
 
 
 @app.get("/health", tags=["health"])

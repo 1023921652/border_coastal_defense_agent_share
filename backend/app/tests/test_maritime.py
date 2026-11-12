@@ -259,6 +259,27 @@ class TestMaritimeGraph:
         assert saved and saved[0]["situation_id"] == sid
         await reg.clear()
 
+    async def test_tracks_window_span_snapshot(self, monkeypatch):
+        """tracks_window span 携带全量窗口快照（L1 树「航迹窗口」节点数据源）。"""
+        reg = await self._seed_registry(n=3)
+        self._install_operator_mocks(monkeypatch, delay=0.01)
+        from app.agent.subagent.maritime.service import ainvoke_maritime
+        from app.trace import recorder
+        recorder.reset_for_test()
+        try:
+            await ainvoke_maritime()
+            spans = [s for s in recorder._BUFFER if s["interface"] == "tracks_window"]
+            assert spans, "tracks_window span 应已记录"
+            snap = spans[0]["request"]["snapshot"]
+            assert set(snap) == {"T-0", "T-1", "T-2"}
+            # 全量点入档（每目标 2 点，含 timestamp/position/motion 逐点）
+            assert len(snap["T-0"]) == 2
+            assert {p["position"]["x"] for p in snap["T-0"]} == {1.0, 1.1}
+            assert "timestamp" in snap["T-0"][0] and "motion" in snap["T-0"][0]
+        finally:
+            recorder.reset_for_test()
+        await reg.clear()
+
     async def test_single_target_degradation(self, monkeypatch):
         reg = await self._seed_registry(n=3)
         self._install_operator_mocks(monkeypatch, fail_targets=("T-1",))

@@ -1,6 +1,7 @@
 """海防智能体（agent.py）单测：双实例契约隔离 / pydantic 校验路径
 （schema 进 prompt + model_validate）/ 解析防御 / 降级不抛 / 记忆滑窗
-（含工具轮）/ consult。纯内存（FakeAgent monkeypatch，不触 Redis/LLM）。"""
+（含工具轮）/ consult / maritime_agent trace span。纯内存（FakeAgent
+monkeypatch，不触 Redis/LLM）。"""
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -13,6 +14,7 @@ from app.agent.subagent.maritime import agent as ana
 from app.agent.subagent.maritime.agent import AnalysisCardText
 from app.agent.subagent.maritime.exceptions import MaritimeError
 from app.agent.tool.maritime import refresh_maritime_assessment
+from app.trace import recorder
 
 pytestmark = pytest.mark.no_db_reset
 
@@ -260,6 +262,74 @@ class TestAinvoke:
 
         monkeypatch.setattr(ana, "get_maritime_analysis_agent", fake_get)
         assert await ana.ainvoke_maritime_agent(_MATRIX, _SYNTHESIS) is None
+
+
+# ============ maritime_agent trace span（L1 树「态势分析」节点数据源） ============
+
+
+def _last_span(interface: str):
+    for span in reversed(recorder._BUFFER):
+        if span["interface"] == interface:
+            return span
+    return None
+
+
+class TestTraceSpan:
+    async def test_success_records_span(self, monkeypatch):
+        agent = FakeAgent(reply_text=_CARD_JSON)
+
+        async def fake_get():
+            return agent
+
+        monkeypatch.setattr(ana, "get_maritime_analysis_agent", fake_get)
+        recorder.reset_for_test()
+        try:
+            r = await ana.ainvoke_maritime_agent(_MATRIX, _SYNTHESIS)
+            span = _last_span("maritime_agent")
+        finally:
+            recorder.reset_for_test()
+        assert span is not None
+        assert span["ok"] is True
+        assert span["agent"] == "research" and span["stage_no"] == 2
+        assert span["name"] == "海防分析智能体"
+        # request = 注入 LLM 的完整 user 消息（矩阵行 + 综合标签）
+        assert "目标研判矩阵" in span["request"]["user_prompt"]
+        assert "T-17" in span["request"]["user_prompt"]
+        # response = AI 文案两键（与返回值一致）
+        assert span["response"]["headline"] == r["headline"]
+        assert span["response"]["synthesis_text"] == r["synthesis_text"]
+        assert span["output_summary"] == r["headline"]
+
+    async def test_invoke_failure_records_error_span(self, monkeypatch):
+        async def boom():
+            raise RuntimeError("构建失败")
+
+        monkeypatch.setattr(ana, "get_maritime_analysis_agent", boom)
+        recorder.reset_for_test()
+        try:
+            assert await ana.ainvoke_maritime_agent(_MATRIX, _SYNTHESIS) is None
+            span = _last_span("maritime_agent")
+        finally:
+            recorder.reset_for_test()
+        assert span is not None and span["ok"] is False
+        assert "invoke failed" in span["error_text"]
+        assert span["response"] is None
+
+    async def test_parse_failure_records_error_span(self, monkeypatch):
+        agent = FakeAgent(reply_text="随便聊聊")  # 非 JSON 文本
+
+        async def fake_get():
+            return agent
+
+        monkeypatch.setattr(ana, "get_maritime_analysis_agent", fake_get)
+        recorder.reset_for_test()
+        try:
+            assert await ana.ainvoke_maritime_agent(_MATRIX, _SYNTHESIS) is None
+            span = _last_span("maritime_agent")
+        finally:
+            recorder.reset_for_test()
+        assert span is not None and span["ok"] is False
+        assert "校验" in span["error_text"]  # 输出未过 AnalysisCardText 校验
 
 
 # ============ user message 组装（三段凭 checkpoint 记忆，无 facts 注入段） ============

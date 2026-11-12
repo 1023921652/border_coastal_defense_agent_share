@@ -262,7 +262,22 @@
       "Bash(PYTHONUTF8=1 uv run pytest \"app/tests/test_llm_providers.py::test_token_plan_build_params\" -q --tb=short)",
       "Bash(PYTHONUTF8=1 uv run pytest app/tests/test_coa_agent.py app/tests/test_llm_providers.py -q)",
       "Bash(PYTHONUTF8=1 uv run pytest app/tests/test_maritime_agent.py app/tests/test_voice_session.py app/tests/test_chat_completions.py app/tests/test_api_comprehensive.py app/tests/test_api_additional.py app/tests/test_user_preferences.py -q)",
-      "Bash(PYTHONUTF8=1 uv run pytest app/tests/test_coa_agent.py -q)"
+      "Bash(PYTHONUTF8=1 uv run pytest app/tests/test_coa_agent.py -q)",
+      "Bash(PYTHONUTF8=1 uv run pytest app/tests/test_insight_operator_log.py -q)",
+      "Bash(PYTHONUTF8=1 uv run pytest app/tests/test_insight_operator_log.py::test_endpoint_aggregates_state_and_detail -q)",
+      "Bash(PYTHONUTF8=1 uv run pytest app/tests/test_simulation.py -q)",
+      "Bash(PYTHONUTF8=1 uv run *)",
+      "Bash(pnpm typecheck *)",
+      "Bash(npx eslint *)",
+      "Bash(pnpm exec *)",
+      "Bash(taskkill //PID 33220 //T //F)",
+      "Bash(rm -f badtoken_resp.json notoken_resp.json scenario_check.json)",
+      "Bash(tail -5 \"C:\\\\Users\\\\th\\\\AppData\\\\Local\\\\Temp\\\\claude\\\\E-----border-coastal-defense-agent\\\\ca6a9b11-c9ab-4c07-ae95-5dfeaa01a893\\\\tasks\\\\buss1nyuo.output\")",
+      "Bash(grep -c \"已订阅\\\\|tracks-subscriber\" \"C:\\\\Users\\\\th\\\\AppData\\\\Local\\\\Temp\\\\claude\\\\E-----border-coastal-defense-agent\\\\ca6a9b11-c9ab-4c07-ae95-5dfeaa01a893\\\\tasks\\\\buss1nyuo.output\")",
+      "Bash(pnpm --filter web-ele lint)",
+      "Bash(pnpm --filter web-ele typecheck)",
+      "Bash(tasklist //FI \"PID eq 1252\" //FO CSV)",
+      "Bash(tasklist //FI \"PID eq 27252\" //FO CSV)"
     ]
   }
 }

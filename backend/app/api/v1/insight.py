@@ -1,0 +1,105 @@
+"""智能体分析透视大屏聚合端点（GET /api/v1/agent/insight/*）。
+
+admin「智能体透视」大屏（views/home/）的**唯一数据入口**：
+
+- ``GET /overview``：态势快照 + 智能体接口调用流水（W7），admin 1s 周期
+  轮询这一个接口——接口返回哪些字段前端就显示哪些（字段缺席即空态）。
+- ``GET /traces`` / ``GET /traces/{trace_id}/spans`` / ``GET /spans/{id}``：
+  L1 Trace 全链路透视（TraceOverlay 打开时 5s 轻量轮询消费）。
+
+数据源：
+- ``simulation_state.snapshot(since=-1, limit=1)``：tracks 航迹快照 /
+  latest_card 态势卡 / 剧本心跳（events 窗口恒 1 条最小化体积，本端点
+  不消费 events 增量）
+- ``app/trace``：span 落库后的读路径——overview 消费 a_interface_items
+  （agent IN operator/c2 的接口调用类流水），L1 三端点消费链路聚合查询
+
+各节独立 try/except——任一数据源故障只置该节空态（流水故障不拖垮态势
+数据，反之亦然），日志 WARN 不抛。
+
+鉴权 CurrentUser（admin 大屏为登录用户消费，区别于 /api/v1/c2/* 系统
+间免鉴权接口）；响应统一信封由 EnvelopeMiddleware 按前缀自动包装。
+"""
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Path, Query
+
+from app.auth.deps import CurrentUser
+from app.core.time import now_bj_naive
+from app.simulation.state import simulation_state
+from app.trace import repository as trace_repository
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/api/v1/agent/insight", tags=["insight"])
+
+
+@router.get("/overview")
+async def get_insight_overview(ctx: CurrentUser) -> dict:
+    """大屏聚合快照（admin 唯一轮询端点）：态势节 + 接口流水节。"""
+    data: dict[str, Any] = {
+        "ts": now_bj_naive().isoformat(),
+        "running": False,
+        "tick": 0,
+        "tracks": [],
+        "card": None,
+        "operator_log": {"items": []},
+    }
+
+    try:
+        snap = simulation_state.snapshot(since=-1, limit=1)
+        data["running"] = snap["running"]
+        data["tick"] = snap["tick"]
+        data["tracks"] = snap["tracks"]
+        data["card"] = snap["latest_card"]
+    except Exception:  # noqa: BLE001 —— 态势节故障不拖垮流水节
+        logger.warning("[insight] 态势快照聚合失败", exc_info=True)
+
+    try:
+        data["operator_log"] = {"items": await trace_repository.a_interface_items(50)}
+    except Exception:  # noqa: BLE001 —— 流水节故障不拖垮态势节
+        logger.warning("[insight] 接口流水聚合失败", exc_info=True)
+
+    return data
+
+
+@router.get("/traces")
+async def list_traces(
+    ctx: CurrentUser,
+    limit: int = Query(default=20, ge=1, le=100),
+) -> dict:
+    """L1 最近链路列表（trace_id / span 数 / 阶段覆盖 / 起止 / 根摘要）。"""
+    try:
+        return {"items": await trace_repository.atraces(limit)}
+    except Exception:  # noqa: BLE001 —— 查询故障空态降级，不炸 overlay
+        logger.warning("[insight] traces 查询失败", exc_info=True)
+        return {"items": []}
+
+
+@router.get("/traces/{trace_id}/spans")
+async def list_trace_spans(
+    ctx: CurrentUser,
+    trace_id: str = Path(max_length=64),
+) -> dict:
+    """L1 单链路全部 span（除 payload_json 控体积；详情走 /spans/{id}）。"""
+    try:
+        return {"trace_id": trace_id, "items": await trace_repository.aspans_by_trace(trace_id)}
+    except Exception:  # noqa: BLE001
+        logger.warning("[insight] spans 查询失败 trace_id=%s", trace_id, exc_info=True)
+        return {"trace_id": trace_id, "items": []}
+
+
+@router.get("/spans/{span_id}")
+async def get_span_detail(ctx: CurrentUser, span_id: int) -> dict:
+    """L1 单 span 详情（含 payload_json：request/response/attributes 原文）。"""
+    try:
+        span = await trace_repository.aspan_detail(span_id)
+    except Exception:  # noqa: BLE001
+        logger.warning("[insight] span 详情查询失败 id=%s", span_id, exc_info=True)
+        raise HTTPException(status_code=500, detail="span 详情查询失败")
+    if span is None:
+        raise HTTPException(status_code=404, detail="span 不存在或已过期")
+    return span

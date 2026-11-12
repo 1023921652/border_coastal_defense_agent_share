@@ -1,0 +1,227 @@
+"""trace_spans async SQL DAO（无业务逻辑）。
+
+风格参照 app/situation/repository.py：SQL 错误抛原异常由 caller 决策
+（recorder flusher WARN 续跑 / insight 端点独立 try/except 置空态）。
+
+租户语义（写入方决定，镜像 situation 铁律）：span 由后台链路产出，
+读写一律固定 tracks_system_tenant_id，不取调用方 contextvar。
+
+查询路径：
+- W7 接口流水：idx_agent_id（agent IN operator/c2 + ORDER BY id DESC）
+- L1 trace 列表：GROUP BY trace_id（先聚合取最近 trace，再取每链路
+  首 span 作根摘要，两次查询 Python 拼装——避免窗口函数依赖）
+- L1 span 列表 / 详情：idx_trace（trace_id, id）
+"""
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from sqlalchemy import delete, func, insert, select, text
+
+from app.core.config import settings
+from app.db.mysql.session import async_session_factory
+from app.trace.models import TraceSpan
+
+logger = logging.getLogger(__name__)
+
+# W7「智能体数据访问监控」数据面：接口调用类 agent（root/分析类 span 不进 W7）
+_INTERFACE_AGENTS = ("operator", "c2")
+
+
+async def abatch_insert(rows: list[dict]) -> None:
+    """批量写入 span（单事务 add_all；失败抛原异常由 flusher 回滚重试）。"""
+    if not rows:
+        return
+    async with async_session_factory() as s:
+        await s.execute(insert(TraceSpan), rows)
+        await s.commit()
+
+
+async def adelete_expired(retention_days: int, *, limit: int = 5000) -> int:
+    """删除超保留期的 span（LIMIT 分批；返回本批删除条数）。"""
+    async with async_session_factory() as s:
+        result = await s.execute(
+            delete(TraceSpan)
+            .where(
+                TraceSpan.ts < func.date_sub(func.now(), text(f"INTERVAL {int(retention_days)} DAY")),
+                TraceSpan.enterprise_id == settings.tracks_system_tenant_id,
+            )
+            .limit(limit)
+        )
+        await s.commit()
+    return int(result.rowcount or 0)
+
+
+async def a_interface_items(limit: int = 50) -> list[dict]:
+    """W7 接口流水：接口调用类 span 摘要倒序（前端 OperatorLogItem 兼容结构）。"""
+    async with async_session_factory() as s:
+        rows = await s.execute(
+            select(
+                TraceSpan.id,
+                TraceSpan.ts,
+                TraceSpan.interface,
+                TraceSpan.target_id,
+                TraceSpan.duration_ms,
+                TraceSpan.ok,
+                TraceSpan.error_text,
+            )
+            .where(
+                TraceSpan.agent.in_(_INTERFACE_AGENTS),
+                TraceSpan.enterprise_id == settings.tracks_system_tenant_id,
+            )
+            .order_by(TraceSpan.id.desc())
+            .limit(limit)
+        )
+    return [
+        {
+            "seq": r.id,
+            "ts": r.ts.isoformat(),
+            "operator": r.interface,
+            "tid": r.target_id,
+            "duration_ms": r.duration_ms,
+            "ok": bool(r.ok),
+            "error": r.error_text,
+        }
+        for r in rows
+    ]
+
+
+async def atraces(limit: int = 20) -> list[dict]:
+    """L1 trace 列表：每链路聚合（span 数/起止/阶段覆盖/失败数）+ 首 span 根摘要。"""
+    eid = settings.tracks_system_tenant_id
+    async with async_session_factory() as s:
+        agg_rows = await s.execute(
+            select(
+                TraceSpan.trace_id,
+                func.count(TraceSpan.id).label("span_count"),
+                func.min(TraceSpan.id).label("first_id"),
+                func.min(TraceSpan.ts).label("started_at"),
+                func.max(TraceSpan.ts).label("ended_at"),
+                func.sum(
+                    # MySQL 布尔求和（ok=0 计 1）；text 表达式避免方言渲染差异
+                    text("CASE WHEN ok = 0 THEN 1 ELSE 0 END")
+                ).label("fail_count"),
+                func.group_concat(func.distinct(TraceSpan.stage_no)).label("stages"),
+            )
+            .where(
+                TraceSpan.trace_id.is_not(None),
+                TraceSpan.enterprise_id == eid,
+            )
+            .group_by(TraceSpan.trace_id)
+            .order_by(func.max(TraceSpan.id).desc())
+            .limit(limit)
+        )
+        aggs = agg_rows.all()
+        if not aggs:
+            return []
+        first_ids = [a.first_id for a in aggs]
+        root_rows = await s.execute(
+            select(
+                TraceSpan.id,
+                TraceSpan.trace_id,
+                TraceSpan.interface,
+                TraceSpan.name,
+                TraceSpan.input_summary,
+                TraceSpan.output_summary,
+                TraceSpan.ok,
+                TraceSpan.task_id,
+            )
+            .where(TraceSpan.id.in_(first_ids))
+        )
+    roots: dict[str, Any] = {r.trace_id: r for r in root_rows}
+    traces: list[dict] = []
+    for a in aggs:
+        root = roots.get(a.trace_id)
+        traces.append(
+            {
+                "trace_id": a.trace_id,
+                "span_count": int(a.span_count or 0),
+                "fail_count": int(a.fail_count or 0),
+                "stages": sorted(int(x) for x in str(a.stages or "").split(",") if x.strip().isdigit()),
+                "started_at": a.started_at.isoformat() if a.started_at else None,
+                "ended_at": a.ended_at.isoformat() if a.ended_at else None,
+                "root_interface": root.interface if root else None,
+                "root_name": root.name if root else None,
+                "input_summary": root.input_summary if root else None,
+                "output_summary": root.output_summary if root else None,
+                "ok": bool(root.ok) if root else True,
+                "task_id": root.task_id if root else None,
+            }
+        )
+    return traces
+
+
+async def aspans_by_trace(trace_id: str) -> list[dict]:
+    """L1 单链路 span 列表（除 payload_json 控体积；详情按 id 单查）。"""
+    async with async_session_factory() as s:
+        rows = await s.execute(
+            select(
+                TraceSpan.id,
+                TraceSpan.stage_no,
+                TraceSpan.agent,
+                TraceSpan.interface,
+                TraceSpan.name,
+                TraceSpan.target_id,
+                TraceSpan.task_id,
+                TraceSpan.ok,
+                TraceSpan.duration_ms,
+                TraceSpan.input_summary,
+                TraceSpan.output_summary,
+                TraceSpan.error_text,
+                TraceSpan.ts,
+            )
+            .where(
+                TraceSpan.trace_id == trace_id,
+                TraceSpan.enterprise_id == settings.tracks_system_tenant_id,
+            )
+            .order_by(TraceSpan.id.asc())
+        )
+    return [
+        {
+            "id": r.id,
+            "stage_no": r.stage_no,
+            "agent": r.agent,
+            "interface": r.interface,
+            "name": r.name,
+            "target_id": r.target_id,
+            "task_id": r.task_id,
+            "ok": bool(r.ok),
+            "duration_ms": r.duration_ms,
+            "input_summary": r.input_summary,
+            "output_summary": r.output_summary,
+            "error": r.error_text,
+            "ts": r.ts.isoformat(),
+        }
+        for r in rows
+    ]
+
+
+async def aspan_detail(span_id: int) -> dict | None:
+    """L1 单 span 详情（含 payload_json 原文）；不存在返 None。"""
+    async with async_session_factory() as s:
+        row = await s.scalar(
+            select(TraceSpan).where(
+                TraceSpan.id == span_id,
+                TraceSpan.enterprise_id == settings.tracks_system_tenant_id,
+            )
+        )
+    if not row:
+        return None
+    return {
+        "id": row.id,
+        "trace_id": row.trace_id,
+        "stage_no": row.stage_no,
+        "agent": row.agent,
+        "interface": row.interface,
+        "name": row.name,
+        "target_id": row.target_id,
+        "task_id": row.task_id,
+        "ok": bool(row.ok),
+        "duration_ms": row.duration_ms,
+        "input_summary": row.input_summary,
+        "output_summary": row.output_summary,
+        "error": row.error_text,
+        "payload": row.payload_json,
+        "ts": row.ts.isoformat(),
+    }

@@ -9,8 +9,8 @@ const routes: RouteRecordRaw[] = [
     name: 'Home',
     component: BasicLayout,
     meta: {
-      icon: 'lucide:home',
-      title: '概览',
+      icon: 'lucide:radar',
+      title: '智能体透视',
     },
     redirect: '/home/index',
     children: [
@@ -19,7 +19,7 @@ const routes: RouteRecordRaw[] = [
         name: 'HomePage',
         component: HomePage,
         meta: {
-          title: '概览',
+          title: '智能体透视',
         },
       },
     ],

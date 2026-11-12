@@ -85,6 +85,38 @@ async def test_401_envelope(async_client):
     assert body["message"]
 
 
+async def test_401_invalid_token_envelope(async_client):
+    """401 信封（带无效 token）：JWT 解码失败 → 401 + 40102 + data=null。
+
+    回归守护：曾因 auth deps 抛 detail.code 为字符串枚举，信封 handler
+    int() 崩成 500（2026-11-12 事故，前端 refresh 链失活）。
+    """
+    r = await async_client.get(
+        "/api/v1/c2/state", headers={"Authorization": "Bearer not.a.jwt"}
+    )
+    assert r.status_code == 401
+    body = r.json()
+    assert set(body) == {"code", "message", "data"}
+    assert body["code"] == 40102
+    assert body["data"] is None
+    assert body["message"]
+
+
+def test_envelope_code_fallback_on_non_numeric_code():
+    """兜底：detail.code 非数字时回退状态码中央映射不抛（handler 永不 500）。"""
+    from app.core.errors import _envelope_code_and_message
+
+    # 字符串枚举 → 回退 40101（曾直接 int() 抛 ValueError）
+    code, message = _envelope_code_and_message(
+        401, {"code": "invalid_token", "message": "x"}
+    )
+    assert code == 40101
+    assert message == "x"
+    # 数字字符串宽松兼容；int 直通
+    assert _envelope_code_and_message(404, {"code": "40402"})[0] == 40402
+    assert _envelope_code_and_message(403, {"code": 40303})[0] == 40303
+
+
 async def test_v1_openai_error_format_unchanged(async_client):
     """分流守护：/v1/chat 坏请求仍为 OpenAI {"error"} 体，不被信封串染。"""
     r = await async_client.post("/v1/chat/completions", json={})

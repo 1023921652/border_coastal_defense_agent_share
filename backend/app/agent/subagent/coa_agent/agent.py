@@ -24,6 +24,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 from typing import Any, Dict, Optional
 
 from langchain.agents import create_agent
@@ -50,6 +51,7 @@ from app.agent.subagent.coa_agent.tactics import format_tactics_md
 from app.agent.subagent.coa_agent.tools import generate_coa
 from app.c2.knowledge import get_tactics
 from app.core.config import settings
+from app.trace import recorder
 
 logger = logging.getLogger(__name__)
 
@@ -305,6 +307,8 @@ async def invoke_coa_agent(situation_md: str, knowledge_md: str = "") -> dict:
     user 消息组装：战术库（静态）+ 知识库（实时参数，弹药量需最新）+ 态势摘要。
     解析或归一失败 raise CoaAgentError（无 md 保底，service 层转 error 帧）；
     其他失败（构建/LLM/超时/空输出）同样抛 CoaAgentError；成功后走记忆滑窗。
+    L1 树「处置方案·方案生成智能体」节点 span：成功/失败单出口记录
+    （record 永不抛；失败 record 后原样 re-raise，service error 帧语义零改动）。
     """
     # 战术格式化
     parts = [format_tactics_md()]
@@ -312,28 +316,53 @@ async def invoke_coa_agent(situation_md: str, knowledge_md: str = "") -> dict:
         parts.append(knowledge_md)
     parts.append(situation_md)
     user_content = "\n\n".join(parts)
+    t0 = time.perf_counter()
+
+    async def _run() -> dict:
+        try:
+            agent = await get_coa_agent()
+            config = _agent_config()
+            async with propagate_tenant_context_from_config(config):
+                final = await asyncio.wait_for(
+                    agent.ainvoke(
+                        {"messages": [HumanMessage(content=user_content)]}, config=config
+                    ),
+                    timeout=settings.coa_agent_timeout_sec,
+                )
+        except Exception as e:
+            raise CoaAgentError(f"invoke failed: {type(e).__name__}: {e}", cause=e) from e
+        text = _last_ai_text(final).strip()
+        if not text:
+            raise CoaAgentError("invoke returned empty answer")
+        # thread 记忆滑窗：按完整轮删最老消息
+        await _prune_memory(agent)
+        parsed = _parse_structured(text)
+        if parsed is None:
+            logger.warning("[coa-agent] 结构化输出解析失败（整包拒绝）")
+            raise CoaAgentError("structured output parse failed")
+        normalized = _normalize_structured(parsed)
+        if normalized is None:
+            raise CoaAgentError("structured output normalize failed: no valid tactic")
+        return normalized.model_dump()
+
+    structured: Optional[dict] = None
+    err: Optional[str] = None
     try:
-        agent = await get_coa_agent()
-        config = _agent_config()
-        async with propagate_tenant_context_from_config(config):
-            final = await asyncio.wait_for(
-                agent.ainvoke(
-                    {"messages": [HumanMessage(content=user_content)]}, config=config
-                ),
-                timeout=settings.coa_agent_timeout_sec,
-            )
-    except Exception as e:
-        raise CoaAgentError(f"invoke failed: {type(e).__name__}: {e}", cause=e) from e
-    text = _last_ai_text(final).strip()
-    if not text:
-        raise CoaAgentError("invoke returned empty answer")
-    # thread 记忆滑窗：按完整轮删最老消息
-    await _prune_memory(agent)
-    parsed = _parse_structured(text)
-    if parsed is None:
-        logger.warning("[coa-agent] 结构化输出解析失败（整包拒绝）")
-        raise CoaAgentError("structured output parse failed")
-    normalized = _normalize_structured(parsed)
-    if normalized is None:
-        raise CoaAgentError("structured output normalize failed: no valid tactic")
-    return normalized.model_dump()
+        structured = await _run()
+    except CoaAgentError as e:
+        err = str(e)
+        raise
+    finally:
+        recorder.record_span(
+            interface="coa_agent", name="方案生成智能体", agent="plan", stage_no=4,
+            ok=structured is not None,
+            duration_ms=(time.perf_counter() - t0) * 1000,
+            input_summary=(situation_md.strip().splitlines() or [""])[0][:60] or None,
+            output_summary=(
+                f"{len(structured.get('targets') or [])} 目标指令" if structured else None
+            ),
+            request={"user_prompt": user_content},
+            response=structured,
+            error=err,
+        )
+    return structured

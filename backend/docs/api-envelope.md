@@ -28,8 +28,14 @@
 | 0 | 2xx | success | 全部成功 |
 | 40001 | 422 | `参数校验失败：{loc 首条摘要}` | 全部（pydantic 校验 + 手动空串校验） |
 | 40002 | 400 | 端点自定义（如「该态势尚无处置方案，不能终结」） | task-complete 等业务拒绝 |
-| 40101 | 401 | auth deps 现有 detail | 鉴权端点（c2 state/script + PUT coa；其余 agent 端点 2026-11 起免鉴权，认证预留） |
+| 40101 | 401 | Not authenticated（无 token，oauth2 auto_error） | 鉴权端点（c2 state/script + PUT coa；其余 agent 端点 2026-11 起免鉴权，认证预留） |
+| 40102 | 401 | `token invalid: ...`（签名错误/过期等解码失败，reason=invalid_token） | 同上 |
+| 40103 | 401 | `access token required`（token type 非 access，reason=wrong_token_type） | 同上 |
+| 40104 | 401 | `missing claims: ...`（claims 缺失/畸形，reason=malformed_token） | 同上 |
+| 40105 | 401 | token 已撤销（jti 黑名单 / 用户级强制登出，reason=token_revoked） | 同上 |
 | 40301 | 403 | 无访问权限 | 预留 |
+| 40302 | 403 | `scope '...' required`（require_scope，reason=insufficient_scope） | 挂 scope 校验的端点 |
+| 40303 | 403 | `token tenant does not match path enterprise`（assert_tenant，reason=cross_tenant） | 带 eid 路径校验端点 |
 | 40401 | 404 | 端点自定义（如「态势记录不存在或已过期」） | coa PUT / task-complete / report-review |
 | 41301 | 413 | 单批航迹目标超上限 | tracks/publish |
 | 42901 | 429 | 请求过于频繁 | 预留（限流挂载时启用） |
@@ -38,6 +44,10 @@
 
 细分逃生舱：端点 `raise HTTPException(status_code, detail={"code": 40402, "message": "..."})`
 时 dict 内 code/message 优先于状态码映射（`errors.py::_envelope_code_and_message`）。
+**code 必须是 int 业务码**（数字字符串宽松兼容）；非数字值（字符串枚举等）
+自动回退状态码中央映射 + WARN 日志，handler 自身绝不 500。auth deps 的
+401xx/403xx 抛点另附 `reason` 字符串枚举字段（机器可读细分，仅存在于
+非信封路径的 `{"detail": ...}` 内，信封三键结构不透出）。
 
 ## 路径映射（2026-11 从 /api/v3 迁移，直接切换无兼容期）
 

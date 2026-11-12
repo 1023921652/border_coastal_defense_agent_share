@@ -17,8 +17,30 @@ from app.agent.subagent.maritime.graph import get_maritime_app
 from app.agent.tracks.window import track_registry
 from app.core.config import settings
 from app.core.time import now_bj_aware
+from app.trace import context as trace_context
+from app.trace import recorder
 
 logger = logging.getLogger(__name__)
+
+
+def _record_round(
+    *, trace_id: str, ok: bool, elapsed_sec: float, tid_count: int,
+    final: Optional[dict] = None, error: Optional[Exception] = None,
+) -> None:
+    """研判轮次 root span（阶段Ⅱ；trace_id=thread_id 与 checkpointer 互查）。"""
+    card = (final or {}).get("card") or {}
+    recorder.record_span(
+        interface="maritime_round", name="研判轮次", agent="research", stage_no=2,
+        trace_id=trace_id, ok=ok, duration_ms=elapsed_sec * 1000,
+        input_summary=f"时间窗 {tid_count} 目标",
+        output_summary=(
+            f"priority={final.get('priority') or 'N/A'} sid={card.get('situation_id') or '-'}"
+            if final else None
+        ),
+        task_id=card.get("situation_id"),
+        attributes={"thread_id": trace_id},
+        error=str(error) if error else None,
+    )
 
 
 async def ainvoke_maritime() -> dict:
@@ -44,41 +66,66 @@ async def ainvoke_maritime() -> dict:
     # 该轮完整 state（调试用）；无 checkpointer 时 config 无害。
     # 绝对禁止固定 thread——会从上次 checkpoint 恢复叠加旧 state
     # （merge_dicts reducer 累积旧目标）。
+    # trace 上下文以 thread_id 为 trace_id（L1 全链路视图锚点）——图内
+    # Send fanout 子 task 按 PEP 567 复制 context，算子 span 自动挂本轮。
     thread_id = "maritime-graph-" + now_bj_aware().strftime("%Y%m%d-%H%M%S-%f")[:-3]
+    token = trace_context.set_trace(thread_id)
     try:
-        final = await asyncio.wait_for(
-            (await get_maritime_app()).ainvoke(
-                {
-                    "targets": [],
-                    "intent_results": {},
-                    "threat_results": {},
-                    "matrix": {},
-                    "priority": "",
-                    "synthesis": {},
-                    "card_targets": [],
-                    "agent_result": None,
-                    "analysis_md": None,
-                    "card": None,
-                },
-                config={"configurable": {"thread_id": thread_id}},
-            ),
-            timeout=settings.maritime_graph_timeout_sec,
-        )
-    except asyncio.TimeoutError as e:
-        logger.warning("[maritime] 整图超时 %.0fs", settings.maritime_graph_timeout_sec)
-        raise MaritimeTimeoutError(
-            f"海防研判超过 {settings.maritime_graph_timeout_sec:.0f}s 墙钟", cause=e
-        ) from e
-    except MaritimeError:
-        raise
-    except Exception as e:
-        logger.exception("[maritime] 图执行失败")
-        raise wrap_unknown(e) from e
+        try:
+            final = await asyncio.wait_for(
+                (await get_maritime_app()).ainvoke(
+                    {
+                        "targets": [],
+                        "intent_results": {},
+                        "threat_results": {},
+                        "matrix": {},
+                        "priority": "",
+                        "synthesis": {},
+                        "card_targets": [],
+                        "agent_result": None,
+                        "analysis_md": None,
+                        "card": None,
+                    },
+                    config={"configurable": {"thread_id": thread_id}},
+                ),
+                timeout=settings.maritime_graph_timeout_sec,
+            )
+        except asyncio.TimeoutError as e:
+            logger.warning("[maritime] 整图超时 %.0fs", settings.maritime_graph_timeout_sec)
+            _record_round(
+                trace_id=thread_id, ok=False,
+                elapsed_sec=time.monotonic() - started,
+                tid_count=len(tids), error=e,
+            )
+            raise MaritimeTimeoutError(
+                f"海防研判超过 {settings.maritime_graph_timeout_sec:.0f}s 墙钟", cause=e
+            ) from e
+        except MaritimeError as e:
+            _record_round(
+                trace_id=thread_id, ok=False,
+                elapsed_sec=time.monotonic() - started,
+                tid_count=len(tids), error=e,
+            )
+            raise
+        except Exception as e:
+            logger.exception("[maritime] 图执行失败")
+            _record_round(
+                trace_id=thread_id, ok=False,
+                elapsed_sec=time.monotonic() - started,
+                tid_count=len(tids), error=e,
+            )
+            raise wrap_unknown(e) from e
+    finally:
+        trace_context.reset_trace(token)
 
     elapsed = time.monotonic() - started
     logger.info(
         "[maritime] done: targets=%d priority=%s elapsed=%.1fs",
         len(final.get("targets") or []), final.get("priority") or "N/A", elapsed,
+    )
+    _record_round(
+        trace_id=thread_id, ok=True, elapsed_sec=elapsed,
+        tid_count=len(tids), final=final,
     )
     return {
         "matrix": final.get("matrix") or {},

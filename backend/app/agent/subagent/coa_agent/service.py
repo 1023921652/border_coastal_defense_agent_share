@@ -36,6 +36,8 @@ from app.situation.repository import (
     get_coa_record,
     update_coa,
 )
+from app.trace import context as trace_context
+from app.trace import recorder
 
 logger = logging.getLogger(__name__)
 
@@ -159,9 +161,31 @@ async def generate_and_dispatch(
             # 去重键只按 sid：同一态势生成中不比较指令差异，防连点双 LLM
             return f"态势 {situation_id} 的处置方案正在生成中，请稍候。"
         _in_flight.add(situation_id)
+    # trace 上下文在 task 运行期 set（阶段Ⅳ 方案生成链路锚点）：_generate 内
+    # 的算子/c2 接口 span（generate_coa 工具 + 推帧）自动挂本链路
+    trace_id = trace_context.new_trace_id("coa")
+    token = trace_context.set_trace(trace_id)
+    t0 = time.monotonic()
     try:
-        return await _generate(situation_id, suggestion, constraints)
+        result = await _generate(situation_id, suggestion, constraints)
+        ok = not result.startswith("⚠️")
+        recorder.record_span(
+            interface="coa_round", name="方案生成轮次", agent="plan", stage_no=4,
+            trace_id=trace_id, ok=ok, task_id=situation_id,
+            duration_ms=(time.monotonic() - t0) * 1000,
+            input_summary=(
+                f"sid={situation_id}"
+                + (f" 指令={suggestion[:60]}" if suggestion else "")
+                + (f" 约束={constraints[:60]}" if constraints else "")
+            ),
+            output_summary=result[:200] if ok else None,
+            error=None if ok else result,
+            request={"situation_id": situation_id, "suggestion": suggestion,
+                     "constraints": constraints},
+        )
+        return result
     finally:
+        trace_context.reset_trace(token)
         async with _in_flight_lock:
             _in_flight.discard(situation_id)
 

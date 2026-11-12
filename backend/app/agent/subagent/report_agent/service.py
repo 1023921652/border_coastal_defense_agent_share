@@ -21,12 +21,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 
 from app.agent.subagent.coa_agent.render import format_structured_plan
 from app.agent.subagent.report_agent.agent import ainvoke_report_agent
 from app.agent.subagent.report_agent.exceptions import ReportAgentError
 from app.c2 import client as c2
 from app.situation.repository import get_coa_record, update_report
+from app.trace import context as trace_context
+from app.trace import recorder
 
 logger = logging.getLogger(__name__)
 
@@ -76,14 +79,31 @@ async def generate_and_dispatch(situation_id: str) -> None:
             logger.info("[report] 简报生成中去重跳过 sid=%s", situation_id)
             return
         _in_flight.add(situation_id)
+    # trace 上下文在 task 运行期 set（阶段Ⅵ 任务终结链路锚点）：_generate 内
+    # 的 c2 日志拉取 / 简报帧推送 span 自动挂本链路
+    trace_id = trace_context.new_trace_id("report")
+    token = trace_context.set_trace(trace_id)
+    t0 = time.monotonic()
     try:
-        await _generate(situation_id)
+        md = await _generate(situation_id)
+        recorder.record_span(
+            interface="report_round", name="任务简报生成", agent="report", stage_no=6,
+            trace_id=trace_id, ok=md is not None, task_id=situation_id,
+            duration_ms=(time.monotonic() - t0) * 1000,
+            input_summary=f"sid={situation_id}",
+            output_summary=(f"简报 {len(md)} 字" if md else None),
+            error=None if md else "生成失败（error 帧，原因见链路内 span）",
+            request={"situation_id": situation_id},
+        )
     finally:
+        trace_context.reset_trace(token)
         async with _in_flight_lock:
             _in_flight.discard(situation_id)
 
 
-async def _generate(situation_id: str) -> None:
+async def _generate(situation_id: str) -> str | None:
+    """生成简报；成功返 md 文本，失败（已推 error 帧）返 None——返回值仅供
+    root span 记 ok 态，控制流与既有语义零改动。"""
     # 1. 查态势整行（get_coa_record 一次取全：card_json + 结构化指令同行；
     #    不存在/DB 故障统一走 error 帧）
     try:
@@ -91,10 +111,10 @@ async def _generate(situation_id: str) -> None:
     except Exception:  # noqa: BLE001 —— 核心永不抛
         logger.exception("[report] 态势记录查询失败 sid=%s", situation_id)
         await _try_publish_error(situation_id, "态势记录查询失败，请稍后重试")
-        return
+        return None
     if record is None:
         await _try_publish_error(situation_id, f"态势 {situation_id} 不存在或已过期")
-        return
+        return None
     card = record.get("card_json") or {}
     # 处置指令读取：指挥员修改版优先（实际下发的是它），回落生成版
     plan = record.get("coa_override_json") or record.get("coa_structured_json")
@@ -103,14 +123,14 @@ async def _generate(situation_id: str) -> None:
         await _try_publish_error(
             situation_id, f"态势 {situation_id} 尚无处置方案，无法生成简报"
         )
-        return
+        return None
 
     # 2. 拉任务执行过程日志（c2 GET 回环；None=未知态势/指控故障 → error 帧）
     task_log = await c2.fetch_task_log(situation_id)
     if not task_log:
         logger.warning("[report] 任务执行日志拉取失败 sid=%s", situation_id)
         await _try_publish_error(situation_id, "任务执行日志获取失败，请稍后重试")
-        return
+        return None
 
     # 3. 文书与报告生成智能体（日志 + 处置指令注入 HumanMessage → 简报 md）
     try:
@@ -120,7 +140,7 @@ async def _generate(situation_id: str) -> None:
     except ReportAgentError as e:
         logger.warning("[report] 简报生成失败 sid=%s: %s", situation_id, e.detail)
         await _try_publish_error(situation_id, "任务简报生成失败，请稍后重试或联系运维")
-        return
+        return None
 
     # 4. 回填 MySQL（同行 report_md；失败仅 WARN——简报已生成，推送不阻塞）
     try:
@@ -146,3 +166,4 @@ async def _generate(situation_id: str) -> None:
         )
     else:
         logger.info("[report] 简报已生成下发 sid=%s len=%d", situation_id, len(md))
+    return md

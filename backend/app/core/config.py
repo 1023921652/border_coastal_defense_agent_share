@@ -434,6 +434,13 @@ class Settings(BaseSettings):
     tracks_system_tenant_id: int = 1
     tracks_system_user_id: int = 1
 
+    # ============ 全链路 Trace（app/trace/，span 持久化 MySQL）============
+    trace_enabled: bool = True                # 总开关（关=埋点零开销直返）
+    trace_flush_interval_sec: float = 3.0     # 后台批量写库周期（秒）
+    trace_retention_days: int = 3             # span 保留天数（0=禁用 GC）；日增 3-5 万行
+    trace_gc_interval_sec: float = 600.0      # GC 检查周期（秒，内嵌 flusher）
+    trace_span_json_max_bytes: int = 1048576  # 单 span payload 上限（1MB，超限逐级降载；tracks_window 全量快照 2 目标≈200KB，10 目标内不触发降载）
+
     # ============ 指控平台仿真数据源（app/simulation/knowledge.py）============
     # 想定/知识库真相源的文件覆盖：非空则启动期加载 .json/.yml/.yaml，
     # pydantic 校验失败拒绝启动（fail-fast）；空则用内置常量 DEFAULT_*

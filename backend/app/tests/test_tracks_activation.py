@@ -250,6 +250,19 @@ class TestSubscriber:
         assert await track_registry.target_ids() == []
         assert act_mod._last_push_ts > 0.0
 
+    async def test_watchdog_ping_distinguishes_connection_health(self):
+        # 看门狗探活：ping 正常 → 连接健康（上游停推不空转重建）；ping 异常 → 真坏
+        class _OkPubSub:
+            async def ping(self):
+                return True
+
+        class _BadPubSub:
+            async def ping(self):
+                raise ConnectionError("broken")
+
+        assert await sub_mod._connection_alive(_OkPubSub()) is True
+        assert await sub_mod._connection_alive(_BadPubSub()) is False
+
 
 # ============ worker 锁维护（activator）：active 续期/降级 / passive 接管 ============
 
