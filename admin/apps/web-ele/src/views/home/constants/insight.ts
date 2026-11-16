@@ -46,12 +46,18 @@ export const PRIORITY_COLORS: Record<string, string> = {
   P2: '#00E5FF',
 };
 
-/** 算子/c2 接口短名 → 中文（W7 流水 + L1 span 名兜底展示） */
+/** 算子/c2 接口短名 → 中文（W7 流水 + L1 span 名兜底 + W1 任务流水环节名） */
 export const OPERATOR_LABELS: Record<string, string> = {
   assess_intent: '意图研判',
   evaluate_threat: '威胁评估',
   assess_situation: '态势综合',
   generate_defense_plan: '方案生成',
+  maritime_round: '研判轮次',
+  tracks_window: '航迹窗口',
+  maritime_analyze: '定级与AI文案',
+  maritime_agent: '海防分析智能体',
+  coa_agent: '方案生成智能体',
+  report_agent: '任务简报智能体',
   c2_push_card: '态势卡推送',
   c2_push_coa: '方案结果推送',
   c2_push_report: '任务简报推送',

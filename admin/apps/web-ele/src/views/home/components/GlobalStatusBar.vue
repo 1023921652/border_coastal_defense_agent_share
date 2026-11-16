@@ -43,6 +43,21 @@ const statusMeta = computed(() => {
 const generatedTime = computed(
   () => (props.card?.generated_at ?? '').slice(11, 19) || '--:--:--',
 );
+
+/** 综合态势告警汇聚（渠道划分：全局 alerts 在前 + 逐目标 alerts 保序去重） */
+const alertList = computed<string[]>(() => {
+  const synthesis = props.card?.synthesis;
+  const raw: string[] = [];
+  const globalAlerts = synthesis?.alerts;
+  if (Array.isArray(globalAlerts)) raw.push(...globalAlerts);
+  const summaries = synthesis?.target_summaries;
+  if (Array.isArray(summaries)) {
+    for (const s of summaries) {
+      if (Array.isArray(s?.alerts)) raw.push(...s.alerts);
+    }
+  }
+  return [...new Set(raw.filter((a) => typeof a === 'string' && a))];
+});
 const priorityColor = computed(() => {
   const p = props.card?.priority;
   return p === 'P0' ? '#FF4757' : (p === 'P1' ? '#FF9F43' : '#00E5FF');
@@ -87,6 +102,17 @@ onUnmounted(() => {
           全局威胁 · {{ card.synthesis.global_level_label }}
         </span>
         <span class="headline" :title="card.headline">{{ card.headline }}</span>
+        <span
+          v-if="alertList.length > 0"
+          class="alert-ticker"
+          :title="alertList.join('\n')"
+        >
+          <i class="alert-ticker__icon">⚠</i>
+          <span class="alert-ticker__text">{{ alertList[0] }}</span>
+          <b v-if="alertList.length > 1" class="alert-ticker__count num">
+            +{{ alertList.length - 1 }}
+          </b>
+        </span>
         <span class="gentime num">{{ generatedTime }}</span>
       </template>
       <span v-else class="waiting">等待态势推送…</span>
@@ -189,6 +215,44 @@ onUnmounted(() => {
   flex-shrink: 0;
   font-size: 12px;
   color: var(--txt-dim);
+}
+
+/* 综合态势告警 ticker（无告警时不渲染、不占位） */
+.alert-ticker {
+  display: flex;
+  flex-shrink: 0;
+  gap: 5px;
+  align-items: center;
+  max-width: 30%;
+  padding: 1px 8px;
+  background: rgba(255, 71, 87, 0.1);
+  border: 1px solid rgba(255, 71, 87, 0.45);
+  border-radius: 2px;
+}
+
+.alert-ticker__icon {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-style: normal;
+  color: #ff4757;
+}
+
+.alert-ticker__text {
+  overflow: hidden;
+  font-size: 11.5px;
+  color: #ff6b78;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.alert-ticker__count {
+  flex-shrink: 0;
+  padding: 0 4px;
+  font-size: 10px;
+  font-weight: 700;
+  color: #ffb3ba;
+  background: rgba(255, 71, 87, 0.22);
+  border-radius: 2px;
 }
 
 .waiting {

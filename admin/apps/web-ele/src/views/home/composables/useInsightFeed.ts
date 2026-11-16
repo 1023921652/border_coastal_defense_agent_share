@@ -12,11 +12,16 @@ import { TARGET_COLORS } from '../constants/insight';
 /**
  * 智能体透视大屏数据入口：单接口单请求轮询 + 焦点派生。
  *
- * 与 useSimulationFeed 的差异（范式沿用：inFlight 防重入 + 每拍
- * AbortController + FAIL_THRESHOLD=3 降级 2s 慢轮询 + onUnmounted 清理 +
- * isAbortError 静默）：
- * - 数据全部来自聚合端点 GET /v1/agent/insight/overview（每拍唯一请求），
- *   不维护 cursor/timeline/coa/report——字段缺席即空态。
+ * 数据渠道严格划分（与渲染区块一一对应）：
+ * - 目标队列/威胁矩阵/W1 行身份基座 ← window_targets（track_registry 实时，
+ *   与研判链 graph 同源；friendly 已滤）；
+ * - 意图/威胁叠加列 ← pipeline.intents/threats（最新研判轮算子 span 输出）；
+ * - W2 ← focusIntent、W3 ← focusThreat + focusFeatures（特征提取属意图算子）；
+ * - 综合态势/告警 ticker ← card（态势综合算子）；
+ * - 海图 tracks ← 仿真推送原文（与研判窗口正交）。
+ *
+ * 轮询范式沿用 useSimulationFeed：inFlight 防重入 + 每拍 AbortController +
+ * FAIL_THRESHOLD=3 降级 2s 慢轮询 + onUnmounted 清理 + isAbortError 静默。
  */
 
 /** 轮询链路状态：idle 首拍未回 | running 正常 | degraded 连续失败降级（2s 慢轮询） */
@@ -43,6 +48,9 @@ export function useInsightFeed() {
   const running = ref(false);
   const tick = ref(0);
   const operatorLog = ref<InsightApi.OperatorLogItem[]>([]);
+  const windowTargets = ref<InsightApi.WindowTarget[]>([]);
+  const pipeline = ref<InsightApi.PipelineRound | null>(null);
+  const supervisor = ref<InsightApi.SupervisorDigest>({});
 
   // --- 焦点目标 ---
   /** 用户点选（null=未点选走自动回退；点选目标消失也自动回退） */
@@ -75,6 +83,9 @@ export function useInsightFeed() {
       running.value = Boolean(resp.running);
       tick.value = resp.tick ?? 0;
       operatorLog.value = resp.operator_log?.items ?? [];
+      windowTargets.value = resp.window_targets ?? [];
+      pipeline.value = resp.pipeline ?? null;
+      supervisor.value = resp.supervisor ?? {};
       failCount = 0;
       status.value = 'running';
     } catch (error) {
@@ -110,10 +121,10 @@ export function useInsightFeed() {
     abortController?.abort();
   }
 
-  // --- 派生：态势卡侧 ---
-  const targets = computed(() => card.value?.targets ?? []);
+  // --- 派生：身份基座（航迹窗口目标） ---
+  const targets = computed(() => windowTargets.value);
 
-  /** 目标身份色（card.targets 原序索引 % 3 循环；队列边框/海图尾迹/矩阵色点/W7 色点同源） */
+  /** 目标身份色（窗口 tid 原序索引 % 3 循环；队列边框/海图尾迹/矩阵色点/W7 色点同源） */
   const targetColorMap = computed(() => {
     const m = new Map<string, string>();
     targets.value.forEach((t, i) => {
@@ -122,44 +133,55 @@ export function useInsightFeed() {
     return m;
   });
 
-  /** synthesis.target_summaries 按 tid 索引（算子降级时无此键 → 空 Map） */
-  const summariesMap = computed(() => {
-    const m = new Map<string, InsightApi.TargetSummary>();
-    const arr = card.value?.synthesis?.target_summaries;
-    if (Array.isArray(arr)) {
-      for (const s of arr as InsightApi.TargetSummary[]) {
-        if (s?.tid) m.set(s.tid, s);
-      }
+  // --- 派生：研判轮算子输出（按目标索引） ---
+  const intentByTid = computed(() => {
+    const m = new Map<string, InsightApi.IntentSpanOut>();
+    for (const [tid, v] of Object.entries(pipeline.value?.intents ?? {})) {
+      if (v) m.set(tid, v);
     }
     return m;
   });
 
-  /** 卡片存在但 synthesis 无 target_summaries（综合算子降级运行） */
-  const summariesDegraded = computed(() => {
-    if (!card.value) return false;
-    return !Array.isArray(card.value.synthesis?.target_summaries);
+  const threatByTid = computed(() => {
+    const m = new Map<string, InsightApi.ThreatSpanOut>();
+    for (const [tid, v] of Object.entries(pipeline.value?.threats ?? {})) {
+      if (v) m.set(tid, v);
+    }
+    return m;
   });
 
-  /** 焦点回退：点选目标仍在卡内用之，否则回退 threat_index 降序第一名 */
+  /** 研判轮完成时刻（W2/W3 轮次标识；card 实时 vs 算子轮滞后 ≤8s 可判读） */
+  const roundTs = computed(() => pipeline.value?.round_ts ?? null);
+
+  /** 焦点回退：点选目标仍在窗口用之，否则回退 threat_index 降序第一名 */
   const effectiveFocusTid = computed(() => {
     const list = targets.value;
     if (list.length === 0) return null;
     if (focusTid.value && list.some((t) => t.tid === focusTid.value)) {
       return focusTid.value;
     }
-    return list.toSorted(
-      (a, b) => (b.threat_index ?? 0) - (a.threat_index ?? 0),
-    )[0]!.tid;
+    return list.toSorted((a, b) => {
+      const ta = threatByTid.value.get(a.tid)?.threat?.threat_index ?? 0;
+      const tb = threatByTid.value.get(b.tid)?.threat?.threat_index ?? 0;
+      return tb - ta;
+    })[0]!.tid;
   });
 
   const focusTarget = computed(
     () => targets.value.find((t) => t.tid === effectiveFocusTid.value) ?? null,
   );
-  const focusSummary = computed(
+  const focusIntent = computed(
     () =>
-      (effectiveFocusTid.value && summariesMap.value.get(effectiveFocusTid.value)) ||
+      (effectiveFocusTid.value && intentByTid.value.get(effectiveFocusTid.value)) ||
       null,
   );
+  const focusThreat = computed(
+    () =>
+      (effectiveFocusTid.value && threatByTid.value.get(effectiveFocusTid.value)) ||
+      null,
+  );
+  /** 特征摘要取意图算子输出（特征提取属意图算子，威胁算子契约无此键） */
+  const focusFeatures = computed(() => focusIntent.value?.features_summary ?? null);
 
   function setFocus(tid: string) {
     focusTid.value = tid;
@@ -179,15 +201,21 @@ export function useInsightFeed() {
     tracks,
     card,
     operatorLog,
+    pipeline,
+    supervisor,
     targets,
     targetColorMap,
     scenario,
-    summariesMap,
-    summariesDegraded,
+    roundTs,
+    // 算子输出（按目标索引）
+    intentByTid,
+    threatByTid,
     // 焦点
     effectiveFocusTid,
     focusTarget,
-    focusSummary,
+    focusIntent,
+    focusThreat,
+    focusFeatures,
     setFocus,
   };
 }

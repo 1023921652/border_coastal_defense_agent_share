@@ -5,22 +5,29 @@ import { THREAT_LEVELS } from '../constants/insight';
 import HudShellPanel from './HudShellPanel.vue';
 
 /**
- * V3 W3 威胁评估分析：定级大字（threat_index×100 橙发光）+ 威胁指数环
- * （conic 62px）+ 因子雷达（criteria 四边形 canvas，原型参数复刻）+
- * 特征卡片网格 + 告警橙条 + 评分口径（真实 AHP 权重可审计）。
+ * V3 W3 威胁评估分析（数据源=威胁评估算子 evaluate_threat span 输出）：
+ * 定级大字（threat_index×100 橙发光）+ 威胁指数环（conic 62px）+ 因子
+ * 雷达（criteria 四边形 canvas，原型参数复刻）+ 特征卡片网格（特征摘要
+ * 取意图算子输出——特征提取属意图算子，威胁算子契约无此键）+ 评分口径
+ * （真实 AHP 权重可审计）；头部显示研判轮次时刻。
  */
 defineOptions({ name: 'ThreatWindow' });
 
 const props = defineProps<{
-  /** 综合算子降级（卡片无 target_summaries） */
-  degraded?: boolean;
-  focusTid?: null | string;
-  summary: InsightApi_TargetSummary | null;
+  /** 特征摘要（焦点目标的意图算子输出——「威胁评估输入特征」面板语义） */
+  features: InsightApi_FeaturesSummary | null;
+  /** 是否已有研判轮（pipeline 节非空） */
+  hasRound?: boolean;
+  /** 威胁评估算子输出（焦点目标；null=该目标本轮无威胁算子输出） */
+  result: InsightApi_ThreatSpanOut | null;
+  /** 研判轮完成时刻（北京 ISO；算子轮标识） */
+  roundTs?: null | string;
 }>();
-type InsightApi_TargetSummary = import('#/api').InsightApi.TargetSummary;
+type InsightApi_ThreatSpanOut = import('#/api').InsightApi.ThreatSpanOut;
+type InsightApi_FeaturesSummary = import('#/api').InsightApi.FeaturesSummary;
 
-const threat = computed(() => props.summary?.threat ?? null);
-const features = computed(() => props.summary?.features_summary ?? null);
+const threat = computed(() => props.result?.threat ?? null);
+const roundTime = computed(() => (props.roundTs ?? '').slice(11, 19) || '');
 
 const levelMeta = computed(
   () =>
@@ -44,10 +51,6 @@ const ringStyle = computed(() => {
     background: `conic-gradient(from -90deg, var(--cyan) ${pct}%, rgba(0, 229, 255, 0.08) ${pct}%)`,
   };
 });
-
-const alerts = computed(() =>
-  (props.summary?.alerts ?? []).filter((a) => typeof a === 'string' && a),
-);
 
 /** 因子雷达数据（中文键即轴标签，值 clamp 0-1） */
 const radarEntries = computed(() =>
@@ -170,7 +173,7 @@ onBeforeUnmount(() => {
 
 /** 特征摘要卡片（缺省 '--'；主责要地接近中绿显） */
 const featureRows = computed(() => {
-  const f = features.value ?? {};
+  const f = props.features ?? {};
   const pa = f.primary_asset ?? {};
   const rows: Array<{ accent?: 'green'; label: string; text: string }> = [
     {
@@ -270,13 +273,15 @@ const formulaText = computed(() => {
 
 <template>
   <HudShellPanel agent="威胁评估算子" id="W3" title="威胁评估分析">
+    <template v-if="roundTime" #header-extra>
+      <span class="round-ts num" title="研判轮完成时刻">研判 {{ roundTime }}</span>
+    </template>
     <!-- 结果 -->
     <div class="pane">
-      <div v-if="degraded" class="state-note state-note--degraded">
-        研判降级 · 综合算子降级运行，明细暂不可用
+      <div v-if="!hasRound" class="state-note">等待研判数据</div>
+      <div v-else-if="!threat" class="state-note">
+        该目标暂无威胁研判明细（新目标待下轮研判）
       </div>
-      <div v-else-if="!summary" class="state-note">等待研判数据</div>
-      <div v-else-if="!threat" class="state-note">该目标威胁研判明细缺失</div>
       <template v-else>
         <!-- 定级块：大字 + 定级/得分 + 指数环 -->
         <section class="grade">
@@ -326,12 +331,6 @@ const formulaText = computed(() => {
           </div>
         </section>
 
-        <!-- 告警 -->
-        <section v-if="alerts.length > 0" class="sec">
-          <h4 class="sec__title">告警</h4>
-          <p v-for="(a, i) in alerts" :key="i" class="alert-line">{{ a }}</p>
-        </section>
-
         <!-- 评分口径（可审计） -->
         <details class="sec formula">
           <summary class="formula__btn">▸ 评分口径（可审计）</summary>
@@ -359,6 +358,12 @@ const formulaText = computed(() => {
 
 .state-note--degraded {
   color: var(--purple);
+}
+
+.round-ts {
+  flex-shrink: 0;
+  font-size: 10px;
+  color: var(--txt-faint);
 }
 
 .sec {
@@ -501,16 +506,6 @@ const formulaText = computed(() => {
 
 .feat__v.is-green {
   color: var(--green);
-}
-
-/* 告警橙条 */
-.alert-line {
-  padding: 3px 8px;
-  margin: 2px 0;
-  font-size: 11px;
-  color: var(--orange);
-  background: rgba(255, 159, 67, 0.08);
-  border-left: 2px solid rgba(255, 159, 67, 0.6);
 }
 
 /* 口径公式 */

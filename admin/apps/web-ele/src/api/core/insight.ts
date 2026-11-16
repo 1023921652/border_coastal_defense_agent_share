@@ -111,18 +111,103 @@ export namespace InsightApi {
     items?: OperatorLogItem[];
   }
 
+  /** 航迹窗口目标（track_registry 每目标最新点；目标队列/矩阵/W1 行身份基座） */
+  export interface WindowTarget {
+    domain?: string;
+    /** unknown|hostile（friendly 已在 subscriber 入窗前过滤） */
+    iff?: string;
+    /** 水上/空中最新运动 */
+    motion?: { heading?: number; speed?: number };
+    name?: string;
+    position?: { alt?: number; lat?: number; lon?: number; x?: number; y?: number };
+    tid: string;
+    timestamp?: number;
+    type?: string;
+  }
+
+  /** 意图研判算子 span 输出（按目标索引；契约同 target_summaries[].intent 源头） */
+  export interface IntentSpanOut {
+    features_summary?: FeaturesSummary;
+    intent?: IntentResult;
+    name?: string;
+    tid: string;
+  }
+
+  /** 威胁评估算子 span 输出（按目标索引；无 features_summary——特征提取属意图算子） */
+  export interface ThreatSpanOut {
+    name?: string;
+    threat?: ThreatResult;
+    tid: string;
+  }
+
+  /** 研判轮 span 摘要（W1 任务流水/矩阵/统计条数据源） */
+  export interface RoundSpan {
+    agent?: string;
+    duration_ms?: null | number;
+    interface?: string;
+    name?: string;
+    ok?: boolean;
+    output_summary?: null | string;
+    stage_no?: number;
+    target_id?: null | string;
+    ts?: string;
+  }
+
+  /** 最新一轮研判全景（GET /overview pipeline 节；null=尚无研判轮） */
+  export interface PipelineRound {
+    /** 海防智能体 AI 文案（headline+synthesis_text；失败轮为 null） */
+    agent_card?: null | { headline?: string; synthesis_text?: string };
+    intents?: Record<string, IntentSpanOut>;
+    /** 本轮全部 span 摘要（id 升序） */
+    spans?: RoundSpan[];
+    /** 轮完成时刻（max ts，北京 ISO） */
+    round_ts?: null | string;
+    threats?: Record<string, ThreatSpanOut>;
+    trace_id?: string;
+  }
+
+  /** 研判播报流行（maritime_agent span 摘要；output_summary=headline） */
+  export interface BroadcastItem {
+    duration_ms?: null | number;
+    interface?: string;
+    ok?: boolean;
+    output_summary?: null | string;
+    ts?: string;
+  }
+
+  /** 按需任务行（coa_agent/report_agent 散 span 摘要） */
+  export interface DemandTask {
+    duration_ms?: null | number;
+    interface?: string;
+    ok?: boolean;
+    output_summary?: null | string;
+    ts?: string;
+  }
+
+  /** W1 主控调度摘要节（GET /overview supervisor 节） */
+  export interface SupervisorDigest {
+    broadcasts?: BroadcastItem[];
+    demand_tasks?: DemandTask[];
+  }
+
   /** GET /overview 聚合响应（admin 大屏唯一数据入口） */
   export interface InsightOverviewResp {
-    /** 最新态势卡（W2/W3 结果 + 顶栏 + 队列 + 矩阵数据源；null=尚未推送） */
+    /** 最新态势卡（综合态势数据源；null=尚未推送） */
     card: null | SimulationApi.SituationCard;
     operator_log?: OperatorLog;
+    /** 最新一轮研判全景（W2/W3/矩阵/W1 数据源；null=等待研判数据） */
+    pipeline?: null | PipelineRound;
     /** 剧本心跳 */
     running?: boolean;
+    /** W1 主控调度摘要（播报流 + 按需任务） */
+    supervisor?: SupervisorDigest;
     /** 聚合时刻（北京 ISO） */
     ts?: string;
     /** 航迹快照（海图数据源，与 card 无关的独立数据面） */
     tracks?: SimulationApi.TrackPoint[];
     tick?: number;
+    /** 航迹窗口目标（目标队列/矩阵/W1 行身份基座） */
+    window_targets?: WindowTarget[];
   }
 }
 

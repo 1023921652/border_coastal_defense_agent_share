@@ -8,21 +8,25 @@ import {
 import HudShellPanel from './HudShellPanel.vue';
 
 /**
- * V3 W2 意图识别分析：证据时间线（六证据 BPA 可展开溯源）+ 信念条
- * （betp 降序前三，top 橙/mid 青/low 灰）+ 信念更新口径（Dempster
- * 组合 + 冲突序列 + 归一化分布，可审计）+ 结论条。
+ * V3 W2 意图识别分析（数据源=意图研判算子 assess_intent span 输出）：
+ * 证据时间线（六证据 BPA 可展开溯源）+ 信念条（betp 降序前三，top 橙/
+ * mid 青/low 灰）+ 信念更新口径（Dempster 组合 + 冲突序列 + 归一化分布，
+ * 可审计）+ 结论条；头部显示研判轮次时刻（算子轮 vs card 实时滞后 ≤8s）。
  */
 defineOptions({ name: 'IntentWindow' });
 
 const props = defineProps<{
-  /** 综合算子降级（卡片无 target_summaries） */
-  degraded?: boolean;
-  focusTid?: null | string;
-  summary: InsightApi_TargetSummary | null;
+  /** 是否已有研判轮（pipeline 节非空）——区分「等待研判」与「该目标无明细」 */
+  hasRound?: boolean;
+  /** 意图研判算子输出（焦点目标；null=该目标本轮无意图算子输出） */
+  result: InsightApi_IntentSpanOut | null;
+  /** 研判轮完成时刻（北京 ISO；算子轮标识） */
+  roundTs?: null | string;
 }>();
-type InsightApi_TargetSummary = import('#/api').InsightApi.TargetSummary;
+type InsightApi_IntentSpanOut = import('#/api').InsightApi.IntentSpanOut;
 
-const intent = computed(() => props.summary?.intent ?? null);
+const intent = computed(() => props.result?.intent ?? null);
+const roundTime = computed(() => (props.roundTs ?? '').slice(11, 19) || '');
 
 function clamp01(v: number): number {
   return Math.min(1, Math.max(0, v));
@@ -97,13 +101,15 @@ const formulaText = computed(() => {
 
 <template>
   <HudShellPanel agent="意图识别算子" id="W2" title="意图识别分析">
+    <template v-if="roundTime" #header-extra>
+      <span class="round-ts num" title="研判轮完成时刻">研判 {{ roundTime }}</span>
+    </template>
     <!-- 结果 -->
     <div class="pane">
-      <div v-if="degraded" class="state-note state-note--degraded">
-        研判降级 · 综合算子降级运行，明细暂不可用
+      <div v-if="!hasRound" class="state-note">等待研判数据</div>
+      <div v-else-if="!intent" class="state-note">
+        该目标暂无意图研判明细（新目标待下轮研判）
       </div>
-      <div v-else-if="!summary" class="state-note">等待研判数据</div>
-      <div v-else-if="!intent" class="state-note">该目标意图研判明细缺失</div>
       <template v-else>
         <!-- 行为证据时间线 -->
         <section v-if="evidenceEntries.length > 0" class="sec">
@@ -194,6 +200,12 @@ const formulaText = computed(() => {
 
 .state-note--degraded {
   color: var(--purple);
+}
+
+.round-ts {
+  flex-shrink: 0;
+  font-size: 10px;
+  color: var(--txt-faint);
 }
 
 .sec {

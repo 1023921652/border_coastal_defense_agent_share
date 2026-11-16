@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, Optional, Sequence
 
 from sqlalchemy import delete, func, insert, select, text
 
@@ -39,16 +39,31 @@ async def abatch_insert(rows: list[dict]) -> None:
 
 
 async def adelete_expired(retention_days: int, *, limit: int = 5000) -> int:
-    """删除超保留期的 span（LIMIT 分批；返回本批删除条数）。"""
+    """删除超保留期的 span（分批；返回本批删除条数）。
+
+    两步范式（先 SELECT id LIMIT 再按 id 删，同 chat history GC）：
+    DELETE ... LIMIT 是 MySQL 方言扩展，通用 delete 构造无 .limit()
+    （GC 曾因此每周期 AttributeError）。
+    """
     async with async_session_factory() as s:
-        result = await s.execute(
-            delete(TraceSpan)
-            .where(
-                TraceSpan.ts < func.date_sub(func.now(), text(f"INTERVAL {int(retention_days)} DAY")),
-                TraceSpan.enterprise_id == settings.tracks_system_tenant_id,
+        ids = (
+            (
+                await s.execute(
+                    select(TraceSpan.id)
+                    .where(
+                        TraceSpan.ts < func.date_sub(func.now(), text(f"INTERVAL {int(retention_days)} DAY")),
+                        TraceSpan.enterprise_id == settings.tracks_system_tenant_id,
+                    )
+                    .order_by(TraceSpan.id.asc())
+                    .limit(limit)
+                )
             )
-            .limit(limit)
+            .scalars()
+            .all()
         )
+        if not ids:
+            return 0
+        result = await s.execute(delete(TraceSpan).where(TraceSpan.id.in_(ids)))
         await s.commit()
     return int(result.rowcount or 0)
 
@@ -192,6 +207,124 @@ async def aspans_by_trace(trace_id: str) -> list[dict]:
             "output_summary": r.output_summary,
             "error": r.error_text,
             "ts": r.ts.isoformat(),
+        }
+        for r in rows
+    ]
+
+
+async def alatest_round_outputs() -> Optional[dict]:
+    """最新一轮研判全景（HUD W2/W3/威胁矩阵/W1 调度矩阵共用数据源）。
+
+    step1 最新 trace_id：根 span（agent='research' AND interface='maritime_round'
+          显式带 trace_id 必非空）——idx_agent_id(agent,id) 反序扫数行命中
+          （research agent 每 ~4 条含 1 条根 span），免 interface 索引；
+    step2 同轮全 span：idx_trace(trace_id,id) 命中。含 payload_json——
+          一轮 ~2N+5 条中仅 intent/threat span payload 大（~10KB/条），
+          ≈200KB/查询局域网可接受，保持查询简单不拆 SQL JSON_EXTRACT。
+    Python 拆装（按 trace_id 整体取 = 同轮原子，轮切换瞬间不出现半新半旧）：
+      intents/threats：{tid: response}——ok 且 payload.response 有值的 span；
+      失败目标 span 无 response 键 → 跳过该 tid（前端空态语义自然保留）；
+      agent_card：maritime_agent span response（headline+synthesis_text）；
+      spans：全轮流水摘要（W1 任务列表/矩阵/统计条数据源，无 payload）。
+    无数据返 None（端点转空态）；SQL 错误抛原异常由 caller try/except。
+    """
+    eid = settings.tracks_system_tenant_id
+    async with async_session_factory() as s:
+        trace_id = await s.scalar(
+            select(TraceSpan.trace_id)
+            .where(
+                TraceSpan.agent == "research",
+                TraceSpan.interface == "maritime_round",
+                TraceSpan.enterprise_id == eid,
+            )
+            .order_by(TraceSpan.id.desc())
+            .limit(1)
+        )
+        if trace_id is None:
+            return None
+        rows = (
+            await s.execute(
+                select(TraceSpan)
+                .where(
+                    TraceSpan.trace_id == trace_id,
+                    TraceSpan.enterprise_id == eid,
+                )
+                .order_by(TraceSpan.id.asc())
+            )
+        ).scalars().all()
+    intents: dict[str, Any] = {}
+    threats: dict[str, Any] = {}
+    agent_card: Optional[dict] = None
+    spans: list[dict] = []
+    round_ts: Optional[Any] = None
+    for r in rows:
+        response = (r.payload_json or {}).get("response")
+        if r.ok and isinstance(response, dict):
+            if r.interface == "assess_intent" and r.target_id:
+                intents[r.target_id] = response
+            elif r.interface == "evaluate_threat" and r.target_id:
+                threats[r.target_id] = response
+            elif r.interface == "maritime_agent":
+                agent_card = response
+        spans.append(
+            {
+                "interface": r.interface,
+                "name": r.name,
+                "stage_no": r.stage_no,
+                "agent": r.agent,
+                "target_id": r.target_id,
+                "ok": bool(r.ok),
+                "duration_ms": r.duration_ms,
+                "output_summary": r.output_summary,
+                "ts": r.ts.isoformat(),
+            }
+        )
+        if round_ts is None or r.ts > round_ts:
+            round_ts = r.ts
+    return {
+        "trace_id": trace_id,
+        "round_ts": round_ts.isoformat() if round_ts else None,
+        "intents": intents,
+        "threats": threats,
+        "agent_card": agent_card,
+        "spans": spans,
+    }
+
+
+async def arecent_summaries(
+    agents: Sequence[str], interfaces: Sequence[str], limit: int
+) -> list[dict]:
+    """按 agent+interface 取最近 span 摘要（不含 payload；W1 播报流/按需任务）。
+
+    idx_agent_id(agent,id) 反序扫即命中（谓词带 agent 走索引）；返回倒序
+    [{interface,ts,ok,duration_ms,output_summary}]——W1 两处消费：
+    (['research'],['maritime_agent'],8) 研判播报流（output_summary=headline）/
+    (['plan','report'],['coa_agent','report_agent'],6) 按需任务流水。
+    """
+    async with async_session_factory() as s:
+        rows = await s.execute(
+            select(
+                TraceSpan.interface,
+                TraceSpan.ts,
+                TraceSpan.ok,
+                TraceSpan.duration_ms,
+                TraceSpan.output_summary,
+            )
+            .where(
+                TraceSpan.agent.in_(list(agents)),
+                TraceSpan.interface.in_(list(interfaces)),
+                TraceSpan.enterprise_id == settings.tracks_system_tenant_id,
+            )
+            .order_by(TraceSpan.id.desc())
+            .limit(limit)
+        )
+    return [
+        {
+            "interface": r.interface,
+            "ts": r.ts.isoformat(),
+            "ok": bool(r.ok),
+            "duration_ms": r.duration_ms,
+            "output_summary": r.output_summary,
         }
         for r in rows
     ]

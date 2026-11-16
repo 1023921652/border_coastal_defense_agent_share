@@ -11,8 +11,12 @@ admin「智能体透视」大屏（views/home/）的**唯一数据入口**：
 - ``simulation_state.snapshot(since=-1, limit=1)``：tracks 航迹快照 /
   latest_card 态势卡 / 剧本心跳（events 窗口恒 1 条最小化体积，本端点
   不消费 events 增量）
+- ``track_registry.snapshot()``：航迹窗口目标（W1 矩阵行/目标队列身份
+  基座——与研判链 graph 同源，纯内存零 IO 每拍直调）
 - ``app/trace``：span 落库后的读路径——overview 消费 a_interface_items
-  （agent IN operator/c2 的接口调用类流水），L1 三端点消费链路聚合查询
+  （agent IN operator/c2 的接口调用类流水）+ alatest_round_outputs /
+  arecent_summaries（研判轮全景与 W1 调度摘要，TTL 缓存防轮询放大），
+  L1 三端点消费链路聚合查询
 
 各节独立 try/except——任一数据源故障只置该节空态（流水故障不拖垮态势
 数据，反之亦然），日志 WARN 不抛。
@@ -23,10 +27,12 @@ admin「智能体透视」大屏（views/home/）的**唯一数据入口**：
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Path, Query
 
+from app.agent.tracks.window import track_registry
 from app.auth.deps import CurrentUser
 from app.core.time import now_bj_naive
 from app.simulation.state import simulation_state
@@ -36,10 +42,40 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/agent/insight", tags=["insight"])
 
+# 研判轮全景 + W1 调度摘要共用 TTL 缓存（防 1s 轮询 ×payload 放大）：
+# 单事件循环内 overview 串行调用，缓存读写无锁安全。
+# 3s：W1 矩阵阶段推进可见延迟 ≈ flush 3s + TTL 3s + 轮询 1s（一轮 30s 内可观察逐阶段变绿）
+_PIPELINE_TTL_SEC = 3.0
+_pipeline_cache: tuple[float, dict[str, Any]] | None = None
+
+
+async def _pipeline_and_supervisor() -> dict[str, Any]:
+    """三查组装 pipeline + supervisor 两节（TTL 内直返缓存值）。"""
+    global _pipeline_cache
+    now = time.monotonic()
+    if _pipeline_cache is not None and now < _pipeline_cache[0]:
+        return _pipeline_cache[1]
+    pipeline = await trace_repository.alatest_round_outputs()
+    broadcasts = await trace_repository.arecent_summaries(
+        ["research"], ["maritime_agent"], 8
+    )
+    demand_tasks = await trace_repository.arecent_summaries(
+        ["plan", "report"], ["coa_agent", "report_agent"], 6
+    )
+    payload = {
+        "pipeline": pipeline,
+        "supervisor": {
+            "broadcasts": broadcasts,
+            "demand_tasks": demand_tasks,
+        },
+    }
+    _pipeline_cache = (now + _PIPELINE_TTL_SEC, payload)
+    return payload
+
 
 @router.get("/overview")
 async def get_insight_overview(ctx: CurrentUser) -> dict:
-    """大屏聚合快照（admin 唯一轮询端点）：态势节 + 接口流水节。"""
+    """大屏聚合快照（admin 唯一轮询端点）：五节各独立降级。"""
     data: dict[str, Any] = {
         "ts": now_bj_naive().isoformat(),
         "running": False,
@@ -47,6 +83,9 @@ async def get_insight_overview(ctx: CurrentUser) -> dict:
         "tracks": [],
         "card": None,
         "operator_log": {"items": []},
+        "window_targets": [],
+        "pipeline": None,
+        "supervisor": {"broadcasts": [], "demand_tasks": []},
     }
 
     try:
@@ -55,13 +94,38 @@ async def get_insight_overview(ctx: CurrentUser) -> dict:
         data["tick"] = snap["tick"]
         data["tracks"] = snap["tracks"]
         data["card"] = snap["latest_card"]
-    except Exception:  # noqa: BLE001 —— 态势节故障不拖垮流水节
+    except Exception:  # noqa: BLE001 —— 态势节故障不拖垮其余节
         logger.warning("[insight] 态势快照聚合失败", exc_info=True)
 
     try:
         data["operator_log"] = {"items": await trace_repository.a_interface_items(50)}
     except Exception:  # noqa: BLE001 —— 流水节故障不拖垮态势节
         logger.warning("[insight] 接口流水聚合失败", exc_info=True)
+
+    try:
+        # 航迹窗口目标（每 tid 最新点；friendly 已在 subscriber 入窗前过滤）
+        snap = await track_registry.snapshot()
+        data["window_targets"] = [
+            {
+                "tid": tid,
+                "name": (pts[-1] or {}).get("name"),
+                "type": (pts[-1] or {}).get("type"),
+                "iff": (pts[-1] or {}).get("iff"),
+                "domain": (pts[-1] or {}).get("domain"),
+                "position": (pts[-1] or {}).get("position"),
+                "motion": (pts[-1] or {}).get("motion"),
+                "timestamp": (pts[-1] or {}).get("timestamp"),
+            }
+            for tid, pts in snap.items()
+            if pts
+        ]
+    except Exception:  # noqa: BLE001 —— 窗口节故障不拖垮其余节
+        logger.warning("[insight] 航迹窗口快照聚合失败", exc_info=True)
+
+    try:
+        data.update(await _pipeline_and_supervisor())
+    except Exception:  # noqa: BLE001 —— 研判节/W1 摘要节故障不拖垮其余节
+        logger.warning("[insight] 研判轮/调度摘要聚合失败", exc_info=True)
 
     return data
 

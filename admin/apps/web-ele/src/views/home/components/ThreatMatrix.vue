@@ -4,32 +4,33 @@ import { computed } from 'vue';
 import { THREAT_LEVELS } from '../constants/insight';
 
 /**
- * V3 左下威胁矩阵：目标 × 威胁因子热力网格（行=目标按威胁指数降序，
- * 列=operator 四因子中文键），cell 亮度=因子值，点击行首切焦点。
- *
- * 原型为五因子模拟数据；真实数据源是 evaluate_threat 的 criteria 四因子
- * （目标能力/意图威胁/时空紧迫/要地价值），列数随数据自适应。
+ * V3 左下威胁矩阵（数据源=威胁评估算子 evaluate_threat span 输出）：
+ * 行 = 航迹窗口目标按威胁算子 threat_index 降序；列 = criteria 四因子
+ * 中文键（热力值/指数/定级全部来自威胁算子）；身份行（tid/色点）来自
+ * 窗口目标；点击行首切焦点。
  */
 defineOptions({ name: 'ThreatMatrix' });
 
 const props = defineProps<{
   colorMap?: Map<string, string>;
   focusTid?: null | string;
-  summariesMap: Map<string, InsightApi_TargetSummary>;
-  targets: SimulationApi_CardTarget[];
+  /** 航迹窗口目标（身份基座） */
+  targets: InsightApi_WindowTarget[];
+  /** 威胁评估算子输出（tid → ThreatSpanOut；缺席=待研判灰底） */
+  threatByTid: Map<string, InsightApi_ThreatSpanOut>;
 }>();
 
 const emit = defineEmits<{ select: [tid: string] }>();
 
-type SimulationApi_CardTarget = import('#/api').SimulationApi.CardTarget;
-type InsightApi_TargetSummary = import('#/api').InsightApi.TargetSummary;
+type InsightApi_WindowTarget = import('#/api').InsightApi.WindowTarget;
+type InsightApi_ThreatSpanOut = import('#/api').InsightApi.ThreatSpanOut;
 
 /** 兜底因子列（operator 固定四因子；实际以数据键序为准） */
 const FALLBACK_FACTORS = ['目标能力', '意图威胁', '时空紧迫', '要地价值'];
 
 const factorKeys = computed(() => {
-  for (const s of props.summariesMap.values()) {
-    const keys = Object.keys(s.threat?.criteria ?? {});
+  for (const v of props.threatByTid.values()) {
+    const keys = Object.keys(v.threat?.criteria ?? {});
     if (keys.length > 0) return keys;
   }
   return FALLBACK_FACTORS;
@@ -49,24 +50,26 @@ interface Row {
   tid: string;
 }
 
-/** 行 = 目标按威胁指数降序；因子值缺失/非数 → undefined（灰底 --） */
+/** 行 = 窗口目标按威胁算子指数降序；因子值缺失/非数 → undefined（灰底 --） */
 const rows = computed<Row[]>(() => {
-  const sorted = props.targets.toSorted(
-    (a, b) => (b.threat_index ?? 0) - (a.threat_index ?? 0),
-  );
+  const sorted = props.targets.toSorted((a, b) => {
+    const ta = props.threatByTid.get(a.tid)?.threat?.threat_index ?? 0;
+    const tb = props.threatByTid.get(b.tid)?.threat?.threat_index ?? 0;
+    return tb - ta;
+  });
   return sorted.map((t) => {
-    const criteria = props.summariesMap.get(t.tid)?.threat?.criteria;
-    const meta = THREAT_LEVELS[t.threat_level ?? ''];
+    const threat = props.threatByTid.get(t.tid)?.threat;
+    const meta = THREAT_LEVELS[threat?.threat_level ?? ''];
     return {
       color: props.colorMap?.get(t.tid) ?? '#7C93B0',
       factors: factorKeys.value.map((k) => {
-        const v = criteria?.[k];
+        const v = threat?.criteria?.[k];
         return typeof v === 'number' && Number.isFinite(v)
           ? Math.max(0, Math.min(1, v))
           : undefined;
       }),
       grade: meta
-        ? { color: meta.color, label: t.threat_level_label ?? meta.label }
+        ? { color: meta.color, label: threat?.level_label ?? meta.label }
         : { color: '#7C93B0', label: '--' },
       isFocus: t.tid === props.focusTid,
       name: t.name || t.tid,
@@ -106,6 +109,7 @@ function cellText(v: number | undefined): string {
         class="rowname num"
         :class="{ 'is-focus': row.isFocus }"
         type="button"
+        :title="row.name"
         @click="emit('select', row.tid)"
       >
         <i :style="{ background: row.color }"></i>{{ row.tid }}

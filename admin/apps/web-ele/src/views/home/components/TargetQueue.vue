@@ -4,11 +4,10 @@ import { computed } from 'vue';
 import { THREAT_LEVELS } from '../constants/insight';
 
 /**
- * V3 左列目标队列：qcard 按（告警加权 + 威胁指数）降序——左侧目标色
- * 边框 + 告警角标 + 定级徽章 + 置信/意图/威胁指数微进度条，点击置焦点。
- *
- * 原型的「阶段文本/任务灯/⚖ 对比」依赖模拟剧本阶段数据（后端无），
- * 按范围裁定不实现；微进度条语义替换为 threat_index（0-1）。
+ * V3 左列目标队列（数据渠道严格划分）：行身份 ← 航迹窗口目标
+ * （track_registry 实时，新目标秒级出现不等研判）；意图/威胁列 ← 最新
+ * 研判轮对应算子输出叠加（无研判数据显「意图待定」/「--」）；排序 ←
+ * 威胁算子 threat_index 降序。告警红标已移除（告警归综合态势顶栏 ticker）。
  */
 defineOptions({ name: 'TargetQueue' });
 
@@ -17,37 +16,58 @@ const props = defineProps<{
   colorMap?: Map<string, string>;
   /** 焦点目标 id（行高亮） */
   focusTid?: null | string;
-  targets: SimulationApi_CardTarget[];
+  /** 意图研判算子输出（tid → IntentSpanOut；缺席=待研判） */
+  intentByTid?: Map<string, InsightApi_IntentSpanOut>;
+  /** 航迹窗口目标（身份基座） */
+  targets: InsightApi_WindowTarget[];
+  /** 威胁评估算子输出（tid → ThreatSpanOut；缺席=待研判） */
+  threatByTid?: Map<string, InsightApi_ThreatSpanOut>;
 }>();
 
 const emit = defineEmits<{ select: [tid: string] }>();
 
-type SimulationApi_CardTarget = import('#/api').SimulationApi.CardTarget;
+type InsightApi_WindowTarget = import('#/api').InsightApi.WindowTarget;
+type InsightApi_IntentSpanOut = import('#/api').InsightApi.IntentSpanOut;
+type InsightApi_ThreatSpanOut = import('#/api').InsightApi.ThreatSpanOut;
 
-/** 排序权重：告警目标置顶 + 威胁指数降序（原型 alert?100 + score 的真实化） */
-const sorted = computed(() =>
-  props.targets.toSorted(
-    (a, b) =>
-      (b.alerts?.length ? 100 : 0) +
-      (b.threat_index ?? 0) -
-      ((a.alerts?.length ? 100 : 0) + (a.threat_index ?? 0)),
-  ),
-);
-
-function targetColor(tid: string): string {
-  return (
-    props.colorMap?.get(tid) ?? 'rgba(0, 229, 255, 0.3)'
-  );
+interface Row {
+  color: string;
+  conf: string;
+  grade: { color: string; label: string };
+  indexPct: string;
+  intentLabel: string;
+  isFocus: boolean;
+  microWidth: string;
+  name: string;
+  tid: string;
 }
 
-/** 定级徽章：{文本, 色}——threat_level 四级映射；无威胁数据显「研判中」 */
-function grade(t: SimulationApi_CardTarget): { color: string; label: string } {
-  const meta = THREAT_LEVELS[t.threat_level ?? ''];
-  if (meta) {
-    return { color: meta.color, label: t.threat_level_label ?? meta.label };
-  }
-  return { color: '#7C93B0', label: '研判中' };
-}
+const rows = computed<Row[]>(() => {
+  const sorted = props.targets.toSorted((a, b) => {
+    const ta = props.threatByTid?.get(a.tid)?.threat?.threat_index ?? 0;
+    const tb = props.threatByTid?.get(b.tid)?.threat?.threat_index ?? 0;
+    return tb - ta;
+  });
+  return sorted.map((t) => {
+    const intent = props.intentByTid?.get(t.tid)?.intent;
+    const threat = props.threatByTid?.get(t.tid)?.threat;
+    const meta = THREAT_LEVELS[threat?.threat_level ?? ''];
+    const idx = threat?.threat_index;
+    return {
+      color: props.colorMap?.get(t.tid) ?? 'rgba(0, 229, 255, 0.3)',
+      conf: fmtConf(intent?.confidence),
+      grade: meta
+        ? { color: meta.color, label: threat?.level_label ?? meta.label }
+        : { color: '#7C93B0', label: '研判中' },
+      indexPct: fmtIndex(idx),
+      intentLabel: intent?.primary_label || '意图待定',
+      isFocus: t.tid === props.focusTid,
+      microWidth: microWidth(idx),
+      name: t.name || '--',
+      tid: t.tid,
+    };
+  });
+});
 
 function fmtConf(v?: number): string {
   return typeof v === 'number' && Number.isFinite(v)
@@ -71,41 +91,34 @@ function microWidth(v?: number): string {
 <template>
   <div class="queue">
     <div
-      v-for="t in sorted"
+      v-for="t in rows"
       :key="t.tid"
       class="qcard"
-      :class="{ focus: t.tid === focusTid }"
-      :style="{ borderLeftColor: targetColor(t.tid) }"
+      :class="{ focus: t.isFocus }"
+      :style="{ borderLeftColor: t.color }"
       @click="emit('select', t.tid)"
     >
-      <span
-        v-if="(t.alerts?.length ?? 0) > 0 && t.tid !== focusTid"
-        class="alert"
-      >
-        {{ t.alerts![0] }}
-      </span>
-
       <div class="r1">
-        <span class="cd" :style="{ background: targetColor(t.tid) }"></span>
+        <span class="cd" :style="{ background: t.color }"></span>
         <span class="tid num">{{ t.tid }}</span>
-        <span class="nm">{{ t.name || '--' }}</span>
-        <span class="g num" :style="{ color: grade(t).color }">
-          {{ grade(t).label }}
+        <span class="nm">{{ t.name }}</span>
+        <span class="g num" :style="{ color: t.grade.color }">
+          {{ t.grade.label }}
         </span>
       </div>
 
       <div class="r2">
-        <span class="conf num">{{ fmtConf(t.intent_confidence) }}</span>
-        <span class="stg">{{ t.intent_label || '意图待定' }}</span>
+        <span class="conf num">{{ t.conf }}</span>
+        <span class="stg">{{ t.intentLabel }}</span>
         <div class="mp">
-          <i :style="{ width: microWidth(t.threat_index) }"></i>
+          <i :style="{ width: t.microWidth }"></i>
         </div>
-        <span class="idx num" :title="`威胁指数 ${fmtIndex(t.threat_index)}`">
-          {{ fmtIndex(t.threat_index) }}
+        <span class="idx num" :title="`威胁指数 ${t.indexPct}`">
+          {{ t.indexPct }}
         </span>
       </div>
     </div>
-    <p v-if="sorted.length === 0" class="empty">暂无态势目标</p>
+    <p v-if="rows.length === 0" class="empty">暂无态势目标</p>
   </div>
 </template>
 
@@ -139,23 +152,6 @@ function microWidth(v?: number): string {
   border-color: rgba(0, 229, 255, 0.55);
   border-left-color: var(--cyan) !important;
   box-shadow: 0 0 14px rgba(0, 229, 255, 0.22);
-}
-
-/* 告警角标（焦点目标自身高亮态让位不叠显） */
-.alert {
-  position: absolute;
-  top: -1px;
-  right: -1px;
-  max-width: 70%;
-  padding: 0 5px;
-  overflow: hidden;
-  font-size: 9px;
-  color: #ffffff;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  background: var(--red);
-  border-radius: 0 2px 0 6px;
-  animation: insight-breathe 1.1s ease-in-out infinite;
 }
 
 .r1 {

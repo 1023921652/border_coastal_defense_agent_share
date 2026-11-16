@@ -11,6 +11,7 @@ from app.agent.tool._shared.exceptions import (
     OperatorHTTPError,
     OperatorTimeoutError,
 )
+from app.api.v1 import insight as insight_api
 from app.auth.deps import AuthContext, get_current_user
 from app.core.config import settings
 from app.main import app
@@ -78,12 +79,14 @@ _SCENARIO = {"name": "s", "center": [0, 0], "enemy_side": "north",
 
 @pytest.fixture(autouse=True)
 def _reset_state():
-    """trace buffer 与仿真状态整态归零，防跨用例串味。"""
+    """trace buffer / 仿真状态 / overview 研判轮 TTL 缓存整态归零，防跨用例串味。"""
     recorder.reset_for_test()
     simulation_state.reset_for_test()
+    insight_api._pipeline_cache = None
     yield
     recorder.reset_for_test()
     simulation_state.reset_for_test()
+    insight_api._pipeline_cache = None
 
 
 def _spans() -> list[dict]:
@@ -189,6 +192,7 @@ def test_endpoint_envelope_and_empty_shape(monkeypatch):
     monkeypatch.setattr(
         "app.trace.repository.a_interface_items", AsyncMock(return_value=[])
     )
+    _mock_round_reads(monkeypatch)
     _auth_override()
     try:
         with TestClient(app) as client:
@@ -197,9 +201,12 @@ def test_endpoint_envelope_and_empty_shape(monkeypatch):
             body = r.json()
             assert body["code"] == 0
             data = body["data"]
-            assert set(data) >= {"ts", "running", "tick", "tracks", "card", "operator_log"}
+            assert set(data) >= {"ts", "running", "tick", "tracks", "card",
+                                 "operator_log", "window_targets", "pipeline", "supervisor"}
             assert data["card"] is None and data["tracks"] == []
             assert data["operator_log"] == {"items": []}
+            assert data["window_targets"] == [] and data["pipeline"] is None
+            assert data["supervisor"] == {"broadcasts": [], "demand_tasks": []}
     finally:
         app.dependency_overrides.clear()
 
@@ -213,6 +220,7 @@ def test_endpoint_aggregates_state_and_items(monkeypatch):
     monkeypatch.setattr(
         "app.trace.repository.a_interface_items", AsyncMock(return_value=items)
     )
+    _mock_round_reads(monkeypatch)
     simulation_state.apply_tracks([UpstreamTargetIncrement(
         target_id="T01", name="X", type="patrol_boat", iff="unknown",
         rcs=1.0, position={"x": 1, "y": 2, "lon": 121.6, "lat": 31.2, "alt": 0},
@@ -241,6 +249,7 @@ def test_endpoint_items_failure_degrades(monkeypatch):
         "app.trace.repository.a_interface_items",
         AsyncMock(side_effect=RuntimeError("db boom")),
     )
+    _mock_round_reads(monkeypatch)
     simulation_state.latest_card = {"situation_id": "2", "priority": "P2",
                                     "headline": "x", "targets": []}
 
@@ -252,6 +261,137 @@ def test_endpoint_items_failure_degrades(monkeypatch):
             data = r.json()["data"]
             assert data["card"]["situation_id"] == "2"
             assert data["operator_log"] == {"items": []}
+    finally:
+        app.dependency_overrides.clear()
+
+
+# ---------- overview 新三节：窗口目标 / 研判轮全景 / W1 调度摘要 ----------
+
+
+def _mock_round_reads(monkeypatch, *, pipeline=None, broadcasts=None, demand=None):
+    """打桩研判轮两读函数（默认空态），防 no_db_reset 用例触真 DB。"""
+    monkeypatch.setattr(
+        "app.trace.repository.alatest_round_outputs",
+        AsyncMock(return_value=pipeline),
+    )
+    monkeypatch.setattr(
+        "app.trace.repository.arecent_summaries",
+        AsyncMock(side_effect=lambda a, i, l: (
+            (broadcasts or []) if "maritime_agent" in i else (demand or [])
+        )),
+    )
+
+
+class _FakeRegistry:
+    """track_registry 替身：snapshot 返回 {tid: [点 dict 时间升序]}。"""
+
+    def __init__(self, snap):
+        self._snap = snap
+
+    async def snapshot(self):
+        return self._snap
+
+
+def test_endpoint_window_targets_latest_point(monkeypatch):
+    """窗口节：每 tid 取最新点映射 WindowTarget 字段（多目标旧点不外发）。"""
+    monkeypatch.setattr(
+        "app.trace.repository.a_interface_items", AsyncMock(return_value=[])
+    )
+    _mock_round_reads(monkeypatch)
+    monkeypatch.setattr(
+        "app.api.v1.insight.track_registry",
+        _FakeRegistry({
+            "T-17": [
+                {"name": "旧", "type": "missile_boat", "iff": "hostile",
+                 "domain": "vessel", "position": {"x": 1}, "motion": {"speed": 1},
+                 "timestamp": 100},
+                {"name": "不明导弹快艇", "type": "missile_boat", "iff": "hostile",
+                 "domain": "vessel", "position": {"x": 2, "y": 3},
+                 "motion": {"speed": 18.0, "heading": 270}, "timestamp": 101},
+            ],
+            "T-21": [
+                {"name": "侦察船", "type": "recon_ship", "iff": "unknown",
+                 "domain": "vessel", "position": {"x": 9}, "motion": {"speed": 3},
+                 "timestamp": 200},
+            ],
+        }),
+    )
+    _auth_override()
+    try:
+        with TestClient(app) as client:
+            r = client.get("/api/v1/agent/insight/overview")
+            assert r.status_code == 200
+            wt = r.json()["data"]["window_targets"]
+            assert [t["tid"] for t in wt] == ["T-17", "T-21"]
+            assert wt[0]["name"] == "不明导弹快艇" and wt[0]["timestamp"] == 101
+            assert wt[0]["position"] == {"x": 2, "y": 3}
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_endpoint_pipeline_and_supervisor_pass_through(monkeypatch):
+    """研判节/W1 摘要节：pipeline 与 supervisor 透传 + TTL 缓存命中（mock 只查一次）。"""
+    pipeline = {
+        "trace_id": "maritime-graph-t1", "round_ts": "2026-11-13T10:00:00",
+        "intents": {"T-17": {"tid": "T-17", "intent": {}}},
+        "threats": {"T-17": {"tid": "T-17", "threat": {}}},
+        "agent_card": {"headline": "h", "synthesis_text": "s"},
+        "spans": [{"interface": "maritime_round", "ok": True}],
+    }
+    broadcasts = [{"interface": "maritime_agent", "ts": "t", "ok": True,
+                   "duration_ms": 2, "output_summary": "headline"}]
+    demand = [{"interface": "coa_agent", "ts": "t", "ok": True,
+               "duration_ms": 9, "output_summary": "方案已下发"}]
+    monkeypatch.setattr(
+        "app.trace.repository.a_interface_items", AsyncMock(return_value=[])
+    )
+    latest = AsyncMock(return_value=pipeline)
+    monkeypatch.setattr("app.trace.repository.alatest_round_outputs", latest)
+    monkeypatch.setattr(
+        "app.trace.repository.arecent_summaries",
+        AsyncMock(side_effect=lambda a, i, l: (
+            broadcasts if "maritime_agent" in i else demand
+        )),
+    )
+
+    _auth_override()
+    try:
+        with TestClient(app) as client:
+            r1 = client.get("/api/v1/agent/insight/overview")
+            r2 = client.get("/api/v1/agent/insight/overview")
+            assert r1.status_code == 200 and r2.status_code == 200
+            data = r2.json()["data"]
+            assert data["pipeline"]["trace_id"] == "maritime-graph-t1"
+            assert data["pipeline"]["spans"][0]["interface"] == "maritime_round"
+            assert data["supervisor"]["broadcasts"][0]["output_summary"] == "headline"
+            assert data["supervisor"]["demand_tasks"][0]["interface"] == "coa_agent"
+            # TTL 5s 内第二次请求命中缓存——三查各只执行一次
+            assert latest.await_count == 1
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_endpoint_pipeline_failure_degrades(monkeypatch):
+    """研判节故障不拖垮其余节：pipeline=None + supervisor 空态，端点仍 200。"""
+    monkeypatch.setattr(
+        "app.trace.repository.a_interface_items", AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(
+        "app.trace.repository.alatest_round_outputs",
+        AsyncMock(side_effect=RuntimeError("db boom")),
+    )
+    simulation_state.latest_card = {"situation_id": "3", "priority": "P1",
+                                    "headline": "y", "targets": []}
+
+    _auth_override()
+    try:
+        with TestClient(app) as client:
+            r = client.get("/api/v1/agent/insight/overview")
+            assert r.status_code == 200
+            data = r.json()["data"]
+            assert data["pipeline"] is None
+            assert data["supervisor"] == {"broadcasts": [], "demand_tasks": []}
+            assert data["card"]["situation_id"] == "3"
     finally:
         app.dependency_overrides.clear()
 

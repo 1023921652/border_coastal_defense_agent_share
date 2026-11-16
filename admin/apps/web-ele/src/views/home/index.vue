@@ -6,6 +6,7 @@ import HudSeaMap from './components/HudSeaMap.vue';
 import HudShellPanel from './components/HudShellPanel.vue';
 import IntentWindow from './components/IntentWindow.vue';
 import OperatorLogWindow from './components/OperatorLogWindow.vue';
+import SupervisorPanel from './components/SupervisorPanel.vue';
 import TargetQueue from './components/TargetQueue.vue';
 import ThreatMatrix from './components/ThreatMatrix.vue';
 import ThreatWindow from './components/ThreatWindow.vue';
@@ -16,10 +17,11 @@ import { useInsightFeed } from './composables/useInsightFeed';
  * AGENT INSIGHT V3 · 多目标智能体分析透视大屏（登录默认落地页）。
  *
  * 布局严格对齐 V3 原型：三行（56px 顶栏 / 四列主区 / 216px 底栏）；数据面
- * useInsightFeed 单聚合接口 1s 轮询——目标队列/威胁矩阵/W2/W3/海图/W7 接
- * 真实数据，W1/W4/W5/W6 为壳空态（后端无对应业务数据，业务接入后并入
- * /overview 响应在对应窗口装配）。L1 Trace 全屏覆盖层挂根容器（顶栏
- * 按钮打开，组件内部 5s 轻量轮询 + Esc 关闭，关闭即卸载停止轮询）。
+ * useInsightFeed 单聚合接口 1s 轮询，渲染渠道严格划分：目标队列/威胁矩阵
+ * 行身份 ← 航迹窗口实时、W2 ← 意图算子、W3 ← 威胁算子、综合态势+告警 ←
+ * 态势卡、W1 ← 研判轮 trace 聚合、海图 tracks ← 仿真推送、W7 ← 算子流水；
+ * W4/W5/W6 为壳空态。L1 Trace 全屏覆盖层挂根容器（顶栏按钮打开，组件内
+ * 部 5s 轻量轮询 + Esc 关闭，关闭即卸载停止轮询）。
  */
 defineOptions({ name: 'HomePage' });
 
@@ -33,10 +35,15 @@ const {
   targets,
   targetColorMap,
   scenario,
-  summariesMap,
-  summariesDegraded,
+  pipeline,
+  supervisor,
+  roundTs,
+  intentByTid,
+  threatByTid,
   effectiveFocusTid,
-  focusSummary,
+  focusIntent,
+  focusThreat,
+  focusFeatures,
   setFocus,
 } = useInsightFeed();
 
@@ -61,7 +68,9 @@ const traceOpen = ref(false);
           <TargetQueue
             :color-map="targetColorMap"
             :focus-tid="effectiveFocusTid"
+            :intent-by-tid="intentByTid"
             :targets="targets"
+            :threat-by-tid="threatByTid"
             @select="setFocus"
           />
         </HudShellPanel>
@@ -69,8 +78,8 @@ const traceOpen = ref(false);
           <ThreatMatrix
             :color-map="targetColorMap"
             :focus-tid="effectiveFocusTid"
-            :summaries-map="summariesMap"
             :targets="targets"
+            :threat-by-tid="threatByTid"
             @select="setFocus"
           />
         </HudShellPanel>
@@ -79,31 +88,41 @@ const traceOpen = ref(false);
       <!-- 列2：W2 意图识别 + W3 威胁评估 -->
       <div class="col">
         <IntentWindow
-          :degraded="summariesDegraded"
-          :focus-tid="effectiveFocusTid"
-          :summary="focusSummary"
+          :has-round="pipeline !== null"
+          :result="focusIntent"
+          :round-ts="roundTs"
         />
         <ThreatWindow
-          :degraded="summariesDegraded"
-          :focus-tid="effectiveFocusTid"
-          :summary="focusSummary"
+          :features="focusFeatures"
+          :has-round="pipeline !== null"
+          :result="focusThreat"
+          :round-ts="roundTs"
         />
       </div>
 
-      <!-- 列3：海图 + W1 主控调度（壳） -->
+      <!-- 列3：海图 + W1 主控调度 -->
       <div class="col col--center">
         <HudShellPanel title="多目标态势海图">
           <HudSeaMap
             :color-map="targetColorMap"
             :focus-tid="effectiveFocusTid"
+            :intent-by-tid="intentByTid"
             :scenario="scenario"
-            :targets="targets"
             :tick="tick"
             :tracks="tracks"
             @select="setFocus"
           />
         </HudShellPanel>
-        <HudShellPanel agent="Supervisor" empty id="W1" title="主控智能体调度" />
+        <HudShellPanel agent="Supervisor" id="W1" title="主控智能体调度">
+          <SupervisorPanel
+            :broadcasts="supervisor.broadcasts"
+            :color-map="targetColorMap"
+            :demand-tasks="supervisor.demand_tasks"
+            :pipeline="pipeline"
+            :targets="targets"
+            @select="setFocus"
+          />
+        </HudShellPanel>
       </div>
 
       <!-- 列4：W4 知识图谱 / W5 方案推演（壳） -->
@@ -249,8 +268,9 @@ const traceOpen = ref(false);
   grid-template-rows: minmax(0, 1fr) 172px;
 }
 
+/* W1 面板：纵向堆叠（统计条+矩阵+播报+垂直任务流水）需 ~340px，海图相应压缩 */
 .col--center {
-  grid-template-rows: minmax(0, 1fr) 248px;
+  grid-template-rows: minmax(0, 1fr) 340px;
 }
 
 .footer {

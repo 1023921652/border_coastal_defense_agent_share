@@ -23,10 +23,10 @@ const props = defineProps<{
   colorMap?: Map<string, string>;
   /** 焦点目标 id（亮态/十字/脉冲环） */
   focusTid?: null | string;
+  /** 意图研判算子输出（焦点标签第二行意图名；缺席不画） */
+  intentByTid?: Map<string, InsightApi_IntentSpanOut>;
   /** 想定（zones/border 静态数据源；null=拉取失败跳过海域层） */
   scenario?: InsightApi_C2Scenario | null;
-  /** 态势卡目标（⚠ 告警与意图标签 join 用） */
-  targets?: SimulationApi_CardTarget[];
   /** 剧本心跳（角落 HUD） */
   tick?: number;
   tracks: SimulationApi_TrackPoint[];
@@ -35,7 +35,7 @@ const props = defineProps<{
 const emit = defineEmits<{ select: [tid: string] }>();
 
 type SimulationApi_TrackPoint = import('#/api').SimulationApi.TrackPoint;
-type SimulationApi_CardTarget = import('#/api').SimulationApi.CardTarget;
+type InsightApi_IntentSpanOut = import('#/api').InsightApi.IntentSpanOut;
 type InsightApi_C2Scenario = import('#/api').InsightApi.C2Scenario;
 
 /** 固定基础视口 km（目标/海域超界则 fit 包围盒扩张） */
@@ -58,14 +58,7 @@ let lastDrawAt = 0;
 let resizeTimer: null | ReturnType<typeof setTimeout> = null;
 let resizeObserver: null | ResizeObserver = null;
 
-/** tid → 卡片目标（告警/意图标签/name join；线性小表每帧一次构建开销可忽略） */
-const targetInfoMap = computed(() => {
-  const m = new Map<string, SimulationApi_CardTarget>();
-  for (const t of props.targets ?? []) {
-    if (t?.tid) m.set(t.tid, t);
-  }
-  return m;
-});
+/** tid → 意图研判算子输出（焦点标签第二行；渠道划分后告警归综合态势不画） */
 
 function targetColor(tid: string): string {
   return props.colorMap?.get(tid) ?? '#00E5FF';
@@ -386,7 +379,6 @@ function drawMarkers(ctx: CanvasRenderingContext2D, now: number) {
     screenPos.set(t.target_id, { sx, sy });
     const isFocus = t.target_id === props.focusTid;
     const color = targetColor(t.target_id);
-    const info = targetInfoMap.value.get(t.target_id);
 
     // 尾迹方向 heading 矢量（0°=北=屏上方向，仅焦点）
     if (isFocus && Number.isFinite(t.heading)) {
@@ -437,26 +429,22 @@ function drawMarkers(ctx: CanvasRenderingContext2D, now: number) {
       ctx.stroke();
       ctx.globalAlpha = 1;
 
-      // 焦点标签：第一行 tid（目标色加粗）、第二行意图（青）
+      // 焦点标签：第一行 tid（目标色加粗）、第二行意图（青，意图算子输出）
       ctx.fillStyle = color;
       ctx.font = 'bold 11px monospace';
       ctx.fillText(t.target_id, sx + 10 * dpr, sy - 6 * dpr);
-      if (info?.intent_label) {
+      const intentLabel = props.intentByTid?.get(t.target_id)?.intent
+        ?.primary_label;
+      if (intentLabel) {
         ctx.fillStyle = 'rgba(0, 229, 255, 0.85)';
         ctx.font = '10px sans-serif';
-        ctx.fillText(info.intent_label, sx + 10 * dpr, sy + 8 * dpr);
+        ctx.fillText(intentLabel, sx + 10 * dpr, sy + 8 * dpr);
       }
     } else {
-      // 背景标签：tid 灰 + 告警 ⚠ 红
+      // 背景标签：tid 灰（告警归综合态势顶栏 ticker，海图不画）
       ctx.fillStyle = 'rgba(216, 230, 245, 0.6)';
       ctx.font = '9.5px monospace';
       ctx.fillText(t.target_id, sx + 8 * dpr, sy - 5 * dpr);
-      const alert = info?.alerts?.[0];
-      if (alert) {
-        ctx.fillStyle = '#FF4757';
-        ctx.font = '9px sans-serif';
-        ctx.fillText(`⚠ ${alert}`, sx + 8 * dpr, sy + 9 * dpr);
-      }
     }
   }
 }
