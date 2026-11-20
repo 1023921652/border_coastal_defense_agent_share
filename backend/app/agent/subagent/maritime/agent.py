@@ -61,7 +61,7 @@ _MATRIX_MAX_LINES = 200
 
 class AnalysisCardText(BaseModel):
     """本轮研判卡片 AI 产出（analyze_node 结构化输出 schema，字段规范即输出契约）。
-    态势分级（P0/P1/P2）由态势综合算子 global_threat_level 在智能体外部确定性定级，
+    全局威胁等级由态势综合算子 globalThreatLevel 确定性承载（P0/P1/P2 已退役），
     智能体只产标题与综合分析两个文案字段。"""
 
     headline: str = Field(
@@ -103,11 +103,11 @@ synthesis_text 四段结构（每段以段标签开头、换行分隔）：
 - 【全局态势】每轮必出，≤70字：结合历史态势与当轮矩阵的综合研判
 - 【轮间变化】≤60字：对比记忆中最近几轮研判（目标集合/威胁等级/意图/定级），写新出现或消失目标、等级跃变、意图转变；无显著变化不写本段
 - 【前兆预警】≤40字：据记忆中威胁指数/等级连续演变趋势外推的升级预警（如"预计≤N拍升级"）；趋势不明朗不写本段
-- 【预警抖动】≤30字：记忆中定级结论翻转（如 P1→P2→P1 往复）时输出，必须提示"结论抖动，建议维持现有部署，勿随单轮结论反复调整"；无翻转不写本段
+- 【预警抖动】≤30字：记忆中全局等级结论翻转（如 重要→一般→重要 往复）时输出，必须提示"结论抖动，建议维持现有部署，勿随单轮结论反复调整"；无翻转不写本段
 - 四段合计≤200字（超长会被系统截断）
 
 铁律：
-- 态势分级（P0/P1/P2）由态势综合算子确定性定级，你无需输出分级
+- 全局威胁等级（低/一般/重要/严重）由态势综合算子确定性输出，你无需输出等级
 - headline 与 synthesis_text 中出现的数字（指数/等级/编号）必须取自当轮矩阵，禁止编造
 -【轮间变化】【前兆预警】【预警抖动】三段只能基于对话记忆中的历轮研判与当轮矩阵对比得出，记忆中没有的禁止编造；记忆中无历史研判记录时（首轮/记忆清空后）只输出【全局态势】段
 - score/level/position 等数据字段由系统确定性生成，禁止编造或修改
@@ -240,14 +240,14 @@ def _agent_config() -> dict:
 def _matrix_lines(matrix: dict) -> str:
     lines = []
     # sorted是从小到大排序
-    for tid, m in sorted(matrix.items(), key=lambda kv: -kv[1].get("threat_index", 0.0))[:_MATRIX_MAX_LINES]:
+    for tid, m in sorted(matrix.items(), key=lambda kv: -kv[1].get("threatIndex", 0.0))[:_MATRIX_MAX_LINES]:
         status = "" if m.get("status") == "ok" else "（研判降级）"
         amb = "（意图待定）" if m.get("ambiguous") else ""
         lines.append(
-            f"- {tid}（{m.get('iff', 'unknown')}）{m.get('name')}："
-            f"{m.get('intent_label')}{amb}（置信 {float(m.get('confidence') or 0):.2f}）/ "
-            f"威胁指数 {m.get('threat_index', 0.0):.2f}（{m.get('threat_level_label')}）/ "
-            f"@{m.get('zone')} {m.get('maneuver')} CPA {m.get('cpa', 0.0):.1f}km "
+            f"- {tid}（{m.get('iff', 'unknown')}）{m.get('typeLabel')}："
+            f"{m.get('intentLabel')}{amb}（置信 {float(m.get('confidence') or 0):.2f}）/ "
+            f"威胁指数 {m.get('threatIndex', 0.0):.2f}（{m.get('threatLevelLabel')}）/ "
+            f"@{m.get('zone')} {m.get('maneuver')} CPA {m.get('cpa', 0.0):.0f}m "
             f"TCPA {m.get('tcpa', 0.0):.0f}s{status}"
         )
     hidden = len(matrix) - min(len(matrix), _MATRIX_MAX_LINES)
@@ -265,8 +265,8 @@ def _build_analysis_md(parsed: dict, matrix: dict, synthesis: dict) -> str:
         "",
         parsed.get("synthesis_text", ""),
         "",
-        f"全局威胁等级「{synthesis.get('global_level_label', '低')}」，"
-        f"处置顺序：" + " > ".join(synthesis.get("priority_order") or []),
+        f"全局威胁等级「{synthesis.get('globalLevelLabel', '低')}」，"
+        f"处置顺序：" + " > ".join(synthesis.get("priorityOrder") or []),
         "",
         "目标研判矩阵：",
     ]
@@ -350,30 +350,30 @@ async def ainvoke_maritime_agent(
 ) -> dict | None:
     """当轮分析：矩阵 + 综合算子结果 → {headline, synthesis_text, analysis_md}。
 
-    智能体只产 headline 标题与四段结构 AI 研判文案（态势分级由态势综合算子
-    global_threat_level 在智能体外部确定性定级）。【变化】【前兆】【稳定】
+    智能体只产 headline 标题与四段结构 AI 研判文案（全局威胁等级由态势综合
+    算子 globalThreatLevel 确定性承载）。【轮间变化】【前兆预警】【预警抖动】
     三段由智能体凭 checkpoint 对话记忆（maritime-auto thread 历史消息中的
     历轮矩阵与研判结论）与当轮态势对比产出；记忆中无历史（首轮/Redis 故障
-    无 checkpointer）时按 prompt 铁律只输出【研判】段，自然降级。
+    无 checkpointer）时按 prompt 铁律只输出【全局态势】段，自然降级。
     任何异常（构建/LLM/超时/结构化失败）→ None（不抛），调用方 headline
-    走模板降级、ai_assess 置 None，card 必推。
+    走模板降级、aiAssess 置 None，card 必推。
     """
     ts = now_bj_aware().strftime("%H:%M:%S")
     user = (
         f"[当轮研判 {ts}]\n"
-        f"态势算子：全局威胁等级「{synthesis.get('global_level_label', '低')}」，"
-        f"{synthesis.get('main_attack_text', '')}\n"
+        f"态势算子：全局威胁等级「{synthesis.get('globalLevelLabel', '低')}」，"
+        f"{synthesis.get('mainAttackText', '')}\n"
         f"目标研判矩阵：\n{_matrix_lines(matrix)}\n"
         "请结合历史推送态势输出本轮标题与四段结构分析 JSON。"
     )
     t0 = time.perf_counter()
 
     def _record(ok: bool, response: dict | None = None, error: str | None = None) -> None:
-        """L1 树「态势分析·海防分析智能体」节点 span（record 永不抛，
-        与本函数「任何异常返 None」降级铁律正交）。"""
+        """L1 树「Ⅲ 态势综合·态势综合智能体」节点 span（叙事名=海防分析
+        智能体；record 永不抛，与本函数「任何异常返 None」降级铁律正交）。"""
         recorder.record_span(
-            interface="maritime_agent", name="海防分析智能体", agent="research",
-            stage_no=2, ok=ok,
+            interface="maritime_agent", name="态势综合智能体", agent="research",
+            stage_no=3, ok=ok,
             duration_ms=(time.perf_counter() - t0) * 1000,
             input_summary=f"矩阵 {len(matrix)} 目标",
             output_summary=response.get("headline") if response else None,

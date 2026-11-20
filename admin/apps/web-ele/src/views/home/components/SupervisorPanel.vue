@@ -5,7 +5,8 @@ import { OPERATOR_LABELS } from '../constants/insight';
 
 /**
  * V3 W1 主控智能体调度（对齐 HTML 原型，数据源=研判轮 trace 全 span 聚合）：
- * 统计条 + 目标×五阶段矩阵 + 研判播报流 + 垂直任务流水（原型 .tk 行）。
+ * 统计条 + 目标×六阶段矩阵（六阶段叙事口径，Ⅳ~Ⅵ 按需阶段恒灰）+
+ * 研判播报流 + 垂直任务流水（原型 .tk 行）。
  *
  * 时间进度渲染（虚拟回放时钟）：span 仅在环节完成时落库，且 flusher 3s
  * 批量写 + 缓存 3s + 轮询 1s → 毫秒级环节同批同时可见，纯数据驱动无推进
@@ -19,7 +20,7 @@ defineOptions({ name: 'SupervisorPanel' });
 const props = defineProps<{
   /** 研判播报流（maritime_agent 最近 span 摘要） */
   broadcasts?: InsightApi_BroadcastItem[];
-  /** 目标身份色（tid → 色，useInsightFeed 派生同源色） */
+  /** 目标身份色（uuid → 色，useInsightFeed 派生同源色） */
   colorMap?: Map<string, string>;
   /** 按需任务（coa_agent / report_agent 散 span） */
   demandTasks?: InsightApi_DemandTask[];
@@ -38,32 +39,35 @@ type InsightApi_RoundSpan = import('#/api').InsightApi.RoundSpan;
 type InsightApi_BroadcastItem = import('#/api').InsightApi.BroadcastItem;
 type InsightApi_DemandTask = import('#/api').InsightApi.DemandTask;
 
-/** 矩阵列（两行列头：罗马数字+阶段短名；划分对齐 backend 研判链实际环节） */
+/** 矩阵列（两行列头：罗马数字+智能体名；六阶段叙事口径，与 L1 管线树一致。
+ *  Ⅳ~Ⅵ 为按需阶段（独立链路），研判轮内恒 idle 灰态 */
 const STAGE_COLS = [
-  { num: 'Ⅰ', label: '航迹', key: 'track' },
-  { num: 'Ⅱ', label: '意图', key: 'intent' },
-  { num: 'Ⅲ', label: '威胁', key: 'threat' },
-  { num: 'Ⅳ', label: '综合', key: 'synth' },
-  { num: 'Ⅴ', label: '推送', key: 'push' },
+  { num: 'Ⅰ', label: '主控智能体', key: 'perceive' },
+  { num: 'Ⅱ', label: '海防研判智能体', key: 'assess' },
+  { num: 'Ⅲ', label: '态势分析智能体', key: 'synth' },
+  { num: 'Ⅳ', label: '方案生成智能体', key: 'plan' },
+  { num: 'Ⅴ', label: '任务监控智能体', key: 'monitor' },
+  { num: 'Ⅵ', label: '任务复盘智能体', key: 'review' },
 ] as const;
-type CellState = 'done' | 'hold' | 'run';
+type CellState = 'done' | 'hold' | 'idle' | 'run';
 
 /** 一轮研判 span 产生顺序的固定拓扑（「执行中」推断依据） */
 const ROUND_SEQUENCE = [
+  'supervisor_dispatch',
   'tracks_window',
   'assess_intent',
   'evaluate_threat',
   'assess_situation',
   'maritime_analyze',
   'maritime_agent',
-  'c2_push_card',
+  'c2_push_situation',
 ] as const;
 
 /**
  * 语义阶段拓扑序：span 落库序（id asc）中外层包裹 span（maritime_round 根 /
  * maritime_analyze 节点）在轮/节点结束时才 record，排在内部子 span（如
- * c2_push_card）之后；ts 仅秒级无法恢复语义序。根 span 取 -1（轮启动最前），
- * 未知 interface 垫尾（ROUND_SEQUENCE.length）按原序点亮。
+ * c2_push_situation）之后；ts 仅秒级无法恢复语义序。根 span 取 -1（轮启动
+ * 最前），未知 interface 垫尾（ROUND_SEQUENCE.length）按原序点亮。
  */
 const TOPO_ORDER: ReadonlyMap<string, number> = new Map([
   ['maritime_round', -1],
@@ -176,16 +180,11 @@ function lastOf(iface: string, tid?: string): InsightApi_RoundSpan | undefined {
   return list.at(-1);
 }
 
-/** 单 span → 格状态（缺失=run 待研判） */
-function spanState(s: InsightApi_RoundSpan | undefined): CellState {
-  if (!s) return 'run';
-  return s.ok ? 'done' : 'hold';
-}
-
-/** 链路级列（多 span 聚合）：任一失败=hold，全 ok=done，有缺失=run */
-function chainState(ifaces: string[]): CellState {
+/** 链路级/逐目标列（多 span 聚合）：任一失败=hold，全 ok=done，有缺失=run；
+ *  传 tid 逐目标聚合（Ⅱ 海防研判智能体=意图+威胁双算子同目标） */
+function chainState(ifaces: string[], tid?: string): CellState {
   const found = ifaces
-    .map((i) => lastOf(i))
+    .map((i) => lastOf(i, tid))
     .filter((s) => s !== undefined) as InsightApi_RoundSpan[];
   if (found.length === 0) return 'run';
   if (found.some((s) => !s.ok)) return 'hold';
@@ -196,29 +195,33 @@ interface MatrixRow {
   cells: CellState[];
   color: string;
   name: string;
-  tid: string;
+  uuid: string;
 }
 
 const matrixRows = computed<MatrixRow[]>(() => {
-  // Ⅰ 航迹：tracks_window span 数据驱动（链路级整列同态）——先变绿语义
-  const trackCell = spanState(lastOf('tracks_window'));
+  // Ⅰ 主控智能体：主控调度 + 航迹窗口（链路级整列同态）——先变绿语义
+  const perceiveCell = chainState(['supervisor_dispatch', 'tracks_window']);
+  // Ⅲ 态势分析智能体：态势算子 → AI 文案 → 推送指控（链路级）
   const synthCell = chainState([
     'assess_situation',
     'maritime_analyze',
     'maritime_agent',
+    'c2_push_situation',
   ]);
-  const pushCell = spanState(lastOf('c2_push_card'));
   return props.targets.map((t) => ({
     cells: [
-      trackCell,
-      spanState(lastOf('assess_intent', t.tid)),
-      spanState(lastOf('evaluate_threat', t.tid)),
+      perceiveCell,
+      // Ⅱ 海防研判智能体：意图 + 威胁双算子逐目标聚合
+      chainState(['assess_intent', 'evaluate_threat'], t.uuid),
       synthCell,
-      pushCell,
+      // Ⅳ~Ⅵ 按需阶段（方案/执行/复盘为独立链路），本轮研判恒灰
+      'idle',
+      'idle',
+      'idle',
     ],
-    color: props.colorMap?.get(t.tid) ?? '#7C93B0',
-    name: t.name || t.tid,
-    tid: t.tid,
+    color: props.colorMap?.get(t.uuid) ?? '#7C93B0',
+    name: t.uuid,
+    uuid: t.uuid,
   }));
 });
 
@@ -226,6 +229,7 @@ const STATE_META: Record<CellState, { cls: string; title: string }> = {
   done: { cls: 'is-done', title: '完成' },
   hold: { cls: 'is-hold', title: '失败（需人工关注）' },
   run: { cls: 'is-run', title: '待研判' },
+  idle: { cls: 'is-idle', title: '按需阶段 · 本轮未触发' },
 };
 
 // --- 播报流（倒序=最新在前） ---
@@ -246,9 +250,9 @@ interface TaskRow {
   name: string;
 }
 
-/** 轮完成判定：按 c2_push_card 存在性不按 ok（失败也算跑过，诚实呈现） */
+/** 轮完成判定：按 c2_push_situation 存在性不按 ok（失败也算跑过，诚实呈现） */
 const roundDone = computed(() =>
-  litSpans.value.some((s) => s.interface === 'c2_push_card'),
+  litSpans.value.some((s) => s.interface === 'c2_push_situation'),
 );
 
 /** 当前执行环节：轮未完成时拓扑中第一个未点亮的 span（回放落后即执行中） */
@@ -352,24 +356,29 @@ const roundTime = computed(() => fmtTs(props.pipeline?.round_ts ?? null));
         <span v-if="roundTime" class="stat__ts num">研判 {{ roundTime }}</span>
       </div>
 
-      <!-- 目标×阶段矩阵（列头两行：罗马数字+短名） -->
+      <!-- 目标×阶段矩阵（列头两行：罗马数字+智能体名，悬浮 title 全名防列宽截断） -->
       <div class="matrix">
         <div class="mx-head">
           <span class="mx-h mx-h--name">目标</span>
-          <span v-for="c in STAGE_COLS" :key="c.key" class="mx-h">
+          <span
+            v-for="c in STAGE_COLS"
+            :key="c.key"
+            class="mx-h"
+            :title="`${c.num} ${c.label}`"
+          >
             <i class="n">{{ c.num }}</i>{{ c.label }}
           </span>
         </div>
         <div class="mx-rows">
           <div
             v-for="row in matrixRows"
-            :key="row.tid"
+            :key="row.uuid"
             class="mx-row"
             :title="row.name"
-            @click="emit('select', row.tid)"
+            @click="emit('select', row.uuid)"
           >
             <span class="mx-name num">
-              <i :style="{ background: row.color }"></i>{{ row.tid }}
+              <i :style="{ background: row.color }"></i>{{ row.uuid }}
             </span>
             <span
               v-for="(cell, i) in row.cells"
@@ -503,11 +512,11 @@ const roundTime = computed(() => fmtTs(props.pipeline?.round_ts ?? null));
   min-height: 0;
 }
 
-/* 原型形态：名称列固定 86px，五阶段格均分铺满整行 */
+/* 原型形态：名称列固定 86px，六阶段格均分铺满整行 */
 .mx-head,
 .mx-row {
   display: grid;
-  grid-template-columns: 86px repeat(5, 1fr);
+  grid-template-columns: 86px repeat(6, 1fr);
   gap: 3px;
   align-items: center;
 }
@@ -519,9 +528,10 @@ const roundTime = computed(() => fmtTs(props.pipeline?.round_ts ?? null));
   color: var(--txt-dim);
   text-align: center;
   white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
-/* 列头两行：罗马数字（块级）+ 阶段短名 */
+/* 列头两行：罗马数字（块级）+ 智能体名 */
 .mx-h .n {
   display: block;
   font-size: 10px;
@@ -618,6 +628,15 @@ const roundTime = computed(() => fmtTs(props.pipeline?.round_ts ?? null));
   background: var(--orange);
   box-shadow: 0 0 6px var(--orange);
   animation: sup-breathe 1.1s ease-in-out infinite;
+}
+
+/* idle：按需阶段本轮未触发——灰点静默（不参与回放点亮，不误读为失败） */
+.mx-cell.is-idle {
+  border-color: rgba(122, 147, 176, 0.1);
+}
+
+.mx-cell.is-idle .d {
+  background: #2a3a55;
 }
 
 @keyframes sup-breathe {

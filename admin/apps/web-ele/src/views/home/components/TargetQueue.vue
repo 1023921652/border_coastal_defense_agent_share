@@ -1,7 +1,7 @@
 <script lang="ts" setup>
 import { computed } from 'vue';
 
-import { THREAT_LEVELS } from '../constants/insight';
+import { THREAT_LEVELS, typeLabelOf } from '../constants/insight';
 
 /**
  * V3 左列目标队列（数据渠道严格划分）：行身份 ← 航迹窗口目标
@@ -12,19 +12,19 @@ import { THREAT_LEVELS } from '../constants/insight';
 defineOptions({ name: 'TargetQueue' });
 
 const props = defineProps<{
-  /** 目标身份色（tid → 色，useInsightFeed 派生同源色） */
+  /** 目标身份色（uuid → 色，useInsightFeed 派生同源色） */
   colorMap?: Map<string, string>;
   /** 焦点目标 id（行高亮） */
   focusTid?: null | string;
-  /** 意图研判算子输出（tid → IntentSpanOut；缺席=待研判） */
+  /** 意图研判算子输出（uuid → IntentSpanOut；缺席=待研判） */
   intentByTid?: Map<string, InsightApi_IntentSpanOut>;
   /** 航迹窗口目标（身份基座） */
   targets: InsightApi_WindowTarget[];
-  /** 威胁评估算子输出（tid → ThreatSpanOut；缺席=待研判） */
+  /** 威胁评估算子输出（uuid → ThreatSpanOut；缺席=待研判） */
   threatByTid?: Map<string, InsightApi_ThreatSpanOut>;
 }>();
 
-const emit = defineEmits<{ select: [tid: string] }>();
+const emit = defineEmits<{ select: [uuid: string] }>();
 
 type InsightApi_WindowTarget = import('#/api').InsightApi.WindowTarget;
 type InsightApi_IntentSpanOut = import('#/api').InsightApi.IntentSpanOut;
@@ -38,33 +38,33 @@ interface Row {
   intentLabel: string;
   isFocus: boolean;
   microWidth: string;
-  name: string;
-  tid: string;
+  typeLabel: string;
+  uuid: string;
 }
 
 const rows = computed<Row[]>(() => {
   const sorted = props.targets.toSorted((a, b) => {
-    const ta = props.threatByTid?.get(a.tid)?.threat?.threat_index ?? 0;
-    const tb = props.threatByTid?.get(b.tid)?.threat?.threat_index ?? 0;
+    const ta = props.threatByTid?.get(a.uuid)?.threat?.threatIndex ?? 0;
+    const tb = props.threatByTid?.get(b.uuid)?.threat?.threatIndex ?? 0;
     return tb - ta;
   });
   return sorted.map((t) => {
-    const intent = props.intentByTid?.get(t.tid)?.intent;
-    const threat = props.threatByTid?.get(t.tid)?.threat;
-    const meta = THREAT_LEVELS[threat?.threat_level ?? ''];
-    const idx = threat?.threat_index;
+    const intent = props.intentByTid?.get(t.uuid)?.intent;
+    const threat = props.threatByTid?.get(t.uuid)?.threat;
+    const meta = THREAT_LEVELS[threat?.threatLevel ?? ''];
+    const idx = threat?.threatIndex;
     return {
-      color: props.colorMap?.get(t.tid) ?? 'rgba(0, 229, 255, 0.3)',
+      color: props.colorMap?.get(t.uuid) ?? 'rgba(0, 229, 255, 0.3)',
       conf: fmtConf(intent?.confidence),
       grade: meta
-        ? { color: meta.color, label: threat?.level_label ?? meta.label }
+        ? { color: meta.color, label: threat?.levelLabel ?? meta.label }
         : { color: '#7C93B0', label: '研判中' },
       indexPct: fmtIndex(idx),
-      intentLabel: intent?.primary_label || '意图待定',
-      isFocus: t.tid === props.focusTid,
+      intentLabel: intent?.primaryLabel || '意图待定',
+      isFocus: t.uuid === props.focusTid,
       microWidth: microWidth(idx),
-      name: t.name || '--',
-      tid: t.tid,
+      typeLabel: typeLabelOf(t),
+      uuid: t.uuid,
     };
   });
 });
@@ -92,16 +92,16 @@ function microWidth(v?: number): string {
   <div class="queue">
     <div
       v-for="t in rows"
-      :key="t.tid"
+      :key="t.uuid"
       class="qcard"
       :class="{ focus: t.isFocus }"
       :style="{ borderLeftColor: t.color }"
-      @click="emit('select', t.tid)"
+      @click="emit('select', t.uuid)"
     >
       <div class="r1">
         <span class="cd" :style="{ background: t.color }"></span>
-        <span class="tid num">{{ t.tid }}</span>
-        <span class="nm">{{ t.name }}</span>
+        <span class="tid num">{{ t.uuid }}</span>
+        <span class="nm">{{ t.typeLabel }}</span>
         <span class="g num" :style="{ color: t.grade.color }">
           {{ t.grade.label }}
         </span>

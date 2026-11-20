@@ -42,15 +42,15 @@ class TrackWindowRegistry:
         now = time.time()
         async with self._lock:
             for p in points:
-                dq = self._windows[p.target_id]
+                dq = self._windows[p.uuid]
                 # 正常流每秒追加为时间升序；剧本重启等边界乱序时定位插入
-                if dq and dq[-1][0] > p.timestamp:
+                if dq and dq[-1][0] > p.t:
                     idx = len(dq)
-                    while idx > 0 and dq[idx - 1][0] > p.timestamp:
+                    while idx > 0 and dq[idx - 1][0] > p.t:
                         idx -= 1
-                    dq.insert(idx, (p.timestamp, p.model_dump()))
+                    dq.insert(idx, (p.t, p.model_dump()))
                 else:
-                    dq.append((p.timestamp, p.model_dump()))
+                    dq.append((p.t, p.model_dump()))
                 accepted += 1
             self._evict_locked(now)
         return accepted
@@ -60,7 +60,7 @@ class TrackWindowRegistry:
         cutoff = now - self._window_sec
         empty = []
         # dp是双端队列
-        for tid, dq in self._windows.items():
+        for uid, dq in self._windows.items():
             while dq and dq[0][0] < cutoff:
                 dq.popleft()
             # 控制队列中点的数量
@@ -68,15 +68,15 @@ class TrackWindowRegistry:
                 dq.popleft()
             # not dq 检测的是空容器
             if not dq:
-                empty.append(tid)
-        for tid in empty:
+                empty.append(uid)
+        for uid in empty:
             # 把队列连同 key 一起从字典里清掉
-            del self._windows[tid]
+            del self._windows[uid]
 
     async def snapshot(
         self, target_ids: Optional[list[str]] = None
     ) -> dict[str, list[dict]]:
-        """快照 {target_id: [增量点 dict，时间升序]}；顺带淘汰过期点。"""
+        """快照 {uuid: [增量点 dict，时间升序]}；顺带淘汰过期点。"""
         async with self._lock:
             self._evict_locked(time.time())
             if target_ids is None:
@@ -88,8 +88,8 @@ class TrackWindowRegistry:
             }
 
     async def target_snapshots(self) -> dict[str, dict]:
-        """各目标最新增量点 {target_id: 最新点 dict}——TargetSchema 组装的
-        name/type/iff/rcs 取样源；顺带淘汰过期点。"""
+        """各目标最新增量点 {uuid: 最新点 dict}——TargetSchema 组装的
+        type/iff/rcs 取样源；顺带淘汰过期点。"""
         async with self._lock:
             self._evict_locked(time.time())
             return {tid: dq[-1][1] for tid, dq in self._windows.items() if dq}

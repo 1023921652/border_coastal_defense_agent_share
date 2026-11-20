@@ -57,6 +57,21 @@ const entries = computed<Array<[string, any]>>(() => {
   return [];
 });
 
+/** 算子告警文案前缀 → 展示色调（精确前缀匹配防误伤；
+ *  文案模板见 operator app/operators/synthesis.py 三类告警） */
+const TONE_PREFIXES: Array<[string, string]> = [
+  ['红色告警：', 'red'],
+  ['橙色告警：', 'orange'],
+  ['黄色告警：', 'yellow'],
+  ['空域事件：', 'cyan'],
+  ['海域事件：', 'cyan'],
+  ['持续监视：', 'dim'],
+];
+const tone = computed(() => {
+  if (typeof props.data !== 'string') return '';
+  return TONE_PREFIXES.find(([p]) => props.data.startsWith(p))?.[1] ?? '';
+});
+
 const open = ref(
   !isArray.value && props.depth < 2 && entries.value.length > 0,
 );
@@ -83,7 +98,7 @@ async function copyFullText() {
 <template>
   <span
     v-if="!isObject && !isArray"
-    class="jt-val" :class="[`jt-val--${kind}`]"
+    class="jt-val" :class="[`jt-val--${kind}`, tone ? `jt-tone--${tone}` : '']"
     :title="isLongText ? undefined : fullText"
   >
     <span v-if="label" class="jt-key">{{ label }}:</span>
@@ -171,10 +186,44 @@ async function copyFullText() {
   margin-left: 4px;
 }
 
+/* 每个键值独占一行（block）——inline 流式会把对象属性/数组元素
+ * 并排挤在一行（alerts 多条告警挤行问题的根因） */
 .jt-val {
+  display: block;
   font-family: monospace;
   font-size: 11px;
   word-break: break-all;
+}
+
+/* 告警/事件条目：左色条 + 文字着色（覆盖默认字符串绿） */
+.jt-tone--red {
+  padding-left: 6px;
+  color: #ff4757;
+  border-left: 2px solid rgba(255, 71, 87, 0.7);
+}
+
+.jt-tone--orange {
+  padding-left: 6px;
+  color: #ff9f43;
+  border-left: 2px solid rgba(255, 159, 67, 0.7);
+}
+
+.jt-tone--yellow {
+  padding-left: 6px;
+  color: #ffd166;
+  border-left: 2px solid rgba(255, 209, 102, 0.7);
+}
+
+.jt-tone--cyan {
+  padding-left: 6px;
+  color: #00e5ff;
+  border-left: 2px solid rgba(0, 229, 255, 0.5);
+}
+
+.jt-tone--dim {
+  padding-left: 6px;
+  color: rgba(230, 240, 255, 0.55);
+  border-left: 2px solid rgba(122, 147, 176, 0.4);
 }
 
 .jt-val .jt-key {

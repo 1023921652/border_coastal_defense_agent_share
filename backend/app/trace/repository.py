@@ -17,7 +17,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Optional, Sequence
 
-from sqlalchemy import delete, func, insert, select, text
+from sqlalchemy import delete, func, insert, or_, select, text
 
 from app.core.config import settings
 from app.db.mysql.session import async_session_factory
@@ -27,6 +27,11 @@ logger = logging.getLogger(__name__)
 
 # W7「智能体数据访问监控」数据面：接口调用类 agent（root/分析类 span 不进 W7）
 _INTERFACE_AGENTS = ("operator", "c2")
+
+# L1 根摘要优先 span（元组顺序即优先级）：轮次根承载链路结论（研判 sid /
+# 方案 / 简报摘要）；轮首叙事 span（supervisor_dispatch）与内部环节 span
+# 不进列表——它们会抢走 first_id 但不能代表链路结论，miss 时仍走 first_id 兜底
+_ROOT_INTERFACES: tuple[str, ...] = ("maritime_round", "coa_round", "report_round")
 
 
 async def abatch_insert(rows: list[dict]) -> None:
@@ -103,7 +108,8 @@ async def a_interface_items(limit: int = 50) -> list[dict]:
 
 
 async def atraces(limit: int = 20) -> list[dict]:
-    """L1 trace 列表：每链路聚合（span 数/起止/阶段覆盖/失败数）+ 首 span 根摘要。"""
+    """L1 trace 列表：每链路聚合（span 数/起止/阶段覆盖/失败数）+ 根摘要
+    （轮次根 span 优先命中——研判结论/方案/简报摘要所在；first_id 兜底）。"""
     eid = settings.tracks_system_tenant_id
     async with async_session_factory() as s:
         agg_rows = await s.execute(
@@ -131,6 +137,7 @@ async def atraces(limit: int = 20) -> list[dict]:
         if not aggs:
             return []
         first_ids = [a.first_id for a in aggs]
+        trace_ids = [a.trace_id for a in aggs]
         root_rows = await s.execute(
             select(
                 TraceSpan.id,
@@ -142,12 +149,31 @@ async def atraces(limit: int = 20) -> list[dict]:
                 TraceSpan.ok,
                 TraceSpan.task_id,
             )
-            .where(TraceSpan.id.in_(first_ids))
+            .where(
+                # 左支 first_id 兜底行（主键命中）；右支轮次根行
+                # （idx_trace(trace_id,id) 命中，限定本轮 limit 个链路防全表扫）
+                or_(
+                    TraceSpan.id.in_(first_ids),
+                    TraceSpan.trace_id.in_(trace_ids)
+                    & TraceSpan.interface.in_(_ROOT_INTERFACES),
+                )
+            )
         )
-    roots: dict[str, Any] = {r.trace_id: r for r in root_rows}
+    # 每链路选根：_ROOT_INTERFACES 优先级取最高命中；miss 回退 first_id 行
+    roots: dict[str, Any] = {}
+    fallbacks: dict[str, Any] = {}
+    for r in root_rows:
+        if r.interface in _ROOT_INTERFACES:
+            cur = roots.get(r.trace_id)
+            if cur is None or _ROOT_INTERFACES.index(r.interface) < _ROOT_INTERFACES.index(
+                cur.interface
+            ):
+                roots[r.trace_id] = r
+        else:
+            fallbacks.setdefault(r.trace_id, r)
     traces: list[dict] = []
     for a in aggs:
-        root = roots.get(a.trace_id)
+        root = roots.get(a.trace_id) or fallbacks.get(a.trace_id)
         traces.append(
             {
                 "trace_id": a.trace_id,

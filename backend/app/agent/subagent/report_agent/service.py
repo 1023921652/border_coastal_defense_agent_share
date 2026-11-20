@@ -1,33 +1,42 @@
-"""任务简报生成服务核心：查态势 → 拉执行日志 → 取方案 → 智能体 → 回填 → 推帧。
+"""任务简报生成服务核心（V1.0 任务链版）：查任务 → 取航迹 → 取方案 →
+智能体 → 回填 → 推帧。
 
-入口（单一）：HTTP ``GET /api/v1/agent/situation/task-complete``（admin 仿真页
-「任务终结」按钮）→ api 层预校验（卡片存在 + 已有结构化处置指令）后
-create_task fire-and-forget 调本模块。
+入口（单一）：HTTP ``GET /api/v1/agent/task-complete?taskId=``（指控通知
+任务执行完成）→ api 层预校验（任务存在，404 快速失败）后 create_task
+fire-and-forget 调本模块。
 
 铁律：generate_and_dispatch **永不抛**——任何失败推送 report_result
-error 帧（admin 简报模态框显示错误态），api 层早已返回 dispatched。
+error 帧（指挥端简报模态框显示错误态），api 层早已返回 {ok}。
 
-并发去重：同一态势简报生成中时，后续请求直接跳过——防指挥端连点
+并发去重：同一任务简报生成中时，后续请求直接跳过——防指控端连点
 触发双 LLM（与 coa service 同款 in-flight 语义；调用方无同步回显诉求，
 静默去重不产重复帧）。
 
 链路数据源：
-- 执行日志：c2 客户端 GET /api/v1/c2/task-log（模拟指控平台，
-  失败/未知态势返 None → error 帧）
-- 处置指令：MySQL situation_cards 同行结构化指令（真相源；override 优先，
-  经 coa_agent/render.py 序列化注入智能体）
+- 任务定稿方案：agent_tasks.plan_json（POST /agent/task 落库的指控定稿；
+  override 已在下发前定稿进载荷，无二次优先级）
+- 目标历史航迹：c2 客户端 GET /api/v1/c2/target-history（按方案
+  targetPlans[].uuid 逐目标取近 5 分钟；失败/超窗目标降级跳过，
+  简报如实说明「数据不可得」）
+- 关联态势卡：agent_tasks.situation_id → situation_cards.card_json
+  （headline 材料）
 """
 from __future__ import annotations
 
 import asyncio
 import logging
 import time
+from typing import Optional
 
-from app.agent.subagent.coa_agent.render import format_structured_plan
+from app.agent.subagent.coa_agent.render import format_plan
 from app.agent.subagent.report_agent.agent import ainvoke_report_agent
 from app.agent.subagent.report_agent.exceptions import ReportAgentError
 from app.c2 import client as c2
-from app.situation.repository import get_coa_record, update_report
+from app.situation.repository import (
+    get_card_by_uuid,
+    get_task,
+    update_task_report,
+)
 from app.trace import context as trace_context
 from app.trace import recorder
 
@@ -36,23 +45,35 @@ logger = logging.getLogger(__name__)
 _in_flight: set[str] = set()
 _in_flight_lock = asyncio.Lock()
 
-# 关联态势卡摘要的目标字段（与 coa_result 帧摘要一致——前端零查找回显；
-# 同值重复声明而非跨包 import coa 私有符号，保持 report 链独立可测）
-_SUMMARY_TARGET_KEYS = ("tid", "name", "iff", "intent_label", "threat_index", "threat_level_label")
+# 目标历史航迹回看窗口（任务执行期航迹；受窗口 TTL 300s 限制超窗返回存量）
+_TRACK_LOOKBACK_MIN = 5
 
 
-def _card_summary(card: dict) -> dict:
-    """card_json → report_result 帧的关联态势卡摘要（priority/headline/
-    generated_at/targets 四字段，与 coa 帧同构）。"""
-    return {
-        "priority": card.get("priority", "P2"),
-        "headline": card.get("headline", ""),
-        "generated_at": card.get("generated_at", ""),
-        "targets": [
-            {k: t.get(k) for k in _SUMMARY_TARGET_KEYS}
-            for t in card.get("targets") or []
-        ],
-    }
+def _tracks_md(histories: dict[str, Optional[dict]]) -> str:
+    """各目标航迹历史 → 注入智能体的材料 markdown。
+
+    histories 值 None（拉取失败/未知目标）如实标注「数据不可得」——
+    简报铁律禁编造，缺失信息本身是材料。
+    """
+    if not histories:
+        return "（方案内无目标条目）"
+    lines: list[str] = []
+    for uuid, h in histories.items():
+        if not h:
+            lines.append(f"### 目标 {uuid}\n航迹数据不可得（目标已离开航迹窗口或拉取失败）。")
+            continue
+        pts = h.get("tracks") or []
+        if not pts:
+            lines.append(f"### 目标 {uuid}（{h.get('type', '?')}）\n航迹数据不可得（无历史点）。")
+            continue
+        segs = [f"### 目标 {uuid}（{h.get('type', '?')}·{h.get('iff', 'unknown')}）"]
+        for p in pts:
+            segs.append(
+                f"- 经度 {p.get('longitude')} 纬度 {p.get('latitude')} "
+                f"高度 {p.get('altitude')}m 速度 {p.get('speed')}m/s"
+            )
+        lines.append("\n".join(segs))
+    return "\n\n".join(lines)
 
 
 async def _publish(envelope: dict) -> bool:
@@ -60,110 +81,110 @@ async def _publish(envelope: dict) -> bool:
     return await c2.push_report_result(envelope)
 
 
-async def _try_publish_error(situation_id: str, error: str) -> None:
-    """error 帧尽力而为（推送故障不能掩盖业务失败）。"""
-    if not await _publish(
-        {"type": "report_result", "situation_id": situation_id, "error": error}
-    ):
-        logger.warning("[report] error 帧推送失败 sid=%s", situation_id)
+async def _try_publish_error(task_id: str, error: str) -> None:
+    """error 帧尽力而为（推送故障不能掩盖业务失败）；source 必填（3.2.4）。"""
+    if not await _publish({"taskId": task_id, "error": error, "source": "generate"}):
+        logger.warning("[report] error 帧推送失败 taskId=%s", task_id)
 
 
-async def generate_and_dispatch(situation_id: str) -> None:
-    """凭态势 id 生成任务简报：查卡 → 拉日志 → 取方案 → 智能体 → 回填 →
-    推 report_result 帧。永不抛（调用方为 fire-and-forget task）。
+async def generate_and_dispatch(task_id: str) -> None:
+    """凭任务 id 生成任务简报：查任务 → 取航迹 → 方案序列化 → 智能体 →
+    回填 → 推 report_result 帧。永不抛（调用方为 fire-and-forget task）。
 
-    态势卡是系统级数据（租户恒 tracks_system_tenant_id，与 coa service 同）。
+    任务是系统级数据（租户恒 tracks_system_tenant_id，与 situation_cards 同）。
     """
     async with _in_flight_lock:
-        if situation_id in _in_flight:
-            logger.info("[report] 简报生成中去重跳过 sid=%s", situation_id)
+        if task_id in _in_flight:
+            logger.info("[report] 简报生成中去重跳过 taskId=%s", task_id)
             return
-        _in_flight.add(situation_id)
+        _in_flight.add(task_id)
     # trace 上下文在 task 运行期 set（阶段Ⅵ 任务终结链路锚点）：_generate 内
-    # 的 c2 日志拉取 / 简报帧推送 span 自动挂本链路
+    # 的航迹拉取 / 简报帧推送 span 自动挂本链路
     trace_id = trace_context.new_trace_id("report")
     token = trace_context.set_trace(trace_id)
     t0 = time.monotonic()
     try:
-        md = await _generate(situation_id)
+        md = await _generate(task_id)
         recorder.record_span(
             interface="report_round", name="任务简报生成", agent="report", stage_no=6,
-            trace_id=trace_id, ok=md is not None, task_id=situation_id,
+            trace_id=trace_id, ok=md is not None, task_id=task_id,
             duration_ms=(time.monotonic() - t0) * 1000,
-            input_summary=f"sid={situation_id}",
+            input_summary=f"taskId={task_id}",
             output_summary=(f"简报 {len(md)} 字" if md else None),
             error=None if md else "生成失败（error 帧，原因见链路内 span）",
-            request={"situation_id": situation_id},
+            request={"taskId": task_id},
         )
     finally:
         trace_context.reset_trace(token)
         async with _in_flight_lock:
-            _in_flight.discard(situation_id)
+            _in_flight.discard(task_id)
 
 
-async def _generate(situation_id: str) -> str | None:
+async def _generate(task_id: str) -> str | None:
     """生成简报；成功返 md 文本，失败（已推 error 帧）返 None——返回值仅供
     root span 记 ok 态，控制流与既有语义零改动。"""
-    # 1. 查态势整行（get_coa_record 一次取全：card_json + 结构化指令同行；
-    #    不存在/DB 故障统一走 error 帧）
+    # 1. 查任务整行（api 层已预校验存在；此处覆盖 DB 故障与生成期间被清理）
     try:
-        record = await get_coa_record(situation_id)
+        task = await get_task(task_id)
     except Exception:  # noqa: BLE001 —— 核心永不抛
-        logger.exception("[report] 态势记录查询失败 sid=%s", situation_id)
-        await _try_publish_error(situation_id, "态势记录查询失败，请稍后重试")
+        logger.exception("[report] 任务查询失败 taskId=%s", task_id)
+        await _try_publish_error(task_id, "任务查询失败，请稍后重试")
         return None
-    if record is None:
-        await _try_publish_error(situation_id, f"态势 {situation_id} 不存在或已过期")
+    if task is None:
+        await _try_publish_error(task_id, f"任务 {task_id} 不存在")
         return None
-    card = record.get("card_json") or {}
-    # 处置指令读取：指挥员修改版优先（实际下发的是它），回落生成版
-    plan = record.get("coa_override_json") or record.get("coa_structured_json")
+    plan = task.get("plan_json")
     if not plan:
-        # 无方案 → error 帧（api 层已预校验，生成期间槽位被顶替的双保险）
-        await _try_publish_error(
-            situation_id, f"态势 {situation_id} 尚无处置方案，无法生成简报"
-        )
+        await _try_publish_error(task_id, f"任务 {task_id} 无定稿方案，无法生成简报")
         return None
 
-    # 2. 拉任务执行过程日志（c2 GET 回环；None=未知态势/指控故障 → error 帧）
-    task_log = await c2.fetch_task_log(situation_id)
-    if not task_log:
-        logger.warning("[report] 任务执行日志拉取失败 sid=%s", situation_id)
-        await _try_publish_error(situation_id, "任务执行日志获取失败，请稍后重试")
-        return None
-
-    # 3. 文书与报告生成智能体（日志 + 处置指令注入 HumanMessage → 简报 md）
+    # 2. 关联态势卡（headline 材料；拉不到降级空标题，不阻断简报）
+    headline = ""
     try:
-        md = await ainvoke_report_agent(
-            task_log, format_structured_plan(plan), card.get("headline", "")
-        )
+        card = await get_card_by_uuid(task.get("situation_id") or "")
+        headline = (card or {}).get("headline", "") or ""
+    except Exception:  # noqa: BLE001
+        logger.warning("[report] 关联态势卡查询失败 taskId=%s（降级空标题）", task_id)
+
+    # 3. 各目标历史航迹（拉取失败 None 降级「数据不可得」，不阻断简报）
+    histories: dict[str, Optional[dict]] = {}
+    for tp in plan.get("targetPlans") or []:
+        uuid = tp.get("uuid") if isinstance(tp, dict) else None
+        if uuid and uuid not in histories:
+            histories[uuid] = await c2.aget_target_history(
+                uuid, last_minutes=_TRACK_LOOKBACK_MIN
+            )
+    if not histories:
+        logger.info("[report] 方案无目标条目 taskId=%s（简报按无航迹材料生成）", task_id)
+
+    # 4. 文书与报告生成智能体（航迹 + 方案定稿注入 HumanMessage → 简报 md）
+    try:
+        md = await ainvoke_report_agent(_tracks_md(histories), format_plan(plan), headline)
     except ReportAgentError as e:
-        logger.warning("[report] 简报生成失败 sid=%s: %s", situation_id, e.detail)
-        await _try_publish_error(situation_id, "任务简报生成失败，请稍后重试或联系运维")
+        logger.warning("[report] 简报生成失败 taskId=%s: %s", task_id, e.detail)
+        await _try_publish_error(task_id, "任务简报生成失败，请稍后重试或联系运维")
         return None
 
-    # 4. 回填 MySQL（同行 report_md；失败仅 WARN——简报已生成，推送不阻塞）
+    # 5. 回填 agent_tasks（同行 report_md 后写赢；失败仅 WARN——简报已生成，推送不阻塞）
     try:
-        if not await update_report(situation_id, md):
+        if not await update_task_report(task_id, md):
             logger.warning(
-                "[report] 简报回填未命中行 sid=%s（记录可能已被清理）", situation_id
+                "[report] 简报回填未命中行 taskId=%s（记录可能已被清理）", task_id
             )
     except Exception:  # noqa: BLE001
-        logger.warning("[report] 简报回填失败 sid=%s（不影响下发）",
-                       situation_id, exc_info=True)
+        logger.warning("[report] 简报回填失败 taskId=%s（不影响下发）",
+                       task_id, exc_info=True)
 
-    # 5. 推送 report_result 帧（source=generate：新生成帧 → 前端自动弹简报框）
+    # 6. 推送 report_result 帧（source=generate：新生成帧 → 前端自动弹简报框）
     envelope = {
-        "type": "report_result",
-        "situation_id": situation_id,
+        "taskId": task_id,
         "md": md,
-        "card": _card_summary(card),
         "source": "generate",
     }
     if not await _publish(envelope):
         logger.warning(
-            "[report] 简报帧推送失败（简报已回填 MySQL）sid=%s", situation_id
+            "[report] 简报帧推送失败（简报已回填任务表）taskId=%s", task_id
         )
     else:
-        logger.info("[report] 简报已生成下发 sid=%s len=%d", situation_id, len(md))
+        logger.info("[report] 简报已生成下发 taskId=%s len=%d", task_id, len(md))
     return md

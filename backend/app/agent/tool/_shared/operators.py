@@ -13,7 +13,7 @@ af_assess_situation / af_plan_generation）供：
 - tool/operators.py 的 op_* @tool 包装
 - 方案智能体（plan_generation）调用
 
-想定/知识库真相源已迁入 backend（app/simulation/knowledge.py，本地直读），
+想定/知识库真相源已迁入 backend（app/c2/knowledge.py，本地直读），
 本客户端只承担四算子调用。
 """
 
@@ -39,6 +39,15 @@ logger = logging.getLogger(__name__)
 
 _client: Optional[httpx.AsyncClient] = None
 _client_lock = asyncio.Lock()
+
+# 算子端点名 → 六阶段叙事 stage（Ⅱ目标研判：意图/威胁双算子；Ⅲ态势综合；
+# Ⅳ方案生成）；未知名兜底 3（未来新增算子不崩，归Ⅲ态势综合）
+_OPERATOR_STAGE: dict[str, int] = {
+    "assess_intent": 2,
+    "evaluate_threat": 2,
+    "assess_situation": 3,
+    "generate_defense_plan": 4,
+}
 
 
 async def get_operator_client() -> httpx.AsyncClient:
@@ -115,18 +124,18 @@ async def _acall(endpoint: str, payload: Optional[dict[str, Any]] = None) -> dic
     if audit_operator is not None and isinstance(payload, dict):
         target = payload.get("target")
         if isinstance(target, dict):
-            audit_tid = target.get("id")
+            audit_tid = target.get("uuid")
     audit_t0 = time.perf_counter()
 
     def _audit(ok: bool, response: Optional[dict] = None, error: Optional[Exception] = None) -> None:
-        """span 埋点（阶段Ⅲ 算子服务；纯内存永不抛，失败/成功调用均入档）。"""
+        """span 埋点（阶段按算子归属六阶段叙事；纯内存永不抛，失败/成功调用均入档）。"""
         if audit_operator is None:
             return
         recorder.record_span(
             interface=audit_operator,
             name=f"算子 {audit_operator}",
             agent="operator",
-            stage_no=3,
+            stage_no=_OPERATOR_STAGE.get(audit_operator, 3),
             target_id=audit_tid,
             ok=ok,
             duration_ms=(time.perf_counter() - audit_t0) * 1000,
@@ -209,29 +218,27 @@ async def _acall(endpoint: str, payload: Optional[dict[str, Any]] = None) -> dic
 def schema_from_points(target_id: str, points: list[dict]) -> Optional[dict]:
     """时间窗增量点列 → operator TargetSchema dict（track ≥2 点才可组）。
 
-    name/type/iff/rcs 取最新增量点；单位换算（upstream → 2026-11 规范 v2 契约）：
-    - speed m/s → km/s（÷1000）
-    - alt m → km（÷1000；水面目标恒 0 无影响）
-    - t 相对化：timestamp − 首点 timestamp（算子只消费差值，避免绝对秒大数精度损失）
+    type/iff/rcs 取最新增量点；坐标/单位直传（算子规范 V1.0 契约与 operator
+    入口投影一致——经纬度度 + altitude m + speed m/s，backend 不做任何换算）：
+    - t 相对化：t − 首点 t（算子只消费差值，避免绝对秒大数精度损失）
     点数不足（刚出现/窗口过期）返回 None，调用方跳过该目标。
     """
     if len(points) < 2:
         return None
     last = points[-1]
-    t0 = points[0]["timestamp"]
+    t0 = points[0]["t"]
     return {
-        "id": target_id,
-        "name": last["name"],
+        "uuid": target_id,
         "type": last["type"],
         "iff": last["iff"],
         "rcs": last["rcs"],
         "track": [
             {
-                "t": p["timestamp"] - t0,
-                "x": p["position"]["x"],
-                "y": p["position"]["y"],
-                "alt": p["position"]["alt"] / 1000.0,
-                "speed": p["motion"]["speed"] / 1000.0,
+                "t": p["t"] - t0,
+                "longitude": p["longitude"],
+                "latitude": p["latitude"],
+                "altitude": p["altitude"],
+                "speed": p["speed"],
             }
             for p in points
         ],
@@ -256,10 +263,10 @@ async def af_assess_intent(target: dict, scenario: dict) -> dict:
 async def af_evaluate_threat(
     target: dict, scenario: dict, intent_result: Optional[dict] = None
 ) -> dict:
-    """威胁评估算子（AHP + 模糊综合评判）。intent_result 传入可免除内部重算。"""
+    """威胁评估算子（AHP + 模糊综合评判）。intentResult 传入可免除内部重算。"""
     payload: dict[str, Any] = {"target": target, "scenario": scenario}
     if intent_result is not None:
-        payload["intent_result"] = intent_result
+        payload["intentResult"] = intent_result
     return await _acall("/api/v1/operators/evaluate_threat", payload)
 
 
@@ -269,12 +276,12 @@ async def af_assess_situation(
     intent_results: Optional[dict[str, dict]] = None,
     threat_results: Optional[dict[str, dict]] = None,
 ) -> dict:
-    """态势生成算子（多目标聚合）。预计算映射可选传入。"""
+    """态势生成算子（多目标聚合）。预计算映射可选传入（camel 回灌键）。"""
     payload: dict[str, Any] = {"targets": targets, "scenario": scenario}
     if intent_results is not None:
-        payload["intent_results"] = intent_results
+        payload["intentResults"] = intent_results
     if threat_results is not None:
-        payload["threat_results"] = threat_results
+        payload["threatResults"] = threat_results
     return await _acall("/api/v1/operators/assess_situation", payload)
 
 
@@ -288,15 +295,15 @@ async def af_plan_generation(
     """防御方案生成算子（包线时序 + 软硬杀伤分层梯次）。knowledge 由 backend 定义传入。
 
     函数名保留 plan_generation（backend 内部命名/调用点稳定）；远端端点已是
-    generate_defense_plan（2026-11 规范 v2）。"""
+    generate_defense_plan（算子规范 V1.0）。"""
     payload: dict[str, Any] = {
         "targets": targets,
         "scenario": scenario,
         "knowledge": knowledge,
     }
     if intent_results is not None:
-        payload["intent_results"] = intent_results
+        payload["intentResults"] = intent_results
     if threat_results is not None:
-        payload["threat_results"] = threat_results
+        payload["threatResults"] = threat_results
     return await _acall("/api/v1/operators/generate_defense_plan", payload)
 

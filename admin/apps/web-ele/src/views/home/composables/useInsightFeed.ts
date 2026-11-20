@@ -107,7 +107,7 @@ export function useInsightFeed() {
   async function loadScenario() {
     try {
       const resp = await fetchC2Scenario();
-      scenario.value = resp?.data ?? null;
+      scenario.value = resp ?? null;
     } catch {
       scenario.value = null;
     }
@@ -124,11 +124,11 @@ export function useInsightFeed() {
   // --- 派生：身份基座（航迹窗口目标） ---
   const targets = computed(() => windowTargets.value);
 
-  /** 目标身份色（窗口 tid 原序索引 % 3 循环；队列边框/海图尾迹/矩阵色点/W7 色点同源） */
+  /** 目标身份色（窗口 uuid 原序索引 % 3 循环；队列边框/海图尾迹/矩阵色点/W7 色点同源） */
   const targetColorMap = computed(() => {
     const m = new Map<string, string>();
     targets.value.forEach((t, i) => {
-      m.set(t.tid, TARGET_COLORS[i % TARGET_COLORS.length]!);
+      m.set(t.uuid, TARGET_COLORS[i % TARGET_COLORS.length]!);
     });
     return m;
   });
@@ -153,22 +153,22 @@ export function useInsightFeed() {
   /** 研判轮完成时刻（W2/W3 轮次标识；card 实时 vs 算子轮滞后 ≤8s 可判读） */
   const roundTs = computed(() => pipeline.value?.round_ts ?? null);
 
-  /** 焦点回退：点选目标仍在窗口用之，否则回退 threat_index 降序第一名 */
+  /** 焦点回退：点选目标仍在窗口用之，否则回退 threatIndex 降序第一名 */
   const effectiveFocusTid = computed(() => {
     const list = targets.value;
     if (list.length === 0) return null;
-    if (focusTid.value && list.some((t) => t.tid === focusTid.value)) {
+    if (focusTid.value && list.some((t) => t.uuid === focusTid.value)) {
       return focusTid.value;
     }
     return list.toSorted((a, b) => {
-      const ta = threatByTid.value.get(a.tid)?.threat?.threat_index ?? 0;
-      const tb = threatByTid.value.get(b.tid)?.threat?.threat_index ?? 0;
+      const ta = threatByTid.value.get(a.uuid)?.threat?.threatIndex ?? 0;
+      const tb = threatByTid.value.get(b.uuid)?.threat?.threatIndex ?? 0;
       return tb - ta;
-    })[0]!.tid;
+    })[0]!.uuid;
   });
 
   const focusTarget = computed(
-    () => targets.value.find((t) => t.tid === effectiveFocusTid.value) ?? null,
+    () => targets.value.find((t) => t.uuid === effectiveFocusTid.value) ?? null,
   );
   const focusIntent = computed(
     () =>
@@ -181,7 +181,7 @@ export function useInsightFeed() {
       null,
   );
   /** 特征摘要取意图算子输出（特征提取属意图算子，威胁算子契约无此键） */
-  const focusFeatures = computed(() => focusIntent.value?.features_summary ?? null);
+  const focusFeatures = computed(() => focusIntent.value?.featuresSummary ?? null);
 
   function setFocus(tid: string) {
     focusTid.value = tid;

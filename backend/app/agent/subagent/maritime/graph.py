@@ -14,9 +14,9 @@ START → prepare → [Send×N] intent → join → [Send×N] threat → assembl
   （其余目标照常出矩阵，卡片标注「研判降级」）；Semaphore 限流防打爆 operator
 - 想定（Scenario）由 backend 定义（tracks/scenario.py），operator 纯无状态
 - assemble（态势生成）：构建研判矩阵 + assess-situation 算子 + 卡片 targets
-- analyze_node（定级 + 海防智能体）：classify_priority 把态势综合
-  算子 global_threat_level 确定性映射 **P0/P1/P2**（智能体外部，LLM 不参与
-  分级）；海防智能体（LLM）凭 checkpoint 对话记忆（maritime-auto thread
+- analyze_node（海防智能体）：全局威胁等级由态势综合算子 globalThreatLevel
+  确定性承载（P0/P1/P2 映射已随 V1.0 契约退役，LLM 不参与分级）；
+  海防智能体（LLM）凭 checkpoint 对话记忆（maritime-auto thread
   历史消息中的历轮矩阵与研判结论）与当轮态势对比产出四段研判文案
   （每轮必推；失败 → ai_assess=None 前端不打 AI 标签，card 必推）
   → 装配卡片 → publish → 回写主控记忆
@@ -46,7 +46,6 @@ from app.agent.subagent.maritime.assembly import (
     fallback_synthesis,
 )
 from app.agent.subagent.maritime.bridge import writeback_to_supervisor
-from app.agent.subagent.maritime.classify import classify_priority
 from app.agent.subagent.maritime.state import MaritimeState
 from app.agent.tool._shared.exceptions import OperatorError
 from app.agent.tool._shared.operators import (
@@ -74,10 +73,11 @@ async def prepare_node(state: MaritimeState) -> dict:
     snap = await track_registry.snapshot()
     targets = []
     for tid, pts in snap.items():
+        # 抽取该目标的公用属性，航迹点以列表形式展示
         schema = schema_from_points(tid, pts)
         if schema is None:
             continue
-        targets.append({"target_id": tid, "schema": schema, "latest": pts[-1]})
+        targets.append({"uuid": tid, "schema": schema, "latest": pts[-1]})
     # 阶段Ⅰ 航迹接入 span：全量窗口快照入 payload（L1 树「航迹窗口」节点数据源；
     # 放 request 键——payload 降载顺序丢 attributes→response，request 保留最久）
     recorder.record_span(
@@ -86,7 +86,7 @@ async def prepare_node(state: MaritimeState) -> dict:
         input_summary="；".join(f"{tid}:{len(pts)}点" for tid, pts in snap.items()),
         output_summary=f"组装 {len(targets)} 个 TargetSchema",
         request={"snapshot": snap},
-        attributes={"target_ids": [t["target_id"] for t in targets]},
+        attributes={"target_ids": [t["uuid"] for t in targets]},
     )
     return {"targets": targets, "intent_results": {}, "threat_results": {}}
 
@@ -100,7 +100,7 @@ def _fanout_intent(state: MaritimeState) -> list[Send]:
 
 async def intent_node(payload: dict) -> dict:
     t = payload["target"]
-    tid = t["target_id"]
+    tid = t["uuid"]
     async with _operator_sem:
         try:
             result = await af_assess_intent(t["schema"], await aget_scenario())
@@ -114,7 +114,7 @@ def _fanout_threat(state: MaritimeState) -> list[Send]:
     # join 节点收敛后 state 已含全部意图结果
     sends = []
     for t in state["targets"]:
-        tid = t["target_id"]
+        tid = t["uuid"]
         intent = state["intent_results"].get(tid) or {}
         sends.append(Send("threat", {
             "target": t,
@@ -126,7 +126,7 @@ def _fanout_threat(state: MaritimeState) -> list[Send]:
 
 async def threat_node(payload: dict) -> dict:
     t = payload["target"]
-    tid = t["target_id"]
+    tid = t["uuid"]
     intent = payload.get("intent_result")
     async with _operator_sem:
         try:
@@ -157,7 +157,7 @@ async def assemble_node(state: MaritimeState) -> dict:
     重算——毫秒级，换取 synthesis 与 matrix 的等级口径一致）。
     """
     matrix = build_matrix(state["targets"], state["intent_results"], state["threat_results"])
-    targets_meta = {t["target_id"]: t for t in state["targets"]}
+    targets_meta = {t["uuid"]: t for t in state["targets"]}
     summaries: list[dict] = []
     try:
         schemas = [t["schema"] for t in state["targets"]]
@@ -174,7 +174,7 @@ async def assemble_node(state: MaritimeState) -> dict:
         synthesis = await af_assess_situation(
             schemas, await aget_scenario(), intents, threats
         )
-        summaries = synthesis.get("target_summaries") or []
+        summaries = synthesis.get("targetSummaries") or []
     except OperatorError as e:
         logger.warning("[maritime] 态势算子降级：%s", e)
         synthesis = fallback_synthesis(matrix)
@@ -185,23 +185,83 @@ async def assemble_node(state: MaritimeState) -> dict:
 # ============ analyze_node：海防智能体（AI 文案 + 最终卡片 + 推送 + 回写主控） ============
 
 
-async def analyze_node(state: MaritimeState) -> dict:
-    """定级（确定性）+ 海防智能体文案 → 装配卡片 → publish → 回写主控记忆。
+# ============ 威胁跃变自动推方案（接口文档 3.3.1「威胁上升自动推送」） ============
 
-    定级在智能体外部：classify_priority 把态势综合算子 global_threat_level
-    直映射 P0/P1/P2，先于且独立于 LLM——LLM 失败/抖动不影响分级。
-    智能体凭 checkpoint 对话记忆（maritime-auto thread 历轮矩阵与研判
-    结论）与当轮态势对比产出四段研判文案（【研判】恒出，【变化】【前兆】
-    【稳定】有记忆依据才写；记忆中无历史时只出【研判】段自然降级）。
+# 威胁等级序（跃变判定：序数增大=上跳）
+_LEVEL_ORDER = {"low": 0, "moderate": 1, "high": 2, "severe": 3}
+# 上轮全局威胁等级（模块级：项目单 pod 单 worker 拓扑，跨轮记忆足够）
+_last_global_level: str | None = None
+# 同等级跃变冷却窗起点（monotonic，不受系统时钟跳变）
+_last_auto_coa_ts: float = 0.0
+_AUTO_COA_COOLDOWN_SEC = 300.0   # 冷却 5min（研判 30s 一拍，防持续高威胁每拍重算）
+_AUTO_COA_THREAT_MIN = 0.55      # 自动方案目标筛选：威胁指数 ≥0.55（high 档起点）
+# fire-and-forget 任务集（防 GC）
+_AUTO_COA_TASKS: set[asyncio.Task] = set()
+
+
+def _on_auto_coa_done(task: asyncio.Task) -> None:
+    _AUTO_COA_TASKS.discard(task)
+    if not task.cancelled() and task.exception():
+        logger.error("[maritime] 威胁跃变自动推方案任务异常", exc_info=task.exception())
+
+
+async def _maybe_auto_coa(matrix: dict, synthesis: dict) -> None:
+    """威胁等级上跳 → fire-and-forget 复用 coa 流程（失败 WARN 不重试不阻塞研判轮）。
+
+    上轮等级恒记录（状态机推进，回落后再上跳仍算跃变）；冷却窗内跃变
+    只记不触发（防抖）。目标=threatIndex≥0.55（无符合目标不触发——
+    全局等级上跳但逐目标未达阈值的边缘场景宁可漏推不瞎推）。
+    """
+    global _last_global_level, _last_auto_coa_ts
+    level = synthesis.get("globalThreatLevel")
+    prev = _last_global_level
+    _last_global_level = level
+    if level not in _LEVEL_ORDER:
+        return
+    jumped = (
+        prev is not None
+        and prev in _LEVEL_ORDER
+        and _LEVEL_ORDER[level] > _LEVEL_ORDER[prev]
+    )
+    now = time.monotonic()
+    if not jumped or now - _last_auto_coa_ts < _AUTO_COA_COOLDOWN_SEC:
+        return
+    targets = [
+        m.get("uuid")
+        for m in matrix.values()
+        if m.get("uuid") and float(m.get("threatIndex") or 0) >= _AUTO_COA_THREAT_MIN
+    ]
+    if not targets:
+        return
+    _last_auto_coa_ts = now
+    logger.info(
+        "[maritime] 威胁跃变 %s→%s，自动推方案 targets=%s", prev, level, targets
+    )
+    # 延迟 import 断环：graph → coa service → 算子客户端（maritime 与 coa 互不依赖）
+    from app.agent.subagent.coa_agent.service import generate_and_dispatch
+
+    task = asyncio.create_task(
+        generate_and_dispatch(targets), name=f"coa-auto-{'-'.join(targets)}"
+    )
+    _AUTO_COA_TASKS.add(task)
+    task.add_done_callback(_on_auto_coa_done)
+
+
+async def analyze_node(state: MaritimeState) -> dict:
+    """海防智能体文案 → 装配卡片 → publish → 回写主控记忆 + 威胁跃变探测。
+
+    全局威胁等级由态势综合算子 globalThreatLevel 确定性承载（P0/P1/P2
+    映射已随 V1.0 契约退役）。智能体凭 checkpoint 对话记忆（maritime-auto
+    thread 历轮矩阵与研判结论）与当轮态势对比产出四段研判文案
+    （【全局态势】恒出，【轮间变化】【前兆预警】【预警抖动】有记忆依据
+    才写；记忆中无历史时只出【全局态势】段自然降级）。
     失败 → agent_result=None → headline 模板降级 + ai_assess=None（前端
-    不打 AI 标签），card 必推；回写失败仅 WARN。
+    不打 AI 标签），card 必推；回写失败仅 WARN；自动推方案 fire-and-forget
+    不阻塞本轮返回。
     """
     matrix = state.get("matrix") or {}
     synthesis = state.get("synthesis") or {}
     t0 = time.perf_counter()
-
-    # 定级先于且独立于 LLM（确定性：global_threat_level 直映射）
-    priority = classify_priority(synthesis.get("global_threat_level"))
 
     agent_result = await ainvoke_maritime_agent(matrix, synthesis)
 
@@ -209,26 +269,25 @@ async def analyze_node(state: MaritimeState) -> dict:
         matrix=matrix,
         card_targets=state.get("card_targets") or [],
         synthesis=synthesis,
-        priority=priority,
         agent_result=agent_result,
     )
     await writeback_to_supervisor(card, analysis_md)
-    # 阶段Ⅱ 研判收尾 span：定级 + AI 文案降级态 + 推卡（算子调用另有 span）
+    await _maybe_auto_coa(matrix, synthesis)
+    # 阶段Ⅲ 态势综合·研判收尾 span：AI 文案降级态 + 推卡（算子调用另有 span）
     recorder.record_span(
-        interface="maritime_analyze", name="定级与AI文案", agent="research", stage_no=2,
+        interface="maritime_analyze", name="态势综合·研判收尾", agent="research", stage_no=3,
         ok=True, duration_ms=(time.perf_counter() - t0) * 1000,
-        input_summary=f"global_level={synthesis.get('global_threat_level') or '-'}",
+        input_summary=f"globalLevel={synthesis.get('globalThreatLevel') or '-'}",
         output_summary=(
-            f"priority={priority} ai={'产出' if agent_result else '降级模板'}"
-            f" sid={card.get('situation_id') or '-'}"
+            f"ai={'产出' if agent_result else '降级模板'}"
+            f" sid={card.get('situationId') or '-'}"
         ),
-        task_id=card.get("situation_id"),
+        task_id=card.get("situationId"),
     )
     return {
         "agent_result": agent_result,
         "analysis_md": analysis_md,
         "card": card,
-        "priority": priority,
     }
 
 

@@ -1,10 +1,11 @@
-"""结构化处置指令 → 确定性纯文本序列化。
+"""算子处置方案 → 确定性纯文本序列化。
 
-coa_agent 只输出结构化指令（无 md 方案文本），两个消费方由本模块承接：
-- report_agent 复盘简报「处置方案回顾」：format_structured_plan 把落库指令
-  （override 优先）渲染为注入 HumanMessage 的材料文本
-- service.generate_and_dispatch 对话回显：summarize_structured_plan 产单行
-  短摘要（route_to_coa 文本返回，替代原 md）
+方案=operator generate_defense_plan 原文六键（summary/targetPlans/timeline/
+resourceUsage/planText，V1.0 7.3），两个消费方由本模块承接：
+- report_agent 复盘简报「处置方案回顾」：format_plan 把任务定稿方案
+  渲染为注入 HumanMessage 的材料文本
+- service.generate_and_dispatch 对话回显：summarize_plan 产单行短摘要
+  （route_to_coa 文本返回）
 
 无外部依赖（纯函数），report_agent 与 coa service 均可 import，无环。
 """
@@ -25,79 +26,115 @@ def _fmt_num(v: Any, suffix: str = "") -> str:
 
 
 def _intercept_lines(items: List[dict], label: str) -> List[str]:
-    """soft_kills / intercept_layers 条目 → 紧凑文本行（空值跳过）。"""
+    """softKill / interceptLayers 条目 → 紧凑文本行（空值跳过；距离 m / 时刻 s）。"""
     lines: List[str] = []
     for it in items or []:
         if not isinstance(it, dict):
             continue
         segs = [f"{label}："]
-        if it.get("unit_name"):
-            segs.append(str(it["unit_name"]))
+        if it.get("unitName"):
+            segs.append(str(it["unitName"]))
         if it.get("capability"):
             segs.append(str(it["capability"]))
-        if it.get("layer_name"):
-            segs.append(f"[{it['layer_name']}]")
-        if it.get("distance_km") is not None:
-            segs.append(f"距离{_fmt_num(it.get('distance_km'), 'km')}")
-        if it.get("launch_t_s") is not None:
-            segs.append(f"发射+{_fmt_num(it.get('launch_t_s'), 's')}")
-        if it.get("pk_effective") is not None:
-            segs.append(f"Pk{_fmt_num(it.get('pk_effective'))}")
+        if it.get("layerName"):
+            segs.append(f"[{it['layerName']}]")
+        if it.get("distance") is not None:
+            segs.append(f"距离{_fmt_num(it.get('distance'), 'm')}")
+        if it.get("launch") is not None:
+            segs.append(f"发射+{_fmt_num(it.get('launch'), 's')}")
+        if it.get("pkEffective") is not None:
+            segs.append(f"Pk{_fmt_num(it.get('pkEffective'))}")
         if it.get("feasible") is False:
             segs.append(f"不可行（{it.get('reason') or '原因未说明'}）")
         lines.append(" ".join(segs))
     return lines
 
 
-def format_structured_plan(plan: Optional[dict]) -> str:
-    """结构化指令 → 确定性纯文本（report_agent 简报材料；空值跳过）。
+def format_plan(plan: Optional[dict]) -> str:
+    """算子方案 → 确定性纯文本（report_agent 简报材料；空值跳过）。
 
-    逐目标块：目标行（tid/name/战术/策略说明）+ 行动序列 + 软杀伤 + 拦截梯次。
+    结构：全局概览（summary）→ 逐目标块（targetPlans：威胁/策略/软杀伤/
+    拦截梯次/行动时序）→ 时间线（timeline）→ 资源消耗（resourceUsage）→
+    方案全文（planText，指挥员定稿版含值班员指令追加段）。
     """
     if not plan:
         return ""
-    targets = plan.get("targets") or []
-    head = f"[处置指令·态势 {plan.get('situation_id', '?')}]（{len(targets)} 目标）"
-    if not targets:
-        return head
-    blocks: List[str] = [head]
+    blocks: List[str] = []
+
+    summary = plan.get("summary") or {}
+    if summary:
+        head = (
+            f"[全局] 威胁等级 {summary.get('globalLevelLabel', '?')}"
+            f"（指数 {_fmt_num(summary.get('globalThreatLevel'))}），"
+            f"目标 {summary.get('nTargets', '?')} 个：拦截 {summary.get('nIntercepted', '?')}"
+            f" / 监视 {summary.get('nMonitored', '?')}"
+            f" / 受限 {summary.get('nConstrained', '?')}"
+            f" / 跳过 {summary.get('nSkipped', '?')}"
+        )
+        blocks.append(head)
+
+    targets = plan.get("targetPlans") or []
     for tp in targets:
         if not isinstance(tp, dict):
             continue
-        tid = tp.get("tid", "?")
-        lines = [f"目标 {tid} {tp.get('name', '')}".rstrip()]
-        if tp.get("tactics"):
-            lines.append(f"战术：{tp['tactics']}")
-        if tp.get("policy_note"):
-            lines.append(f"策略：{tp['policy_note']}")
-        if tp.get("skip_reason"):
-            lines.append(f"跳过原因：{tp['skip_reason']}")
-        if tp.get("monitor_only"):
+        lines = [
+            f"目标 {tp.get('uuid', '?')}（{tp.get('intentLabel', '')}"
+            f"·威胁 {tp.get('threatLevelLabel', '')}"
+            f" {_fmt_num(tp.get('threatIndex'))}）"
+        ]
+        if tp.get("policyNote"):
+            lines.append(f"策略：{tp['policyNote']}")
+        if tp.get("skipReason"):
+            lines.append(f"跳过原因：{tp['skipReason']}")
+        if tp.get("monitorOnly"):
             lines.append("处置方式：仅跟踪监视")
+        if tp.get("softKill"):
+            lines += _intercept_lines([tp["softKill"]], "软杀伤")
+        lines += _intercept_lines(tp.get("interceptLayers") or [], "拦截")
         for a in tp.get("actions") or []:
             if not isinstance(a, dict):
                 continue
-            seg = f"行动 {a.get('action_id', '')}"
+            seg = f"行动 T+{_fmt_num(a.get('tOffsetS'), 's')}"
             if a.get("actor"):
                 seg += f"｜{a['actor']}"
-            if a.get("time_offset") is not None:
-                seg += f"｜T+{_fmt_num(a.get('time_offset'), 's')}"
-            if a.get("instruction"):
-                seg += f"｜{a['instruction']}"
+            if a.get("action"):
+                seg += f"｜{a['action']}"
             lines.append(seg)
-        lines += _intercept_lines(tp.get("soft_kills") or [], "软杀伤")
-        lines += _intercept_lines(tp.get("intercept_layers") or [], "拦截")
         blocks.append("\n".join(lines))
+
+    timeline = plan.get("timeline") or []
+    if timeline:
+        tl = [
+            f"T+{_fmt_num(t.get('tOffsetS'), 's')} {t.get('actor', '')} {t.get('action', '')}"
+            for t in timeline if isinstance(t, dict)
+        ]
+        blocks.append("【时间线】\n" + "\n".join(tl))
+
+    usage = plan.get("resourceUsage") or []
+    if usage:
+        ru = [
+            f"{u.get('name', '')}（{u.get('kind', '')}·{u.get('asset', '')}）："
+            f"已用 {u.get('used', 0)}/{u.get('magazine', '?')}"
+            for u in usage if isinstance(u, dict)
+        ]
+        blocks.append("【资源消耗】\n" + "\n".join(ru))
+
+    if plan.get("planText"):
+        blocks.append(f"【方案全文】\n{plan['planText']}")
+
     return "\n\n".join(blocks)
 
 
-def summarize_structured_plan(plan: Optional[dict]) -> str:
-    """结构化指令 → 单行短摘要（route_to_coa 对话回显）。"""
-    if not plan or not plan.get("targets"):
-        return "处置指令已生成（无目标条目）"
+def summarize_plan(plan: Optional[dict]) -> str:
+    """算子方案 → 单行短摘要（route_to_coa 对话回显）。"""
+    if not plan:
+        return "处置方案已生成（无内容条目）"
+    summary = plan.get("summary") or {}
+    targets = plan.get("targetPlans") or []
+    tids = [tp.get("uuid", "?") for tp in targets if isinstance(tp, dict)]
     parts = [
-        f"{tp.get('tid', '?')}→{tp.get('tactics') or '未关联战术'}"
-        for tp in plan["targets"]
-        if isinstance(tp, dict)
+        f"目标 {','.join(tids)}" if tids else "无目标条目",
+        f"拦截 {summary.get('nIntercepted', 0)}",
+        f"监视 {summary.get('nMonitored', 0)}",
     ]
-    return f"处置指令已生成（{len(plan['targets'])} 目标）：" + "；".join(parts)
+    return f"处置方案已生成（{'; '.join(parts)}），方案详情已推送指挥端。"

@@ -4,19 +4,23 @@
 决策（assembly 侧 WARN 不阻断推卡 / service 侧转 ⚠️ 文案）。
 
 关键函数：
-- new_situation_id：1~999 纯数字循环取号（值班员口述友好）
+- new_situation_id：1~9999 纯数字循环取号（值班员口述友好）
 - save_card：推卡落库（upsert——槽位循环复用，新态势顶替旧行）
 - get_card_by_uuid：按态势 id 取全量卡片
+- get_latest_card：取最近一张态势卡（coa-request 关联 situationId 用）
 - get_coa_record：按态势 id 取整行方案相关字段（含 structured / override）
 - update_coa：处置指令回填（targets-only 结构化载荷，同 situation_id 后写赢；
   coa_md 列已停用——md 方案文本废除，列保留免迁移不读写）
 - update_coa_override：指挥员修改后方案回写（同行覆盖 override 列）
-- update_report：任务简报回填（任务终结链路，report_md 后写赢）
+- upsert_task：任务推送落库（V1.0 6.4：taskId 指控侧携带，backend 回显不取号）
+- get_task：按 taskId 取整行任务（task-complete 预校验/简报取材）
+- update_task_report：任务简报回填（agent_tasks.report_md 后写赢）
 - update_expert_review：专家评审回写（打分+纠错标注，同行覆盖）
 
-态势 id 语义：1~999 纯数字（16 位 hex 对值班员口述不友好，v2 改制）。
-号池满 999 后 wrap 回 1 覆盖最旧槽位（save_card upsert 顶替）——推卡一轮
-30-120s，999 槽足够循环；取号并发窗口极小，撞号由 upsert 后写赢兜底不炸。
+态势 id 语义：1~9999 纯数字（V1.0 契约 3.1.4 口径；16 位 hex 对值班员
+口述不友好，v2 改制）。号池满 9999 后 wrap 回 1 覆盖最旧槽位
+（save_card upsert 顶替）——推卡一轮 30-120s，9999 槽足够循环；取号并发
+窗口极小，撞号由 upsert 后写赢兜底不炸。
 
 租户语义（写入方决定）：态势卡由后台研判链产出（activator 后台 task，
 无用户请求上下文），属系统级数据——读写一律固定 tracks_system_tenant_id，
@@ -34,19 +38,19 @@ from sqlalchemy.dialects.mysql import insert as mysql_insert
 from app.core.config import settings
 from app.core.time import now_bj_naive
 from app.db.mysql.session import async_session_factory
-from app.situation.models import SituationCardRecord
+from app.situation.models import AgentTaskRecord, SituationCardRecord
 
 logger = logging.getLogger(__name__)
 
 _HEADLINE_MAX = 128
-_SID_MAX = 99999
+_SID_MAX = 9999
 
 
 async def new_situation_id() -> str:
-    """1~999 纯数字循环取号：数字型 situation_id 的 MAX % 999 + 1。
+    """1~9999 纯数字循环取号：数字型 situation_id 的 MAX % 9999 + 1。
 
     REGEXP 只取纯数字行——存量 16 位 hex 旧数据不参与 MAX；首号（空表）为 1。
-    MAX=999 → wrap 回 1（配合 save_card upsert 顶替最旧槽位）。
+    MAX=9999 → wrap 回 1（配合 save_card upsert 顶替最旧槽位）。
     """
     async with async_session_factory() as s:
         # 原生 SQL：MySQL 的 CAST AS UNSIGNED 语法（dialect 渲染形态不可靠）
@@ -61,18 +65,21 @@ async def save_card(card: dict) -> None:
     """推卡落库（upsert）。失败抛 SQLAlchemyError 由 caller 决策——
     assembly 侧仅 WARN，绝不阻断推卡主链路。
 
+    卡片为 V1.0 3.1.5 新契约（situationId/createTime 键，无 priority；
+    priority 列 NOT NULL+CHECK 保留写死 'P2' 占位免迁移）。
     撞 unique(situation_id)（号池 wrap 复用槽位 / 并发取号）→ 整行覆盖：
     新态势顶替旧态势，coa_md/coa_generated_at 置 NULL——旧方案不得串到新态势。
     """
-    sid = card.get("situation_id") or ""
+    sid = card.get("situationId") or ""
     if not sid:
-        raise ValueError("card 缺少 situation_id（应由 assemble_and_publish 注入）")
+        raise ValueError("card 缺少 situationId（应由 assemble_and_publish 注入）")
 
-    generated_at = card.get("generated_at")
-    if isinstance(generated_at, str):
+    generated_at = None
+    create_time = card.get("createTime")
+    if isinstance(create_time, str):
         try:
-            # ISO aware（now_bj_aware().isoformat()）→ naive 北京墙上时间入库
-            generated_at = datetime.fromisoformat(generated_at).replace(tzinfo=None)
+            # 北京墙上时间字符串（YYYY-MM-DD HH:MM:SS）→ naive datetime 入库
+            generated_at = datetime.strptime(create_time, "%Y-%m-%d %H:%M:%S")
         except ValueError:
             generated_at = None
     if not isinstance(generated_at, datetime):
@@ -82,7 +89,7 @@ async def save_card(card: dict) -> None:
     stmt = mysql_insert(SituationCardRecord).values(
         enterprise_id=settings.tracks_system_tenant_id,
         situation_id=sid,
-        priority=card.get("priority", "P2"),
+        priority="P2",
         headline=(card.get("headline") or "")[:_HEADLINE_MAX],
         generated_at=generated_at,
         created_at=now,
@@ -92,8 +99,6 @@ async def save_card(card: dict) -> None:
         coa_structured_json=None,
         coa_override_json=None,
         coa_override_at=None,
-        report_md=None,
-        report_generated_at=None,
         expert_review=None,
         expert_reviewed_at=None,
     )
@@ -108,8 +113,6 @@ async def save_card(card: dict) -> None:
         coa_structured_json=None,
         coa_override_json=None,
         coa_override_at=None,
-        report_md=None,
-        report_generated_at=None,
         expert_review=None,
         expert_reviewed_at=None,
     )
@@ -130,6 +133,23 @@ async def get_card_by_uuid(situation_id: str) -> dict | None:
     return dict(row.card_json) if row else None
 
 
+async def get_latest_card() -> dict | None:
+    """取最近一张态势卡（created_at 倒序首行）。
+
+    coa-request 新链路的 situationId 关联源：方案帧挂最新研判卡
+    （无态势输入参数，取号轮 30-120s 一张足够新）。无卡返 None
+    （调用方走 ⚠️ 文案不推送）。
+    """
+    async with async_session_factory() as s:
+        row = await s.scalar(
+            select(SituationCardRecord)
+            .where(SituationCardRecord.enterprise_id == settings.tracks_system_tenant_id)
+            .order_by(SituationCardRecord.created_at.desc())
+            .limit(1)
+        )
+    return dict(row.card_json) if row else None
+
+
 async def get_coa_record(situation_id: str) -> dict | None:
     """按态势 id 取整行方案相关字段（含 structured / override）；不存在返 None。
 
@@ -146,7 +166,6 @@ async def get_coa_record(situation_id: str) -> dict | None:
         return None
     return {
         "situation_id": row.situation_id,
-        "coa_md": row.coa_md,
         "coa_structured_json": (
             dict(row.coa_structured_json) if row.coa_structured_json else None
         ),
@@ -154,8 +173,6 @@ async def get_coa_record(situation_id: str) -> dict | None:
             dict(row.coa_override_json) if row.coa_override_json else None
         ),
         "coa_override_at": row.coa_override_at,
-        "report_md": row.report_md,
-        "report_generated_at": row.report_generated_at,
         "expert_review": (
             dict(row.expert_review) if row.expert_review else None
         ),
@@ -165,11 +182,10 @@ async def get_coa_record(situation_id: str) -> dict | None:
 
 
 async def update_coa(situation_id: str, structured: dict) -> bool:
-    """处置指令回填（与态势记录同行，多次生成后写赢）。
+    """处置方案回填（与态势记录同行，多次生成后写赢）。
 
-    structured 为 targets-only 任务下发载荷（CoaStructuredOutput 契约）。
-    coa_md 列已停用（md 方案文本废除，列保留免迁移不读写）。
-    不存在 → rowcount 0 → 返回 False 不抛（caller 只 WARN）。
+    structured 为 operator generate_defense_plan 原文五键全量（含值班员
+    指令/约束追加段）。不存在 → rowcount 0 → 返回 False 不抛（caller 只 WARN）。
     """
     values: dict = {"coa_structured_json": structured, "coa_generated_at": now_bj_naive()}
     async with async_session_factory() as s:
@@ -203,19 +219,69 @@ async def update_coa_override(situation_id: str, override: dict) -> bool:
     return bool(result.rowcount)
 
 
-async def update_report(situation_id: str, report_md: str) -> bool:
-    """任务简报回填（同行后写赢，report_md + report_generated_at 一并写）。
+async def upsert_task(
+    task_id: str, situation_id: str, plan_json: dict, create_time: datetime
+) -> None:
+    """任务推送落库（V1.0 6.4：POST /api/v1/agent/task）。
+
+    taskId 指控侧携带（backend 校验回显不取号）；同 taskId 重推覆盖
+    situation_id/plan_json/create_time（幂等），report_md/report_at 保留
+    ——简报对既往执行负责。失败抛 SQLAlchemyError 由 caller 决策
+    （端点 500：任务落库是本端点核心语义）。
+    """
+    stmt = mysql_insert(AgentTaskRecord).values(
+        enterprise_id=settings.tracks_system_tenant_id,
+        task_id=task_id,
+        situation_id=situation_id,
+        plan_json=plan_json,
+        create_time=create_time,
+    )
+    stmt = stmt.on_duplicate_key_update(
+        situation_id=stmt.inserted.situation_id,
+        plan_json=stmt.inserted.plan_json,
+        create_time=stmt.inserted.create_time,
+    )
+    async with async_session_factory() as s:
+        await s.execute(stmt)
+        await s.commit()
+
+
+async def get_task(task_id: str) -> dict | None:
+    """按 taskId 取整行任务；不存在返 None。
+
+    task-complete 预校验（404 快速失败）与简报取材（plan_json/situation_id）共用。
+    """
+    async with async_session_factory() as s:
+        row = await s.scalar(
+            select(AgentTaskRecord).where(
+                AgentTaskRecord.task_id == task_id,
+                AgentTaskRecord.enterprise_id == settings.tracks_system_tenant_id,
+            )
+        )
+    if not row:
+        return None
+    return {
+        "task_id": row.task_id,
+        "situation_id": row.situation_id,
+        "plan_json": dict(row.plan_json) if row.plan_json else None,
+        "create_time": row.create_time,
+        "report_md": row.report_md,
+    }
+
+
+async def update_task_report(task_id: str, report_md: str) -> bool:
+    """任务简报回填（agent_tasks 同行后写赢，report_md + report_at 一并写）。
 
     不存在行返 False（caller 只 WARN——简报已生成，推送不因落库失败阻塞）。
     """
     async with async_session_factory() as s:
         result = await s.execute(
-            update(SituationCardRecord)
+            update(AgentTaskRecord)
             .where(
-                SituationCardRecord.situation_id == situation_id,
-                SituationCardRecord.enterprise_id == settings.tracks_system_tenant_id,
+                AgentTaskRecord.task_id == task_id,
+                AgentTaskRecord.enterprise_id == settings.tracks_system_tenant_id,
             )
-            .values(report_md=report_md, report_generated_at=now_bj_naive())
+            .values(report_md=report_md, report_at=now_bj_naive())
         )
         await s.commit()
     return bool(result.rowcount)

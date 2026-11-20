@@ -23,14 +23,14 @@ interface ParsedAlert {
 }
 
 /**
- * 态势显示面板（单卡槽）：所有优先级新卡（含 P2）原位更新，无人工关闭。
- * P0 红色闪烁 / P1 黄色静态 / P2 蓝色静态；持续计时用绝对时间差防后台节流。
+ * 态势显示面板（单卡槽）：新卡原位更新，无人工关闭；头部徽章=全局威胁等级
+ * （priority 随 V1.0 契约删除）；持续计时用绝对时间差防后台节流。
  * footer：右下角生成方案按钮（四态，done 态禁用；最新方案查看走顶部
  * 「显示处置方案」按钮）+ 任务终结按钮（三态：终结任务/简报生成中/查看简报）；
  * 目标行点击弹详情（快照防跳变）。
  *
  * 字段透传：backend assembly.assemble_and_publish 推完整 synthesis（spread），
- * AI 研判块（synthesis.ai_assess，海防智能体文案，仅成功轮显示并打标签）+
+ * AI 研判块（synthesis.aiAssess，海防智能体文案，仅成功轮显示并打标签）+
  * 主表格 + synthesis 综合块 + 全局告警块呈现全部字段，详情弹框补逐目标 alerts。
  */
 defineOptions({ name: 'SituationPanel' });
@@ -69,27 +69,14 @@ const THREAT_TAG: Record<string, TagType> = {
   severe: 'danger',
 };
 
-/** 类型中文兜底：operator type_label 缺失时按 14 种枚举补中文
- * （air 9 + surface 5，对齐 operator schemas.TYPE_INFO） */
+/** 类型中文兜底：卡片 typeLabel 缺失时按两值枚举补中文（V1.0 收窄 uav/boat） */
 const TYPE_LABEL_FALLBACK: Record<string, string> = {
-  anti_ship_missile: '反舰导弹',
-  armed_fishing: '武装渔船',
-  bomber: '轰炸机',
-  civil: '民用航空器',
-  cruise_missile: '巡航导弹',
-  destroyer: '驱逐舰',
-  fighter: '战斗机',
-  helicopter: '直升机',
-  merchant: '商船',
-  missile_boat: '导弹艇',
-  recon: '侦察机',
-  survey_ship: '测量船',
+  boat: '船',
   uav: '无人机',
-  unknown: '不明飞行目标',
 };
 
-function typeLabel(t: { type?: string; type_label?: string }): string {
-  return t.type_label || TYPE_LABEL_FALLBACK[t.type || ''] || t.type || '-';
+function typeLabel(t: { type?: string; typeLabel?: string }): string {
+  return t.typeLabel || TYPE_LABEL_FALLBACK[t.type || ''] || t.type || '-';
 }
 
 /** 告警等级 → ElTag 类型（红 danger / 橙 warning / 黄 info / 无前缀 info） */
@@ -143,9 +130,11 @@ const timer = setInterval(() => {
 }, 1000);
 onUnmounted(() => clearInterval(timer));
 
+/** createTime 为北京时间表格格式 `YYYY-MM-DD HH:MM:SS`（转 ISO 本地解析） */
 const generatedTs = computed(() => {
-  if (!props.card?.generated_at) return Number.NaN;
-  return Date.parse(props.card.generated_at);
+  const raw = props.card?.createTime;
+  if (!raw) return Number.NaN;
+  return Date.parse(raw.includes('T') ? raw : raw.replace(' ', 'T'));
 });
 
 const elapsedText = computed(() => {
@@ -162,59 +151,49 @@ const elapsedDanger = computed(() => {
   return nowTs.value - generatedTs.value >= 60_000;
 });
 
-/** 完整北京时间 YYYY-MM-DD HH:MM:SS（backend generated_at 已是 +08:00 aware ISO） */
-const fullTimeText = computed(() => formatBeijing(props.card?.generated_at));
+/** createTime 即北京时间 `YYYY-MM-DD HH:MM:SS`，直接展示 */
+const fullTimeText = computed(() => props.card?.createTime || '--');
 
-function formatBeijing(iso?: string): string {
-  if (!iso) return '--';
-  const ts = Date.parse(iso);
-  if (Number.isNaN(ts)) return '--';
-  return new Date(ts).toLocaleString('zh-CN', {
-    timeZone: 'Asia/Shanghai',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false,
-  });
-}
-
-// --- synthesis 综合块（main_attack / priority_order / asset_threats / 全局等级双显）---
+// --- synthesis 综合块（mainAttack / priorityOrder / assetThreats / 全局等级双显）---
 
 const synthesis = computed(() => props.card?.synthesis);
 
-/** AI 研判文案（仅海防智能体成功轮非空——backend ai_assess=null 表示降级，
+/** AI 研判文案（仅海防智能体成功轮非空——backend aiAssess=null 表示降级，
  * 不回退算子文案冒充 AI，区块整体隐藏） */
-const aiAssessText = computed(() => synthesis.value?.ai_assess?.trim() || '');
+const aiAssessText = computed(() => synthesis.value?.aiAssess?.trim() || '');
 
 const mainAttackText = computed(() => {
   const s = synthesis.value;
   if (!s) return '';
-  const text = s.main_attack_text?.trim();
+  const text = s?.mainAttackText?.trim();
   if (!text) return '';
-  const bearing = s.main_attack_bearing;
+  const bearing = s?.mainAttackBearing;
   return typeof bearing === 'number' && !Number.isNaN(bearing)
     ? `${text}（方位 ${bearing.toFixed(0)}°）`
     : text;
 });
 
 const priorityOrderText = computed(() => {
-  const order = synthesis.value?.priority_order;
+  const order = synthesis.value?.priorityOrder;
   if (!Array.isArray(order) || order.length === 0) return '';
   return order.join(' → ');
 });
 
 const assetThreatsSorted = computed(() => {
-  const dict = synthesis.value?.asset_threats;
+  const dict = synthesis.value?.assetThreats;
   if (!dict || typeof dict !== 'object') return [];
   return Object.entries(dict)
     .filter(([, v]) => typeof v === 'number')
     .sort((a, b) => (b[1] as number) - (a[1] as number));
 });
 
-const globalThreatCode = computed(() => synthesis.value?.global_threat_level);
+const globalThreatCode = computed(() => synthesis.value?.globalThreatLevel);
+
+/** 面板边框级（priority 退役）：severe/high 红框提示，其余默认 */
+const panelClass = computed(() => {
+  const lv = globalThreatCode.value;
+  return lv === 'severe' || lv === 'high' ? `threat-${lv}` : 'empty';
+});
 
 const globalAlerts = computed(() => sortedAlerts(synthesis.value?.alerts));
 
@@ -302,6 +281,7 @@ function inspect(t: SimulationApi.CardTarget) {
   };
 }
 
+/** 航速 m/s → kn（契约 speed 单位 m/s） */
 function speedKn(p?: SimulationApi.TargetPosition): string {
   return typeof p?.speed === 'number'
     ? `${(p.speed / 0.5144).toFixed(1)} kn`
@@ -325,25 +305,26 @@ function fmtText(v: null | string | undefined): string {
 const intentText = computed(() => {
   const t = detailTarget.value;
   if (!t) return '-';
-  const label = fmtText(t.intent_label);
-  return typeof t.intent_confidence === 'number'
-    ? `${label}（${Math.round(t.intent_confidence * 100)}%）`
+  const label = fmtText(t.intentLabel);
+  return typeof t.intentConfidence === 'number'
+    ? `${label}（${Math.round(t.intentConfidence * 100)}%）`
     : label;
 });
 
 const threatText = computed(() => {
   const t = detailTarget.value;
   if (!t) return '-';
-  const label = fmtText(t.threat_level_label || t.threat_level);
-  return typeof t.threat_index === 'number'
-    ? `${label}（指数 ${t.threat_index.toFixed(2)}）`
+  const label = fmtText(t.threatLevelLabel || t.threatLevel);
+  return typeof t.threatIndex === 'number'
+    ? `${label}（指数 ${t.threatIndex.toFixed(2)}）`
     : label;
 });
 
 const lonlatText = computed(() => {
   const p = detailTarget.value?.position;
-  if (typeof p?.lon !== 'number' || typeof p.lat !== 'number') return '-';
-  return `${p.lon.toFixed(6)}, ${p.lat.toFixed(6)}`;
+  if (typeof p?.longitude !== 'number' || typeof p.latitude !== 'number')
+    return '-';
+  return `${p.longitude.toFixed(6)}, ${p.latitude.toFixed(6)}`;
 });
 
 const detailAlerts = computed(() => sortedAlerts(detailTarget.value?.alerts));
@@ -354,22 +335,23 @@ function firstAlertText(t: SimulationApi.CardTarget): string {
   return list.length === 0 ? '' : `【${list[0]!.level}】${list[0]!.text}`;
 }
 
-/** 目标位置紧凑显示（x,y km；缺失显 '-'） */
+/** 目标位置紧凑显示（经纬度度，保留 4 位；缺失显 '-'） */
 function posText(p?: SimulationApi.TargetPosition): string {
-  if (typeof p?.x !== 'number' && typeof p?.y !== 'number') return '-';
-  const x = typeof p.x === 'number' ? p.x.toFixed(1) : '?';
-  const y = typeof p.y === 'number' ? p.y.toFixed(1) : '?';
-  return `${x},${y}`;
+  if (typeof p?.longitude !== 'number' && typeof p?.latitude !== 'number')
+    return '-';
+  const lon = typeof p.longitude === 'number' ? p.longitude.toFixed(4) : '?';
+  const lat = typeof p.latitude === 'number' ? p.latitude.toFixed(4) : '?';
+  return `${lon},${lat}`;
 }
 </script>
 
 <template>
-  <div class="sim-panel" :class="card?.priority?.toLowerCase() || 'empty'">
+  <div class="sim-panel" :class="panelClass">
     <div class="panel-head">
       <span class="panel-title">综合态势</span>
       <template v-if="card">
-        <span class="pri" :class="card.priority.toLowerCase()">
-          {{ card.priority }}
+        <span class="pri" :class="threatTagType(globalThreatCode)">
+          {{ synthesis?.globalLevelLabel || globalThreatCode || '--' }}
         </span>
         <span class="grow"></span>
         <span
@@ -386,13 +368,13 @@ function posText(p?: SimulationApi.TargetPosition): string {
       <div class="headline-row">
         <div class="headline" :title="card.headline">{{ card.headline }}</div>
         <div class="meta">
-          <span class="mono">态势 #{{ card.situation_id }}</span>
-          <span class="mono" :title="card.generated_at">{{ fullTimeText }}</span>
+          <span class="mono">态势 #{{ card.situationId }}</span>
+          <span class="mono" :title="card.createTime">{{ fullTimeText }}</span>
           <span
-            v-if="synthesis?.global_level_label"
+            v-if="synthesis?.globalLevelLabel"
             class="level"
           >
-            {{ synthesis.global_level_label }}
+            {{ synthesis.globalLevelLabel }}
           </span>
         </div>
       </div>
@@ -432,7 +414,7 @@ function posText(p?: SimulationApi.TargetPosition): string {
         <div v-if="globalThreatCode" class="synth-row">
           <span class="synth-label">全局等级</span>
           <span class="synth-val">
-            {{ synthesis.global_level_label || '-' }}
+            {{ synthesis?.globalLevelLabel || '-' }}
             <span class="code-suffix">{{ globalThreatCode }}</span>
           </span>
         </div>
@@ -474,13 +456,13 @@ function posText(p?: SimulationApi.TargetPosition): string {
         <tbody>
           <tr
             v-for="(t, i) in card.targets"
-            :key="t.tid || i"
+            :key="t.uuid || i"
             class="clickable"
             title="点击查看目标详情"
             @click="inspect(t)"
           >
             <td class="mono">
-              {{ t.tid }}<template v-if="t.name"> · {{ t.name }}</template>
+              {{ t.uuid }}
             </td>
             <td>
               <ElTag
@@ -492,27 +474,27 @@ function posText(p?: SimulationApi.TargetPosition): string {
               </ElTag>
             </td>
             <td>
-              {{ t.intent_label || '-' }}
+              {{ t.intentLabel || '-' }}
               <span
-                v-if="typeof t.intent_confidence === 'number'"
+                v-if="typeof t.intentConfidence === 'number'"
                 class="conf"
               >
-                ({{ Math.round(t.intent_confidence * 100) }}%)
+                ({{ Math.round(t.intentConfidence * 100) }}%)
               </span>
             </td>
             <td>
               <ElTag
                 size="small"
-                :type="threatTagType(t.threat_level)"
+                :type="threatTagType(t.threatLevel)"
                 disable-transitions
               >
-                {{ t.threat_level_label || t.threat_level || '-' }}
+                {{ t.threatLevelLabel || t.threatLevel || '-' }}
               </ElTag>
               <span
-                v-if="typeof t.threat_index === 'number'"
+                v-if="typeof t.threatIndex === 'number'"
                 class="conf"
               >
-                {{ t.threat_index.toFixed(2) }}
+                {{ t.threatIndex.toFixed(2) }}
               </span>
             </td>
             <td class="mono">{{ speedKn(t.position) }}</td>
@@ -539,13 +521,13 @@ function posText(p?: SimulationApi.TargetPosition): string {
           </tr>
         </tbody>
       </table>
-      <div v-if="card.degraded_targets?.length" class="degraded">
+      <div v-if="card.degradedTargets?.length" class="degraded">
         数据降级目标：
         <span
-          v-for="(id, i) in card.degraded_targets"
+          v-for="(id, i) in card.degradedTargets"
           :key="id"
           class="degraded-id mono"
-          >{{ id }}<template v-if="i < card.degraded_targets!.length - 1"
+          >{{ id }}<template v-if="i < card.degradedTargets!.length - 1"
             >、</template
           ></span
         >
@@ -596,10 +578,7 @@ function posText(p?: SimulationApi.TargetPosition): string {
     <template v-if="detailTarget">
       <ElDescriptions :column="2" border size="small">
         <ElDescriptionsItem label="编号" :span="2">
-          <span class="mono">{{ detailTarget.tid }}</span>
-        </ElDescriptionsItem>
-        <ElDescriptionsItem label="名称">
-          {{ fmtText(detailTarget.name) }}
+          <span class="mono">{{ detailTarget.uuid }}</span>
         </ElDescriptionsItem>
         <ElDescriptionsItem label="类型">
           {{ fmtText(typeLabel(detailTarget)) }}
@@ -610,17 +589,14 @@ function posText(p?: SimulationApi.TargetPosition): string {
         <ElDescriptionsItem label="领域">
           {{ fmtText(detailTarget.domain) }}
         </ElDescriptionsItem>
+        <ElDescriptionsItem label="RCS">
+          {{ fmtNum(2, ' m²', detailTarget.position?.rcs) }}
+        </ElDescriptionsItem>
         <ElDescriptionsItem label="意图研判" :span="2">
           {{ intentText }}
         </ElDescriptionsItem>
         <ElDescriptionsItem label="威胁评估" :span="2">
           {{ threatText }}
-        </ElDescriptionsItem>
-        <ElDescriptionsItem label="位置 X">
-          {{ fmtNum(1, ' km', detailTarget.position?.x) }}
-        </ElDescriptionsItem>
-        <ElDescriptionsItem label="位置 Y">
-          {{ fmtNum(1, ' km', detailTarget.position?.y) }}
         </ElDescriptionsItem>
         <ElDescriptionsItem label="经纬度" :span="2">
           <span class="mono">{{ lonlatText }}</span>
@@ -628,10 +604,7 @@ function posText(p?: SimulationApi.TargetPosition): string {
         <ElDescriptionsItem label="航速">
           {{ speedKn(detailTarget.position) }}
         </ElDescriptionsItem>
-        <ElDescriptionsItem label="航向">
-          {{ fmtNum(0, '°', detailTarget.position?.heading) }}
-        </ElDescriptionsItem>
-        <ElDescriptionsItem label="数据状态" :span="2">
+        <ElDescriptionsItem label="数据状态">
           <span :class="{ failed: detailTarget.status === 'failed' }">
             {{ detailTarget.status === 'failed' ? '降级（failed）' : '正常' }}
           </span>
@@ -670,7 +643,14 @@ function posText(p?: SimulationApi.TargetPosition): string {
   border-radius: 8px;
 }
 
-/* 三档态势边框统一默认色；级别由头部色标提示，P0/P1 告警由页面背景闪烁承担（见 index.vue） */
+/* 边框默认统一色；severe/high 高威胁红框提示（priority 三档已随 V1.0 契约退役） */
+.sim-panel.threat-severe {
+  border-color: var(--el-color-danger);
+}
+
+.sim-panel.threat-high {
+  border-color: color-mix(in srgb, var(--el-color-danger) 55%, transparent);
+}
 
 .panel-head {
   display: flex;
@@ -697,17 +677,19 @@ function posText(p?: SimulationApi.TargetPosition): string {
   border-radius: 3px;
 }
 
-.pri.p0 {
+/* 四档色对齐 threatTagType 的 ElTag type */
+.pri.danger {
   color: var(--el-color-danger);
   background: color-mix(in srgb, var(--el-color-danger) 12%, transparent);
 }
 
-.pri.p1 {
+.pri.warning {
   color: var(--el-color-warning);
   background: color-mix(in srgb, var(--el-color-warning) 12%, transparent);
 }
 
-.pri.p2 {
+.pri.success,
+.pri.info {
   color: var(--el-color-primary);
   background: color-mix(in srgb, var(--el-color-primary) 12%, transparent);
 }

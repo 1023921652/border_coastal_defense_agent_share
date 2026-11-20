@@ -28,12 +28,12 @@ const OPERATOR_QUERIES: Record<string, string> = {
   evaluate_threat: 'AHP 四因子 · 模糊综合评判',
   assess_situation: '多目标态势综合',
   generate_defense_plan: '处置方案生成',
-  c2_push_card: 'POST /c2/card 态势卡帧',
+  c2_push_situation: 'POST /c2/situation 态势卡帧',
   c2_push_coa: 'POST /c2/coa-result 方案帧',
   c2_push_report: 'POST /c2/report-result 简报帧',
   c2_get_scenario: 'GET /c2/scenario 想定',
   c2_get_knowledge: 'GET /c2/knowledge 知识库',
-  c2_get_task_log: 'GET /c2/task-log 执行日志',
+  c2_get_target_history: 'GET /c2/target-history 航迹史',
 };
 
 const FILTERS = [

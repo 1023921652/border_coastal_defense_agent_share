@@ -12,36 +12,17 @@ import pytest
 pytestmark = pytest.mark.no_db_reset
 
 _CARD = {
-    "situation_id": "87",
-    "priority": "P2",
+    "situationId": "87",
     "headline": "信封契约测试卡片",
-    "generated_at": "2026-11-05T12:00:00+08:00",
+    "createTime": "2026-11-20 12:00:00",
     "targets": [],
+    "degradedTargets": [],
 }
 
 
-def _ctx():
-    from app.auth.deps import AuthContext
-
-    return AuthContext(
-        user_id=101, tenant_id=11, roles=["owner"], scopes=["*"],
-        jti="test-jti", exp=2_000_000_000,
-    )
-
-
-@pytest.fixture()
-async def auth_client(async_client):
-    from app.auth.deps import get_current_user
-    from app.main import app
-
-    app.dependency_overrides[get_current_user] = lambda: _ctx()
-    yield async_client
-    app.dependency_overrides.pop(get_current_user, None)
-
-
 async def test_success_envelope_card_push(async_client):
-    """成功信封：POST /api/v1/c2/card → data 内为原 {ok, seq} 业务体。"""
-    r = await async_client.post("/api/v1/c2/card", json=_CARD)
+    """成功信封：POST /api/v1/c2/situation → data 内为原 {ok, seq} 业务体。"""
+    r = await async_client.post("/api/v1/c2/situation", json=_CARD)
     assert r.status_code == 200
     body = r.json()
     assert set(body) == {"code", "message", "data"}
@@ -53,7 +34,7 @@ async def test_success_envelope_card_push(async_client):
 
 async def test_validation_error_envelope(async_client):
     """校验失败信封：缺必填字段 → 422 + 40001 + data.errors 明细列表。"""
-    r = await async_client.post("/api/v1/c2/card", json={"situation_id": "87"})
+    r = await async_client.post("/api/v1/c2/situation", json={"situationId": "87"})
     assert r.status_code == 422
     body = r.json()
     assert set(body) == {"code", "message", "data"}
@@ -62,10 +43,10 @@ async def test_validation_error_envelope(async_client):
     assert isinstance(body["data"]["errors"], list) and body["data"]["errors"]
 
 
-async def test_404_envelope(auth_client):
-    """404 信封：未知态势 → 404 + 40401 + data=null。"""
-    r = await auth_client.get(
-        "/api/v1/agent/situation/task-complete", params={"situation_id": "99999"}
+async def test_404_envelope(async_client):
+    """404 信封：未知任务 → 404 + 40401 + data=null（task-complete 免鉴权）。"""
+    r = await async_client.get(
+        "/api/v1/agent/task-complete", params={"taskId": "99999"}
     )
     assert r.status_code == 404
     body = r.json()

@@ -24,19 +24,23 @@ pytestmark = pytest.mark.no_db_reset
 _TEST_THREAD = "bridge-writeback-test"
 
 _CARD = {
-    "priority": "P0",
+    "situationId": "17",
     "headline": "T-17 越核心禁区，威胁升至高危",
-    "synthesis": {"global_threat_level": "severe", "global_level_label": "严重",
-                  "text": "全域指数抬升", "main_attack_text": "东侧不明快艇高速抵近",
-                  "priority_order": ["T-17", "T-09"]},
+    "createTime": "2026-11-20 10:00:00",
+    "synthesis": {"globalThreatLevel": "severe", "globalLevelLabel": "严重",
+                  "aiAssess": "全域指数抬升", "mainAttackText": "东侧不明快艇高速抵近",
+                  "priorityOrder": ["T-17", "T-09"]},
     "targets": [
-        {"tid": "T-17", "name": "不明导弹快艇", "type": "missile_boat",
-         "iff": "hostile", "intent_label": "攻击突防", "intent_confidence": 0.86,
-         "threat_index": 0.82, "threat_level": "severe", "threat_level_label": "严重"},
-        {"tid": "T-09", "name": "海巡巡逻艇", "type": "patrol",
-         "iff": "friendly", "intent_label": "例行巡逻", "intent_confidence": 0.90,
-         "threat_index": 0.20, "threat_level": "low", "threat_level_label": "低"},
+        {"uuid": "T-17", "type": "boat", "typeLabel": "船", "domain": "surface",
+         "iff": "hostile", "intentLabel": "攻击突防", "intentConfidence": 0.86,
+         "threatIndex": 0.82, "threatLevel": "severe", "threatLevelLabel": "严重",
+         "status": "ok"},
+        {"uuid": "T-09", "type": "boat", "typeLabel": "船", "domain": "surface",
+         "iff": "friendly", "intentLabel": "例行巡逻", "intentConfidence": 0.90,
+         "threatIndex": 0.20, "threatLevel": "low", "threatLevelLabel": "低",
+         "status": "ok"},
     ],
+    "degradedTargets": [],
 }
 
 
@@ -96,8 +100,8 @@ class TestWriteback:
         """目标摘要逐行列出且超限截断（防 N 目标撑爆主控上下文）。"""
         card = dict(_CARD)
         card["targets"] = [
-            {"tid": f"T-{i}", "iff": "unknown", "intent_label": "正常过境",
-             "threat_index": 0.10, "threat_level_label": "低"}
+            {"uuid": f"T-{i}", "iff": "unknown", "intentLabel": "正常过境",
+             "threatIndex": 0.10, "threatLevelLabel": "低"}
             for i in range(10)
         ]
         ok = await writeback_to_supervisor(card, "md")

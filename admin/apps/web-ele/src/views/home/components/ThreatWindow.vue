@@ -6,7 +6,7 @@ import HudShellPanel from './HudShellPanel.vue';
 
 /**
  * V3 W3 威胁评估分析（数据源=威胁评估算子 evaluate_threat span 输出）：
- * 定级大字（threat_index×100 橙发光）+ 威胁指数环（conic 62px）+ 因子
+ * 定级大字（threatIndex×100 橙发光）+ 威胁指数环（conic 62px）+ 因子
  * 雷达（criteria 四边形 canvas，原型参数复刻）+ 特征卡片网格（特征摘要
  * 取意图算子输出——特征提取属意图算子，威胁算子契约无此键）+ 评分口径
  * （真实 AHP 权重可审计）；头部显示研判轮次时刻。
@@ -31,7 +31,7 @@ const roundTime = computed(() => (props.roundTs ?? '').slice(11, 19) || '');
 
 const levelMeta = computed(
   () =>
-    THREAT_LEVELS[threat.value?.threat_level ?? ''] ?? {
+    THREAT_LEVELS[threat.value?.threatLevel ?? ''] ?? {
       color: '#7C93B0',
       label: '--',
     },
@@ -39,7 +39,7 @@ const levelMeta = computed(
 
 /** 指数 0-1（异常值 clamp） */
 const indexVal = computed(() => {
-  const v = threat.value?.threat_index;
+  const v = threat.value?.threatIndex;
   return typeof v === 'number' && Number.isFinite(v)
     ? Math.min(1, Math.max(0, v))
     : 0;
@@ -171,10 +171,17 @@ onBeforeUnmount(() => {
   radarRO = null;
 });
 
+/** 米 → km 展示（V1.0 契约距离单位 m；大屏习惯 km 读数） */
+function fmtKm(m: number | undefined | null): string {
+  return typeof m === 'number' && Number.isFinite(m)
+    ? `${(m / 1000).toFixed(1)} km`
+    : '--';
+}
+
 /** 特征摘要卡片（缺省 '--'；主责要地接近中绿显） */
 const featureRows = computed(() => {
   const f = props.features ?? {};
-  const pa = f.primary_asset ?? {};
+  const pa = f.primaryAsset ?? {};
   const rows: Array<{ accent?: 'green'; label: string; text: string }> = [
     {
       label: '主责要地',
@@ -185,56 +192,37 @@ const featureRows = computed(() => {
         : '--',
       accent: pa.closing ? 'green' : undefined,
     },
-    {
-      label: '要地距离',
-      text:
-        typeof pa.range_km === 'number' && Number.isFinite(pa.range_km)
-          ? `${pa.range_km.toFixed(1)} km`
-          : '--',
-    },
-    {
-      label: 'CPA',
-      text:
-        typeof pa.cpa_km === 'number' && Number.isFinite(pa.cpa_km)
-          ? `${pa.cpa_km.toFixed(1)} km`
-          : '--',
-    },
+    { label: '要地距离', text: fmtKm(pa.range) },
+    { label: 'CPA', text: fmtKm(pa.cpa) },
     {
       label: 'TCPA',
       text:
-        typeof pa.tcpa_s === 'number' && Number.isFinite(pa.tcpa_s)
-          ? (pa.tcpa_s > 0
-            ? `${Math.round(pa.tcpa_s)} s`
+        typeof pa.tcpa === 'number' && Number.isFinite(pa.tcpa)
+          ? (pa.tcpa > 0
+            ? `${Math.round(pa.tcpa)} s`
             : '已过最近点')
           : '--',
     },
     {
       label: '速度',
       text:
-        typeof f.speed_kmh === 'number' && Number.isFinite(f.speed_kmh)
-          ? `${f.speed_kmh.toFixed(1)} km/h`
+        typeof f.speed === 'number' && Number.isFinite(f.speed)
+          ? `${f.speed.toFixed(1)} m/s`
           : '--',
     },
     {
       label: '航向',
       text:
-        typeof f.heading_deg === 'number' && Number.isFinite(f.heading_deg)
-          ? `${Math.round(f.heading_deg)}°`
+        typeof f.headingDeg === 'number' && Number.isFinite(f.headingDeg)
+          ? `${Math.round(f.headingDeg)}°`
           : '--',
     },
-    {
-      label: '边境均距',
-      text:
-        typeof f.border_dist_mean_km === 'number' &&
-        Number.isFinite(f.border_dist_mean_km)
-          ? `${f.border_dist_mean_km.toFixed(1)} km`
-          : '--',
-    },
+    { label: '边境均距', text: fmtKm(f.borderDistMean) },
     {
       label: '边境平行',
       text:
-        typeof f.border_parallel === 'boolean'
-          ? (f.border_parallel
+        typeof f.borderParallel === 'boolean'
+          ? (f.borderParallel
             ? '是'
             : '否')
           : '--',
@@ -242,11 +230,8 @@ const featureRows = computed(() => {
     { label: '域', text: f.domain || '--' },
     { label: '所在区', text: f.zone || '--' },
   ];
-  if (f.maneuver && typeof f.maneuver === 'object') {
-    rows.push({
-      label: '机动',
-      text: Object.keys(f.maneuver).join(' / ') || '--',
-    });
+  if (f.maneuverLabel) {
+    rows.push({ label: '机动', text: f.maneuverLabel });
   }
   return rows;
 });
@@ -288,13 +273,13 @@ const formulaText = computed(() => {
           <div class="grade__num num">{{ indexScore }}</div>
           <div class="grade__side">
             <span class="grade__lv" :style="{ color: levelMeta.color }">
-              威胁定级 · {{ threat.level_label ?? levelMeta.label }}
+              威胁定级 · {{ threat.levelLabel ?? levelMeta.label }}
             </span>
             <span class="grade__score num">
               综合得分 {{ indexScore }} / 100
             </span>
-            <span v-if="threat.primary_asset" class="grade__asset">
-              首要受威胁要地 · {{ threat.primary_asset }}
+            <span v-if="threat.primaryAsset" class="grade__asset">
+              首要受威胁要地 · {{ threat.primaryAsset }}
             </span>
           </div>
           <div class="ring" :style="ringStyle">

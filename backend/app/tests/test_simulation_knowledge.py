@@ -2,7 +2,7 @@
 
 覆盖：
 - 端点契约：免鉴权（无 token 200）、统一信封 {code, message, data}、
-  data 内为 {version, data:真相源}
+  data 直达真相源业务体（3.4.6/3.5.6，无 version 双层嵌套）
 - c2 客户端：scenario GET 缓存命中 / knowledge 实时拉取（无缓存每次 GET）、
   GET 失败回退 app.c2.knowledge 本地兜底（永不抛）
 - getter 深拷贝隔离：污染返回值不影响真相源与后续调用
@@ -32,48 +32,14 @@ async def test_endpoints_no_auth_envelope(async_client):
     assert set(body) == {"code", "message", "data"}
     assert body["code"] == 0
     assert body["message"] == "success"
-    assert body["data"] == {
-        "version": knowledge.SCENARIO_VERSION,
-        "data": knowledge.get_scenario(),
-    }
+    assert body["data"] == knowledge.get_scenario()
 
     r = await async_client.get("/api/v1/c2/knowledge")
     assert r.status_code == 200
     body = r.json()
     assert set(body) == {"code", "message", "data"}
     assert body["code"] == 0
-    assert body["data"] == {
-        "version": knowledge.KNOWLEDGE_VERSION,
-        "data": knowledge.get_knowledge(),
-    }
-
-
-async def test_tactics_endpoint_no_auth_envelope(async_client):
-    """战术库独立分发端点（coa_agent 战术关联真相源，免鉴权统一信封）。"""
-    r = await async_client.get("/api/v1/c2/tactics")
-    assert r.status_code == 200
-    body = r.json()
-    assert set(body) == {"code", "message", "data"}
-    assert body["code"] == 0
-    assert body["data"] == {
-        "version": knowledge.TACTICS_VERSION,
-        "data": knowledge.get_tactics(),
-    }
-    tactics = body["data"]["data"]
-    ids = [t["tactic_id"] for t in tactics]
-    # tactic_id 唯一且有序（稳定 id：历史落库数据引用不随增删漂移）
-    assert len(ids) == len(set(ids)) and ids == sorted(ids)
-    assert all(t.get("title") and t.get("detail") for t in tactics)
-
-
-async def test_tactics_isolated_from_knowledge():
-    """tactics 刻意不并入 get_knowledge()：知识库字典随请求直传 operator
-    generate_defense_plan（extra=forbid），混入会被算子 422 拒绝；
-    get_tactics 返回深拷贝（污染不影响真相源）。"""
-    assert "tactics" not in knowledge.get_knowledge()
-    t = knowledge.get_tactics()
-    t[0]["tactic_id"] = "污染"
-    assert knowledge.get_tactics()[0]["tactic_id"] != "污染"
+    assert body["data"] == knowledge.get_knowledge()
 
 
 # ============ c2 客户端（GET 缓存 / 失败回退）============
@@ -86,11 +52,11 @@ class _FakeResp:
         pass
 
     def json(self) -> dict:
-        # 模拟 /api/v1/c2 信封响应（data 内为 {version, data} 原业务体）
+        # 模拟 /api/v1/c2 信封响应（data 直达业务体，3.4.6/3.5.6 单层）
         return {
             "code": 0,
             "message": "success",
-            "data": {"version": "v", "data": {"name": "来自指控平台的想定"}},
+            "data": {"name": "来自指控平台的想定"},
         }
 
 
@@ -219,7 +185,7 @@ def test_file_mode_bad_json_fail_fast(monkeypatch, tmp_path):
 
 def test_file_mode_validation_fail_fast(monkeypatch, tmp_path):
     p = tmp_path / "scenario.yaml"
-    p.write_text("center: [0, 0]\nassets: 1\n", encoding="utf-8")
+    p.write_text("name: 单测坏想定\nassets: 1\n", encoding="utf-8")
     with pytest.raises(RuntimeError, match="校验失败"):
         _reload_with_files(monkeypatch, scenario_file=str(p))
     _reload_with_files(monkeypatch)
@@ -231,14 +197,26 @@ def test_file_mode_valid_yaml_overrides(monkeypatch, tmp_path):
         yaml.safe_dump(
             {
                 "name": "单测自定义想定",
-                "center": [0.0, 0.0],
+                "enemySide": "south",
+                "border": [[121.0, 31.0], [122.0, 31.5]],
                 "assets": [
                     {
-                        "name": "测试要地", "x": 1.0, "y": 2.0,
-                        "importance": 0.5, "alert_radius": 5.0,
+                        "name": "测试要地",
+                        "assetsCoordinates": [
+                            [121.0, 31.0], [121.1, 31.0], [121.05, 31.1],
+                        ],
+                        "importance": 0.5,
                     }
                 ],
-                "border": [[0.0, 0.0], [10.0, 10.0]],
+                "zones": [
+                    {
+                        "name": "测试警戒区",
+                        "kind": "alert",
+                        "zonesCoordinates": [
+                            [121.0, 31.0], [121.2, 31.0], [121.1, 31.2],
+                        ],
+                    }
+                ],
             }
         ),
         encoding="utf-8",
@@ -246,7 +224,9 @@ def test_file_mode_valid_yaml_overrides(monkeypatch, tmp_path):
     try:
         _reload_with_files(monkeypatch, scenario_file=str(p))
         assert knowledge.get_scenario()["name"] == "单测自定义想定"
+        assert knowledge.get_scenario()["enemySide"] == "south"
         assert knowledge.get_scenario()["assets"][0]["name"] == "测试要地"
+        assert knowledge.get_scenario()["zones"][0]["kind"] == "alert"
     finally:
         _reload_with_files(monkeypatch)
     assert knowledge.get_scenario()["name"] == knowledge.DEFAULT_SCENARIO["name"]

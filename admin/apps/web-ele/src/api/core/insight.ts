@@ -16,7 +16,7 @@ import { requestClient } from '#/api/request';
  * token（401 自动走刷新链）。
  */
 export namespace InsightApi {
-  /** 贝叶斯意图结果（operator assess_intent 输出；target_summaries[].intent 同构） */
+  /** 贝叶斯意图结果（operator assess_intent 输出；targetSummaries[].intent 同构） */
   export interface IntentResult {
     /** 待定判据命中（置信<0.30 / 裕度<0.07 / m(Θ)>0.40 任一） */
     ambiguous?: boolean;
@@ -31,9 +31,9 @@ export namespace InsightApi {
     /** 主次概率裕度 */
     margin?: number;
     /** 主意图枚举（8 类） */
-    primary_intent?: string;
+    primaryIntent?: string;
     /** 中文标签；ambiguous=true 时恒为「意图待定」 */
-    primary_label?: string;
+    primaryLabel?: string;
     /** m(Θ) 全集不确定度 */
     uncertainty?: number;
     [key: string]: any;
@@ -43,35 +43,45 @@ export namespace InsightApi {
   export interface ThreatResult {
     /** 因子得分明细（中文键即 label：目标能力/意图威胁/时空紧迫/要地价值，各 [0,1]） */
     criteria?: Record<string, number>;
-    level_label?: string;
+    levelLabel?: string;
     /** 首要受威胁要地名 */
-    primary_asset?: string;
+    primaryAsset?: string;
     /** 综合威胁指数 [0,1] */
-    threat_index?: number;
+    threatIndex?: number;
     /** 四级：low/moderate/high/severe（阈值 0.32/0.55/0.75） */
-    threat_level?: string;
+    threatLevel?: string;
     [key: string]: any;
   }
 
-  /** 特征摘要（W3 关键字段行 + 海图补充信息） */
+  /** 特征摘要（W3 关键字段行 + 海图补充信息；单位 m / m/s / 度） */
   export interface FeaturesSummary {
-    altitude_km?: number;
-    bearing_from_center?: number;
-    border_dist_mean_km?: number;
-    border_parallel?: boolean;
+    /** 高度 m */
+    altitude?: number;
+    /** 相对想定原点方位角（度） */
+    bearingFromCenter?: number;
+    /** 距基线均值 m（null=不可得） */
+    borderDistMean?: null | number;
+    /** 是否沿基线平行航行 */
+    borderParallel?: boolean;
     domain?: string;
-    heading_deg?: number;
+    /** 航向（度，由算子从航迹推算） */
+    headingDeg?: number;
     maneuver?: Record<string, any>;
-    position_km?: { x: number; y: number };
-    /** 主责要地（含 CPA/TCPA 与是否接近中） */
-    primary_asset?: {
+    /** 中文机动标签 */
+    maneuverLabel?: string;
+    /** 位置 [longitude, latitude]（度） */
+    position?: [number, number];
+    /** 主责要地（含 CPA/TCPA 与是否接近中；距离 m、TCPA s ≤0 表示远离） */
+    primaryAsset?: {
       closing?: boolean;
-      cpa_km?: number;
+      cpa?: number;
       name?: string;
-      range_km?: number;
-      tcpa_s?: number;
+      range?: number;
+      tcpa?: number;
     };
-    speed_kmh?: number;
+    /** 航速 m/s */
+    speed?: number;
+    /** 所在管控区名（不在任何区=「远域（预警区外）」） */
     zone?: string;
     [key: string]: any;
   }
@@ -79,15 +89,13 @@ export namespace InsightApi {
   /** W2/W3 研判结果明细（正路时随卡片；算子降级时 synthesis 无此键） */
   export interface TargetSummary {
     alerts?: string[];
-    features_summary?: FeaturesSummary;
+    featuresSummary?: FeaturesSummary;
     iff?: string;
     intent?: IntentResult;
-    name?: string;
-    target_tid?: string;
     threat?: ThreatResult;
-    tid: string;
     type?: string;
-    type_label?: string;
+    typeLabel?: string;
+    uuid: string;
     [key: string]: any;
   }
 
@@ -111,33 +119,38 @@ export namespace InsightApi {
     items?: OperatorLogItem[];
   }
 
-  /** 航迹窗口目标（track_registry 每目标最新点；目标队列/矩阵/W1 行身份基座） */
+  /** 航迹窗口目标（track_registry 每目标最新点；目标队列/矩阵/W1 行身份基座；
+   *  UpstreamTargetIncrement camel：经纬度/高度/速度顶层平铺（V1.0 6.1.4） */
   export interface WindowTarget {
+    /** 高度 m */
+    altitude?: number;
     domain?: string;
     /** unknown|hostile（friendly 已在 subscriber 入窗前过滤） */
     iff?: string;
-    /** 水上/空中最新运动 */
-    motion?: { heading?: number; speed?: number };
-    name?: string;
-    position?: { alt?: number; lat?: number; lon?: number; x?: number; y?: number };
-    tid: string;
-    timestamp?: number;
+    /** 纬度（度） */
+    latitude?: number;
+    /** 经度（度） */
+    longitude?: number;
+    rcs?: number;
+    /** 航速 m/s */
+    speed?: number;
+    /** UTC 秒 */
+    t?: number;
     type?: string;
+    uuid: string;
   }
 
-  /** 意图研判算子 span 输出（按目标索引；契约同 target_summaries[].intent 源头） */
+  /** 意图研判算子 span 输出（按目标索引；契约同 targetSummaries[].intent 源头） */
   export interface IntentSpanOut {
-    features_summary?: FeaturesSummary;
+    featuresSummary?: FeaturesSummary;
     intent?: IntentResult;
-    name?: string;
-    tid: string;
+    uuid?: string;
   }
 
-  /** 威胁评估算子 span 输出（按目标索引；无 features_summary——特征提取属意图算子） */
+  /** 威胁评估算子 span 输出（按目标索引；无 featuresSummary——特征提取属意图算子） */
   export interface ThreatSpanOut {
-    name?: string;
     threat?: ThreatResult;
-    tid: string;
+    uuid?: string;
   }
 
   /** 研判轮 span 摘要（W1 任务流水/矩阵/统计条数据源） */
@@ -224,52 +237,45 @@ export async function fetchInsightOverview(signal?: AbortSignal) {
 }
 
 export namespace InsightApi {
-  /** 海防管控区域（kind 决定几何形态：圆 center+radius / 带 baseline+band_width） */
+  /** 海防管控区域（V1.0 多边形形态：zonesCoordinates 顶点环 [[lon,lat],...]） */
   export interface ScenarioZone {
-    /** 带状区域基准线折线点集（带 kind 必有） */
-    baseline?: number[][];
-    /** 带状缓冲带宽 km（带 kind 必有） */
-    band_width?: number;
-    /** 圆心 [x, y] km（圆 kind 必有） */
-    center?: number[];
     /** early_warning|identification|alert|territorial_sea|contiguous_zone|eez */
     kind?: string;
     /** 区域名称（海图标签） */
     name?: string;
-    /** 圆半径 km（圆 kind 必有） */
-    radius?: number;
+    /** 多边形顶点环 [[longitude, latitude], ...]（度，≥3 点） */
+    zonesCoordinates?: number[][];
     [key: string]: any;
   }
 
-  /** GET /api/v1/c2/scenario 想定上下文（海图 zones/border 数据源；静态，启动期一次） */
+  /** GET /api/v1/c2/scenario 想定上下文（海图 zones/border/assets 数据源；
+   *  V1.0 经纬度契约，静态，启动期一次） */
   export interface C2Scenario {
-    /** 防护要地（name 全局唯一） */
-    assets?: Array<{ alert_radius?: number; importance?: number; name?: string; x?: number; y?: number }>;
-    /** 边境线/领海基线折线 [[x, y], ...] km */
+    /** 防护要地（name 全局唯一；多边形顶点环经纬度） */
+    assets?: Array<{
+      assetsCoordinates?: number[][];
+      importance?: number;
+      name?: string;
+    }>;
+    /** 领海基线折线 [[longitude, latitude], ...]（度） */
     border?: number[][];
     /** 基线名称（海图图例） */
-    border_label?: string;
-    /** 坐标系原点 km */
-    center?: number[];
-    enemy_side?: string;
+    borderLabel?: string;
+    /** 敌方方向（north|south） */
+    enemySide?: string;
     name?: string;
     zones?: ScenarioZone[];
     [key: string]: any;
   }
-
-  /** scenario 端点响应体（信封解包后） */
-  export interface C2ScenarioResp {
-    data?: C2Scenario;
-    version?: string;
-  }
 }
 
 /**
- * 拉取海防想定（免鉴权分发端点，响应经信封拦截器解包）。
- * 想定为静态数据——启动期一次拉取，失败由调用方降级（海图不画海域照常渲染）。
+ * 拉取海防想定（免鉴权分发端点，响应经信封拦截器解包——data 直达业务体，
+ * 无 version 双层嵌套（3.4.6）。想定为静态数据——启动期一次拉取，
+ * 失败由调用方降级（海图不画海域照常渲染）。
  */
 export async function fetchC2Scenario(signal?: AbortSignal) {
-  return requestClient.get<InsightApi.C2ScenarioResp>('/v1/c2/scenario', {
+  return requestClient.get<InsightApi.C2Scenario>('/v1/c2/scenario', {
     signal,
   });
 }

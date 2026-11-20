@@ -66,8 +66,8 @@ function toggleKey(key: string) {
 const primaryLabel = computed(() =>
   intent.value?.ambiguous
     ? INTENT_AMBIGUOUS_LABEL
-    : (intent.value?.primary_label ??
-      INTENT_LABELS[intent.value?.primary_intent ?? ''] ??
+    : (intent.value?.primaryLabel ??
+      INTENT_LABELS[intent.value?.primaryIntent ?? ''] ??
       '--'),
 );
 

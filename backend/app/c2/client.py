@@ -6,12 +6,12 @@
 
 六个接口（系统间接口免鉴权，须部署层网络隔离；响应为统一信封
 ``{"code":0,"message":"success","data":...}``，见 app/api/envelope.py）：
-- POST /api/v1/c2/card         态势卡推送（maritime 研判链每轮）
-- POST /api/v1/c2/coa-result   处置方案结果推送（coa_agent 成功帧/error 帧）
-- POST /api/v1/c2/report-result 任务简报推送（report_agent 成功帧/error 帧）
-- GET  /api/v1/c2/task-log     任务执行过程日志（任务终结闭环回调）
-- GET  /api/v1/c2/scenario     海防想定上下文
-- GET  /api/v1/c2/knowledge    防御知识库
+- POST /api/v1/c2/situation      态势卡推送（maritime 研判链每轮）
+- POST /api/v1/c2/coa-result     处置方案结果推送（coa_agent 成功帧/error 帧）
+- POST /api/v1/c2/report-result  任务简报推送（report_agent 成功帧/error 帧）
+- GET  /api/v1/c2/target-history 目标历史航迹拉取（任务终结简报取材）
+- GET  /api/v1/c2/scenario       海防想定上下文
+- GET  /api/v1/c2/knowledge      防御知识库
 
 推送零重试：服务端 append_frame 非幂等（重复帧会重复入 events 环形缓冲），
 read-timeout 后宁丢一帧——态势卡下一拍（默认 30s）自然重推，方案结果的
@@ -47,11 +47,13 @@ _client_lock = asyncio.Lock()
 # scenario GET 拉取缓存（None=未拉取/上次失败；成功后常驻，重启刷新）
 _scenario_cache: Optional[dict] = None
 
-# 推送端点 → span interface（阶段Ⅴ 指控推送；未知端点兜底名防未来新增漏记）
-_POST_INTERFACES: dict[str, tuple[str, str]] = {
-    "/api/v1/c2/card": ("c2_push_card", "态势卡推送"),
-    "/api/v1/c2/coa-result": ("c2_push_coa", "处置方案结果推送"),
-    "/api/v1/c2/report-result": ("c2_push_report", "任务简报推送"),
+# 推送端点 → (span interface, 人读名, 六阶段 stage_no)——阶段按六阶段叙事归属：
+# 态势卡推送属Ⅲ态势综合（态势分析完成后推送指控）/ 方案结果属Ⅳ方案生成 /
+# 简报属Ⅵ任务复盘；未知端点兜底（c2_post，Ⅲ）防未来新增漏记
+_POST_INTERFACES: dict[str, tuple[str, str, int]] = {
+    "/api/v1/c2/situation": ("c2_push_situation", "态势卡推送", 3),
+    "/api/v1/c2/coa-result": ("c2_push_coa", "处置方案结果推送", 4),
+    "/api/v1/c2/report-result": ("c2_push_report", "任务简报推送", 6),
 }
 
 
@@ -100,9 +102,12 @@ def _unwrap_envelope(resp: httpx.Response) -> dict:
 
 
 async def _post_once(endpoint: str, payload: dict) -> bool:
-    """推送埋点薄包装（阶段Ⅴ 指控推送）：计时 + span 记录（失败/成功均入档，
-    response 含 HTTP 状态与信封 ack——L1 树「推送结果」节点数据源）。"""
-    interface, name = _POST_INTERFACES.get(endpoint, ("c2_post", "指控推送"))
+    """推送埋点薄包装（指控推送，阶段按端点六阶段归属）：计时 + span 记录
+    （失败/成功均入档，response 含 HTTP 状态与信封 ack——L1 树「推送结果」
+    节点数据源）。"""
+    interface, name, stage_no = _POST_INTERFACES.get(
+        endpoint, ("c2_post", "指控推送", 3)
+    )
     t0 = time.perf_counter()
     err: Optional[Exception] = None
     ok = False
@@ -114,14 +119,14 @@ async def _post_once(endpoint: str, payload: dict) -> bool:
         ack = {"error": repr(e)}
     finally:
         summary = (
-            f"priority={payload.get('priority')}" if interface == "c2_push_card"
+            f"sid={payload.get('situationId')}" if interface == "c2_push_situation"
             else f"type={payload.get('type')}"
         )
         recorder.record_span(
             interface=interface,
             name=name,
             agent="c2",
-            stage_no=5,
+            stage_no=stage_no,
             ok=ok,
             duration_ms=(time.perf_counter() - t0) * 1000,
             input_summary=summary,
@@ -171,10 +176,10 @@ async def _post_once_inner(endpoint: str, payload: dict) -> tuple[bool, dict]:
     return True, {"http_status": resp.status_code, "body": body}
 
 
-async def push_situation_card(card: dict) -> bool:
-    """态势卡推送（maritime 研判链每轮）。失败 WARN 返 False——与旧 Redis
-    publish 失败仅 WARN 语义等价，落库主链路不受影响。"""
-    return await _post_once("/api/v1/c2/card", card)
+async def push_situation(card: dict) -> bool:
+    """态势卡推送（maritime 研判链每轮，V1.0 3.1.5 载荷）。失败 WARN 返
+    False——与旧 Redis publish 失败仅 WARN 语义等价，落库主链路不受影响。"""
+    return await _post_once("/api/v1/c2/situation", card)
 
 
 async def push_coa_result(envelope: dict) -> bool:
@@ -189,36 +194,39 @@ async def push_report_result(envelope: dict) -> bool:
     return await _post_once("/api/v1/c2/report-result", envelope)
 
 
-async def fetch_task_log(situation_id: str) -> Optional[dict]:
-    """任务执行过程日志拉取（任务终结闭环回调）：GET 实时无缓存（范式同
-    aget_knowledge）。失败/未知态势返 None（调用方 report service 转 error
-    帧），永不抛。
+async def aget_target_history(uuid: str, last_minutes: int = 5) -> Optional[dict]:
+    """目标历史航迹拉取（任务终结简报取材）：GET /api/v1/c2/target-history，
+    实时无缓存（范式同 aget_knowledge）。
+
+    返回 {uuid,type,iff,rcs,tracks[{longitude,latitude,altitude,speed}],domain}
+    （受窗口 TTL 限制，超窗返回实际存量）；失败/未知目标返 None（调用方
+    report service 降级处理），永不抛。
     """
     t0 = time.perf_counter()
     try:
         client = await get_c2_client()
         resp = await client.get(
-            "/api/v1/c2/task-log", params={"situation_id": situation_id}
+            "/api/v1/c2/target-history",
+            params={"uuid": uuid, "lastMinutes": last_minutes},
         )
         resp.raise_for_status()
-        data = _unwrap_envelope(resp).get("data")
+        data = _unwrap_envelope(resp)
         recorder.record_span(
-            interface="c2_get_task_log", name="任务执行日志拉取", agent="c2",
-            stage_no=5, task_id=situation_id, ok=True,
+            interface="c2_get_target_history", name="目标历史航迹拉取", agent="c2",
+            stage_no=6, target_id=uuid, ok=True,
             duration_ms=(time.perf_counter() - t0) * 1000,
-            input_summary=f"sid={situation_id}", response=data,
+            input_summary=f"uuid={uuid} lastMinutes={last_minutes}", response=data,
         )
         return data
-    except Exception as e:  # noqa: BLE001 —— 永不抛：调用方走 error 帧
+    except Exception as e:  # noqa: BLE001 —— 永不抛：调用方降级处理
         logger.warning(
-            "[c2] 任务执行日志拉取失败 sid=%s（转 error 帧）", situation_id,
-            exc_info=True,
+            "[c2] 目标历史航迹拉取失败 uuid=%s（降级）", uuid, exc_info=True,
         )
         recorder.record_span(
-            interface="c2_get_task_log", name="任务执行日志拉取", agent="c2",
-            stage_no=5, task_id=situation_id, ok=False,
+            interface="c2_get_target_history", name="目标历史航迹拉取", agent="c2",
+            stage_no=6, target_id=uuid, ok=False,
             duration_ms=(time.perf_counter() - t0) * 1000,
-            input_summary=f"sid={situation_id}", error=str(e),
+            input_summary=f"uuid={uuid} lastMinutes={last_minutes}", error=str(e),
         )
         return None
 
@@ -235,10 +243,10 @@ async def aget_scenario() -> dict:
             client = await get_c2_client()
             resp = await client.get("/api/v1/c2/scenario")
             resp.raise_for_status()
-            _scenario_cache = _unwrap_envelope(resp)["data"]
+            _scenario_cache = _unwrap_envelope(resp)
             recorder.record_span(
                 interface="c2_get_scenario", name="海防想定拉取", agent="c2",
-                stage_no=5, ok=True,
+                stage_no=4, ok=True,
                 duration_ms=(time.perf_counter() - t0) * 1000,
                 response=_scenario_cache,
             )
@@ -246,7 +254,7 @@ async def aget_scenario() -> dict:
             logger.warning("[c2] 想定拉取失败，回退本地兜底", exc_info=True)
             recorder.record_span(
                 interface="c2_get_scenario", name="海防想定拉取", agent="c2",
-                stage_no=5, ok=False,
+                stage_no=4, ok=False,
                 duration_ms=(time.perf_counter() - t0) * 1000,
                 error=str(e), output_summary="回退本地兜底",
             )
@@ -264,10 +272,10 @@ async def aget_knowledge() -> dict:
         client = await get_c2_client()
         resp = await client.get("/api/v1/c2/knowledge")
         resp.raise_for_status()
-        data = _unwrap_envelope(resp)["data"]
+        data = _unwrap_envelope(resp)
         recorder.record_span(
             interface="c2_get_knowledge", name="防御知识库拉取", agent="c2",
-            stage_no=5, ok=True,
+            stage_no=4, ok=True,
             duration_ms=(time.perf_counter() - t0) * 1000,
             response=data,
         )
@@ -276,7 +284,7 @@ async def aget_knowledge() -> dict:
         logger.warning("[c2] 知识库拉取失败，回退本地兜底", exc_info=True)
         recorder.record_span(
             interface="c2_get_knowledge", name="防御知识库拉取", agent="c2",
-            stage_no=5, ok=False,
+            stage_no=4, ok=False,
             duration_ms=(time.perf_counter() - t0) * 1000,
             error=str(e), output_summary="回退本地兜底",
         )

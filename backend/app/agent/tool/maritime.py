@@ -46,19 +46,19 @@ _operator_sem = asyncio.Semaphore(settings.maritime_operator_concurrency)
 def _render(matrix: dict, synthesis: dict) -> str:
     """矩阵 + 态势综合 → 给 LLM 的紧凑 markdown（与研判卡片文案同构）。"""
     lines = [
-        f"全域威胁等级「{synthesis.get('global_level_label', '低')}」："
-        f"{synthesis.get('main_attack_text', '')}",
-        f"处置顺序：{' > '.join(synthesis.get('priority_order') or []) or '无'}",
+        f"全域威胁等级「{synthesis.get('globalLevelLabel', '低')}」："
+        f"{synthesis.get('mainAttackText', '')}",
+        f"处置顺序：{' > '.join(synthesis.get('priorityOrder') or []) or '无'}",
         "目标研判矩阵：",
     ]
-    for tid, m in sorted(matrix.items(), key=lambda kv: -kv[1].get("threat_index", 0.0)):
+    for tid, m in sorted(matrix.items(), key=lambda kv: -kv[1].get("threatIndex", 0.0)):
         status = "" if m.get("status") == "ok" else "（研判降级）"
         amb = "（意图待定）" if m.get("ambiguous") else ""
         lines.append(
-            f"- {tid}（{m.get('iff', 'unknown')}）{m.get('name')}："
-            f"{m.get('intent_label')}{amb}（置信 {float(m.get('confidence') or 0):.2f}）/ "
-            f"威胁指数 {m.get('threat_index', 0.0):.2f}（{m.get('threat_level_label')}）/ "
-            f"@{m.get('zone')} {m.get('maneuver')} CPA {m.get('cpa', 0.0):.1f}km "
+            f"- {tid}（{m.get('iff', 'unknown')}）{m.get('typeLabel')}："
+            f"{m.get('intentLabel')}{amb}（置信 {float(m.get('confidence') or 0):.2f}）/ "
+            f"威胁指数 {m.get('threatIndex', 0.0):.2f}（{m.get('threatLevelLabel')}）/ "
+            f"@{m.get('zone')} {m.get('maneuver')} CPA {m.get('cpa', 0.0):.0f}m "
             f"TCPA {m.get('tcpa', 0.0):.0f}s{status}"
         )
     return "\n".join(lines)
@@ -84,22 +84,22 @@ async def refresh_maritime_assessment() -> str:
         for tid, pts in snap.items():
             schema = schema_from_points(tid, pts)
             if schema is not None:
-                targets.append({"target_id": tid, "schema": schema, "latest": pts[-1]})
+                targets.append({"uuid": tid, "schema": schema, "latest": pts[-1]})
         if not targets:
             return "时间窗内无航迹数据（可能长时间无目标上报），无最新研判可言"
 
         # 意图并行（单目标失败降级，不阻断）
         intent_results_list = await asyncio.gather(*(_intent_one(t) for t in targets))
         intent_results = {
-            t["target_id"]: r for t, r in zip(targets, intent_results_list)
+            t["uuid"]: r for t, r in zip(targets, intent_results_list)
         }
 
         # 威胁并行（携带各自意图结果；意图失败的目标透传 None，算子内部自算）
         threat_results_list = await asyncio.gather(*(
-            _threat_one(t, intent_results[t["target_id"]]) for t in targets
+            _threat_one(t, intent_results[t["uuid"]]) for t in targets
         ))
         threat_results = {
-            t["target_id"]: r for t, r in zip(targets, threat_results_list)
+            t["uuid"]: r for t, r in zip(targets, threat_results_list)
         }
 
         # 研判矩阵（assembly.build_matrix：与 graph 同一形状单一真相源）
@@ -134,7 +134,7 @@ async def refresh_maritime_assessment() -> str:
 
 
 async def _intent_one(target: dict) -> dict:
-    tid = target["target_id"]
+    tid = target["uuid"]
     async with _operator_sem:
         try:
             return await af_assess_intent(target["schema"], await aget_scenario())
@@ -144,7 +144,7 @@ async def _intent_one(target: dict) -> dict:
 
 
 async def _threat_one(target: dict, intent_result: dict) -> dict:
-    tid = target["target_id"]
+    tid = target["uuid"]
     async with _operator_sem:
         try:
             intent = (

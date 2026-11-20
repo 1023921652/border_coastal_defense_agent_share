@@ -1,6 +1,6 @@
 """算子服务入口：FastAPI app + 四算子端点（全部确定性，无外部依赖）。
 
-端点契约（2026-11 规范 v2）：
+端点契约（算子接口规范 V1.0，全 camelCase）：
 - GET  /api/v1/operators                      算子清单
 - GET  /api/v1/health                         健康检查 {"status":"ok"}
 - POST /api/v1/operators/assess_intent        意图研判（E1~E6 BPA + D-S 融合 + BetP）
@@ -12,9 +12,10 @@
 INVALID_ENUM/INVALID_VALUE、404 OPERATOR_NOT_FOUND、405 METHOD_NOT_ALLOWED、
 413 PAYLOAD_TOO_LARGE、500 INTERNAL_ERROR（替换 FastAPI 默认 422）。
 
-想定/知识库真相源在 backend（app/c2/knowledge.py，GET /api/v3/simulation/
-scenario|knowledge 分发）；算子纯无状态参数化——knowledge 由请求直传或
-knowledge_dir 目录加载（units.json + tactics.json），不建内置知识库。
+想定/知识库真相源在 backend（app/c2/knowledge.py，GET /api/v1/c2/
+scenario|knowledge 分发）；算子无状态参数化——knowledge 三级加载：
+请求直传 > knowledgeDir 目录（units.json + tactics.json）>
+内置 operator/data/knowledge/（与前两者同构的静态导出副本）。
 """
 
 from __future__ import annotations
@@ -116,12 +117,12 @@ def _loc_path(loc: tuple) -> str:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logger.info("算子服务启动：deterministic-v3（2026-11 规范 v2 四算子契约，无 LLM 依赖）")
+    logger.info("算子服务启动：deterministic-v4（算子接口规范 V1.0 契约，无 LLM 依赖）")
     yield
     logger.info("算子服务关闭")
 
 
-app = FastAPI(title="边海防算子服务", version="0.5.0", lifespan=lifespan)
+app = FastAPI(title="边海防算子服务", version="0.6.0", lifespan=lifespan)
 
 
 # ============ 请求体上限（413） ============
@@ -152,7 +153,7 @@ app.add_middleware(BodySizeLimitMiddleware)
 
 @app.exception_handler(OperatorHttpError)
 async def operator_error_handler(request: Request, exc: OperatorHttpError) -> JSONResponse:
-    """算子层主动业务错误（如 knowledge 缺失 400 / 知识库文件损坏 500）。"""
+    """算子层主动业务错误（如知识库文件损坏 500 / knowledgeDir 不存在 400）。"""
     return JSONResponse(
         status_code=exc.status_code,
         content=_error_body(exc.code, exc.message, exc.operator),

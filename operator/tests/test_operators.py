@@ -1,20 +1,29 @@
-"""四算子单元测试（2026-11 规范 v2 契约）：结构校验 / 错误码矩阵 /
+"""四算子单元测试（算子接口规范 V1.0 契约）：结构校验 / 错误码矩阵 /
 分层精度 / 意图 D-S 性质 / 威胁 AHP+模糊 / 态势聚合 / 方案分层预算 /
-链式回灌一致性。
+链式回灌一致性 / 经纬度投影与多边形几何。
 
-fixture 对齐文档 2.3 示例想定 + 7.2 示例知识库结构（五目标映射剧本语义：
-destroyer/uav/missile_boat/armed_fishing/merchant）。行为断言优先于脆弱
-数值断言；数值基线锚点注明「v2 基线」。
+fixture 经纬度化（接口规范 V1.0）：想定原点 = 指挥中心多边形质心
+(lon 0, lat 0)，kx=111.32 / ky=110.574；目标航迹以内部 km 意图反演
+经纬度点（type 两值：uav/boat）。行为断言优先于脆弱数值断言；
+数值基线锚点注明「V1.0 基线」（type 收窄后与 v2 基线必然漂移）。
 """
 from __future__ import annotations
 
 import math
+from types import SimpleNamespace
 
-import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
-from app.operators.features import bearing_text, extract_features
+from app.operators.features import (
+    bearing_text,
+    build_scene,
+    extract_features,
+    point_in_poly,
+    project_track,
+    to_lonlat,
+    zone_label,
+)
 from app.operators.intent import fuse_intent
 from app.operators.plan import generate_plan, solve_entry_time
 from app.operators.synthesis import assess_all, global_level_of, main_attack_of
@@ -29,8 +38,6 @@ from app.schemas import (
     ALL_INTENTS,
     EVIDENCE_KEYS,
     DefenseKnowledge,
-    IntentPolicy,
-    PlanGenerationInput,
     Scenario,
     TargetSchema,
 )
@@ -40,124 +47,152 @@ client = TestClient(app)
 BASE = "/api/v1/operators"
 
 # ==============================================================================
-# fixture：示例想定（对齐文档 2.3 结构）与知识库（对齐文档 7.2 结构）
+# fixture：经纬度想定（对齐文档 1.1 坐标约定）与知识库（对齐文档 7.2 结构）
 # ==============================================================================
+
+# 投影系数（原点 lat0=0：kx=111.32·cos(0°)；与 features.py 常数一致）
+KX = 111.320
+KY = 110.574
 
 SCENARIO_DICT = {
     "name": "LLM 算子想定·北湾方向",
-    "center": [0.0, 0.0],
-    "enemy_side": "south",
-    "border_label": "北部湾领海基线",
-    "border": [[-40.0, -30.0], [0.0, -28.0], [40.0, -30.0]],
+    "enemySide": "south",
+    "borderLabel": "北部湾领海基线",
+    # 内部 km 意图：[[-40,-30],[0,-28],[40,-30]]
+    "border": [
+        [-40.0 / KX, -30.0 / KY],
+        [0.0, -28.0 / KY],
+        [40.0 / KX, -30.0 / KY],
+    ],
     "assets": [
-        {"name": "指挥中心", "x": 0.0, "y": 0.0, "importance": 1.0, "alert_radius": 12.0},
-        {"name": "军港", "x": 10.0, "y": -6.0, "importance": 0.8, "alert_radius": 8.0}
+        # 方形 ±0.09°（≈±10km）→ 质心 (0,0)、等效警戒半径 ≈14.1km
+        {"name": "指挥中心", "importance": 1.0,
+         "assetsCoordinates": [[-0.09, -0.09], [0.09, -0.09], [0.09, 0.09], [-0.09, 0.09]]},
     ],
     "zones": [
-        {"name": "核心禁区", "kind": "alert", "center": [0.0, 0.0], "radius": 10.0},
-        {"name": "识别区", "kind": "identification", "center": [0.0, 0.0], "radius": 25.0},
-        {"name": "预警区", "kind": "early_warning", "center": [0.0, 0.0], "radius": 45.0},
+        {"name": "核心禁区", "kind": "alert",
+         "zonesCoordinates": [[-0.09, -0.09], [0.09, -0.09], [0.09, 0.09], [-0.09, 0.09]]},
+        {"name": "识别区", "kind": "identification",
+         "zonesCoordinates": [[-0.225, -0.225], [0.225, -0.225], [0.225, 0.225], [-0.225, -0.225]]},
+        {"name": "预警区", "kind": "early_warning",
+         "zonesCoordinates": [[-0.405, -0.405], [0.405, -0.405], [0.405, 0.405], [-0.405, 0.405]]},
+        # 领海带（内部 km：y ∈ [-30,-24]、x ∈ [-40,40]）
         {"name": "领海", "kind": "territorial_sea",
-         "baseline": [[-40.0, -30.0], [0.0, -28.0], [40.0, -30.0]], "band_width": 6.0},
+         "zonesCoordinates": [
+             [-40.0 / KX, -30.0 / KY], [40.0 / KX, -30.0 / KY],
+             [40.0 / KX, -24.0 / KY], [-40.0 / KX, -24.0 / KY],
+         ]},
     ],
 }
 
 SCENARIO = Scenario.model_validate(SCENARIO_DICT)
+SCENE = build_scene(SCENARIO)
 
 
 def _track(points: list[tuple[float, float, float, float, float]]) -> list[dict]:
-    """(t, x, y, alt_km, speed_kms) → TrackPoint dict 列表。"""
+    """(t, x_km, y_km, alt_m, speed_ms) → 经纬度 TrackPoint dict 列表。"""
     return [
-        {"t": t, "x": x, "y": y, "alt": alt, "speed": s}
-        for t, x, y, alt, s in points
+        {
+            "t": t,
+            "longitude": round(x / KX, 6),
+            "latitude": round(y / KY, 6),
+            "altitude": alt,
+            "speed": spd,
+        }
+        for t, x, y, alt, spd in points
     ]
 
 
-# T-17：hostile 武装渔船（走私快艇语义），从南 25km 直插指挥中心（≈54km/h）
+# T-17：hostile boat（走私快艇语义），从南 19km 直插指挥中心（16.7m/s ≈ 54km/h）
 T17 = TargetSchema.model_validate({
-    "id": "T-17", "name": "无AIS走私快艇", "type": "armed_fishing",
-    "iff": "hostile", "rcs": 0.5,
+    "uuid": "T-17", "type": "boat", "iff": "hostile", "rcs": 0.5,
     "track": _track([
-        (i * 120.0, 0.0, -19.0 + 2.0 * i, 0.0, 0.0167)
+        (i * 120.0, 0.0, -19.0 + 2.0 * i, 0.0, 16.7)
         for i in range(6)
     ]),
 })
 
-# T-02：unknown 无人机，识别区内徘徊（圆轨迹）→ recon 域
+# T-02：unknown uav，识别区内徘徊（圆轨迹）→ recon 域
 T02 = TargetSchema.model_validate({
-    "id": "T-02", "name": "不明旋翼无人机", "type": "uav",
-    "iff": "unknown", "rcs": 0.3,
+    "uuid": "T-02", "type": "uav", "iff": "unknown", "rcs": 0.3,
     "track": _track([
         (i * 30.0, 14.0 + 0.4 * math.cos(math.radians(i * 60)),
-         8.0 + 0.4 * math.sin(math.radians(i * 60)), 1.2, 0.0056)
+         8.0 + 0.4 * math.sin(math.radians(i * 60)), 1200.0, 5.6)
         for i in range(9)
     ]),
 })
 
-# T-03：friendly 驱逐舰（海警执法艇语义），远离中 → 低威胁 skip
+# T-03：friendly boat（海警执法艇语义），远离中 → 低威胁 skip
 T03 = TargetSchema.model_validate({
-    "id": "T-03", "name": "海警执法艇", "type": "destroyer",
-    "iff": "friendly", "rcs": 5.5,
+    "uuid": "T-03", "type": "boat", "iff": "friendly", "rcs": 5.5,
     "track": _track([
-        (i * 60.0, -10.0 - 1.5 * i, 5.0 + 0.5 * i, 0.0, 0.011)
+        (i * 60.0, -10.0 - 1.5 * i, 5.0 + 0.5 * i, 0.0, 11.0)
         for i in range(5)
     ]),
 })
 
-# T-04：hostile 导弹艇，南向蛇形突进（高速）→ severe 域
+# T-04：hostile boat（导弹快艇语义），远处蛇形向心突进（30m/s、rcs 0.08 隐身档；
+# 末点 ≈21km 在装备 18km 包线外 → 硬拦截有发射窗口）
 T04 = TargetSchema.model_validate({
-    "id": "T-04", "name": "毒鲨级导弹艇", "type": "missile_boat",
-    "iff": "hostile", "rcs": 0.08,
+    "uuid": "T-04", "type": "boat", "iff": "hostile", "rcs": 0.08,
     "track": _track([
-        (i * 40.0, 4.0 * math.sin(i * 1.2), -30.0 + 2.0 * i, 0.0, 0.030)
+        (i * 40.0, 4.0 * math.sin(i * 1.2), -45.0 + 3.0 * i, 0.0, 30.0)
         for i in range(9)
     ]),
 })
 
-# T-05：unknown 商船，沿领海基线平行过境 → normal_transit + 持续监视类
+# T-05：unknown boat（过路商船语义），沿领海基线平行过境 → 持续监视类
 T05 = TargetSchema.model_validate({
-    "id": "T-05", "name": "过路商船", "type": "merchant",
-    "iff": "unknown", "rcs": 20.0,
+    "uuid": "T-05", "type": "boat", "iff": "unknown", "rcs": 20.0,
     "track": _track([
-        (i * 120.0, -35.0 + 2.0 * i, -36.0, 0.0, 0.006)
+        (i * 120.0, -35.0 + 2.0 * i, -36.0, 0.0, 6.0)
         for i in range(6)
     ]),
 })
 
 ALL_TARGETS = [T17, T02, T03, T04, T05]
 
-# 知识库（对齐文档 7.2 结构：units + capabilities 字典 + feature_rules.degrade + intent_policies）
+# T-06：hostile boat 远处直线逼近（专项：末点 31km 在全部装备包线外，
+# 供方案算子硬拦截可行路径断言）
+T06 = TargetSchema.model_validate({
+    "uuid": "T-06", "type": "boat", "iff": "hostile", "rcs": 1.0,
+    "track": _track([
+        (i * 60.0, 0.0, -40.0 + 1.5 * i, 0.0, 30.0)
+        for i in range(7)
+    ]),
+})
+
+# 知识库（文档 7.2 结构：units camel + range m + domain air|sea；
+# capabilities engages 两值 uav/boat）
 KNOWLEDGE = DefenseKnowledge.model_validate({
     "units": [
         {"uid": "UNIT-CG-01", "name": "海警3102执法艇", "kind": "hard",
-         "domain": "surface", "asset": "军港", "capabilities": ["中程拦截", "末端拦截"],
-         "range_km": 18.0, "reaction_s": 40.0, "intercept_speed_mps": 250.0,
+         "domain": "sea", "asset": "指挥中心",
+         "capabilities": ["VHF通告", "航线封堵拦截", "登临检查"],
+         "range": 18000.0, "reaction": 40.0, "interceptSpeed": 250.0,
          "magazine": 4, "simultaneous": 2},
-        {"uid": "UNIT-SAM-01", "name": "红旗-9防空连", "kind": "hard",
+        {"uid": "UNIT-SAM-01", "name": "无人机反制系统", "kind": "hard",
          "domain": "air", "asset": "指挥中心", "capabilities": ["远程拦截"],
-         "range_km": 40.0, "reaction_s": 25.0, "intercept_speed_mps": 900.0,
+         "range": 40000.0, "reaction": 25.0, "interceptSpeed": 900.0,
          "magazine": 6, "simultaneous": 3},
         {"uid": "UNIT-EW-01", "name": "电子干扰分队", "kind": "soft",
-         "domain": "surface", "asset": "指挥中心", "capabilities": ["电子压制"],
-         "range_km": 25.0, "reaction_s": 10.0, "intercept_speed_mps": 0.0,
+         "domain": "sea", "asset": "指挥中心", "capabilities": ["电子压制"],
+         "range": 25000.0, "reaction": 10.0, "interceptSpeed": 0.0,
          "magazine": -1, "simultaneous": 2},
     ],
     "capabilities": {
-        "远程拦截": {"label": "远程防空拦截", "engages": ["fighter", "bomber", "uav", "cruise_missile"],
-                    "pk": 0.85, "soft": False, "layer": 1},
-        "中程拦截": {"label": "中程拦截", "engages": ["armed_fishing", "missile_boat", "destroyer"],
-                    "pk": 0.70, "soft": False, "layer": 2},
-        "末端拦截": {"label": "末端近防", "engages": ["armed_fishing", "missile_boat"],
-                    "pk": 0.60, "soft": False, "layer": 3},
-        "电子压制": {"label": "电子压制", "engages": ["uav", "unknown", "armed_fishing", "missile_boat"],
-                    "pk": 0.35, "soft": True, "layer": 0},
+        "远程拦截": {"label": "远程防空拦截", "engages": ["uav"], "pk": 0.85, "soft": False, "layer": 1},
+        "航线封堵拦截": {"label": "航线封堵拦截", "engages": ["boat"], "pk": 0.70, "soft": False, "layer": 2},
+        "登临检查": {"label": "登临检查", "engages": ["boat"], "pk": 0.90, "soft": False, "layer": 3},
+        "VHF通告": {"label": "VHF通告", "engages": ["boat", "uav"], "pk": 0.30, "soft": True, "layer": 0},
+        "电子压制": {"label": "电子压制", "engages": ["uav", "boat"], "pk": 0.35, "soft": True, "layer": 0},
     },
-    "feature_rules": {
+    "featureRules": {
         "超低空突防": {"label": "超低空突防", "degrade": {"远程拦截": 0.7}},
-        "蛇形机动": {"label": "蛇形机动", "degrade": {"中程拦截": 0.7, "末端拦截": 0.8}},
-        "隐身目标": {"label": "隐身目标", "degrade": {"远程拦截": 0.75, "中程拦截": 0.8}},
+        "蛇形机动": {"label": "蛇形机动", "degrade": {"航线封堵拦截": 0.7}},
+        "隐身目标": {"label": "隐身目标", "degrade": {"远程拦截": 0.75, "航线封堵拦截": 0.8}},
     },
-    "intent_policies": {
+    "intentPolicies": {
         "confrontation": {"intercept": True, "soft": True, "monitor": False,
                           "note": "对抗活动：软硬杀伤分层梯次处置"},
         "approach": {"intercept": True, "soft": True, "monitor": False,
@@ -211,8 +246,8 @@ class TestSchemaValidation:
     def test_track_strict_ascending(self):
         bad = _target_body(T17)
         bad["target"]["track"] = [
-            {"t": 10.0, "x": 0, "y": 0, "alt": 0, "speed": 0.01},
-            {"t": 10.0, "x": 1, "y": 1, "alt": 0, "speed": 0.01},
+            {"t": 10.0, "longitude": 0.0, "latitude": 0.0, "altitude": 0.0, "speed": 10.0},
+            {"t": 10.0, "longitude": 0.001, "latitude": 0.001, "altitude": 0.0, "speed": 10.0},
         ]
         r = _post("assess_intent", bad)
         assert r.status_code == 400
@@ -220,14 +255,39 @@ class TestSchemaValidation:
 
     def test_track_min_two_points(self):
         bad = _target_body(T17)
-        bad["target"]["track"] = [{"t": 0, "x": 0, "y": 0, "alt": 0, "speed": 0.01}]
+        bad["target"]["track"] = [
+            {"t": 0.0, "longitude": 0.0, "latitude": 0.0, "altitude": 0.0, "speed": 10.0}
+        ]
         r = _post("assess_intent", bad)
         assert r.status_code == 400 and r.json()["error"]["code"] == "INVALID_VALUE"
 
-    def test_zone_kind_shape_mismatch(self):
+    def test_invalid_type_enum(self):
+        bad = _target_body(T17)
+        bad["target"]["type"] = "destroyer"  # V1.0 两值外 → 400
+        r = _post("assess_intent", bad)
+        assert r.status_code == 400
+        assert r.json()["error"]["code"] == "INVALID_ENUM"
+
+    def test_longitude_out_of_range(self):
+        bad = _target_body(T17)
+        bad["target"]["track"][0]["longitude"] = 200.0
+        r = _post("assess_intent", bad)
+        assert r.status_code == 400 and r.json()["error"]["code"] == "INVALID_VALUE"
+
+    def test_zone_polygon_min_three_points(self):
         bad = _target_body(T17)
         s = dict(SCENARIO_DICT)
-        s["zones"] = [{"name": "错配", "kind": "alert", "baseline": [[0, 0], [1, 1]], "band_width": 2}]
+        s["zones"] = [{"name": "退化", "kind": "alert",
+                       "zonesCoordinates": [[0, 0], [0.1, 0]]}]
+        bad["scenario"] = s
+        r = _post("assess_intent", bad)
+        assert r.status_code == 400 and r.json()["error"]["code"] == "INVALID_VALUE"
+
+    def test_asset_polygon_min_three_points(self):
+        bad = _target_body(T17)
+        s = dict(SCENARIO_DICT)
+        s["assets"] = [{"name": "指挥中心", "importance": 1.0,
+                        "assetsCoordinates": [[0, 0], [0.1, 0]]}]
         bad["scenario"] = s
         r = _post("assess_intent", bad)
         assert r.status_code == 400 and r.json()["error"]["code"] == "INVALID_VALUE"
@@ -236,30 +296,33 @@ class TestSchemaValidation:
         bad = _target_body(T17)
         s = dict(SCENARIO_DICT)
         s["assets"] = [
-            {"name": "指挥中心", "x": 0, "y": 0, "importance": 1.0, "alert_radius": 12.0},
-            {"name": "指挥中心", "x": 5, "y": 5, "importance": 0.5, "alert_radius": 6.0},
+            {"name": "指挥中心", "importance": 1.0,
+             "assetsCoordinates": [[-0.05, -0.05], [0.05, -0.05], [0.05, 0.05]]},
+            {"name": "指挥中心", "importance": 0.5,
+             "assetsCoordinates": [[0.1, 0.1], [0.2, 0.1], [0.15, 0.2]]},
         ]
         bad["scenario"] = s
         r = _post("assess_intent", bad)
         assert r.status_code == 400 and r.json()["error"]["code"] == "INVALID_VALUE"
 
-    def test_defaults_name_rcs_scenario(self):
-        """name 缺省取 id、rcs 缺省 1.0、scenario.name/border_label/enemy_side 缺省。"""
+    def test_defaults_rcs_and_scenario(self):
+        """rcs 缺省 1.0、scenario.name/enemySide/borderLabel 缺省；响应主键 uuid（name 已删）。"""
         body = {
             "target": {
-                "id": "T99", "type": "merchant", "iff": "unknown",
-                "track": _track([(0, -40.0, -35.0, 0, 0.006), (60, -39.0, -35.0, 0, 0.006)]),
+                "uuid": "T99", "type": "boat", "iff": "unknown",
+                "track": _track([(0, -40.0, -35.0, 0, 6.0), (60, -39.0, -35.0, 0, 6.0)]),
             },
             "scenario": {
-                "center": [0, 0],
-                "assets": [{"name": "指挥中心", "x": 0, "y": 0, "importance": 0.8, "alert_radius": 10.0}],
-                "border": [[0, -30.0], [10, -30.0]],
+                "border": [[-0.3, -0.3], [0.3, -0.3]],
+                "assets": [{"name": "哨所", "importance": 0.8,
+                            "assetsCoordinates": [[-0.05, 0.0], [0.05, 0.0], [0.0, 0.05]]}],
             },
         }
         r = _post("assess_intent", body)
         assert r.status_code == 200
         out = r.json()
-        assert out["name"] == "T99"  # name 缺省取 id
+        assert out["uuid"] == "T99"
+        assert "name" not in out  # name 已删（V1.0）
         assert len(out["intent"]["evidence"]) == 6  # 默认想定下六证据齐全可算
 
     def test_extra_forbidden(self):
@@ -316,32 +379,33 @@ class TestErrorMatrix:
         assert r.status_code == 413
         assert r.json()["error"]["code"] == "PAYLOAD_TOO_LARGE"
 
-    def test_knowledge_missing_400(self):
-        body = {
-            "targets": [t.model_dump() for t in ALL_TARGETS],
-            "scenario": SCENARIO_DICT,
-        }
-        r = _post("generate_defense_plan", body)
-        assert r.status_code == 400
-        assert r.json()["error"]["code"] == "MISSING_FIELD"
-
     def test_knowledge_dir_broken_500(self, tmp_path):
         (tmp_path / "units.json").write_text("not json", encoding="utf-8")
         body = {
             "targets": [T17.model_dump()],
             "scenario": SCENARIO_DICT,
-            "knowledge_dir": str(tmp_path),
+            "knowledgeDir": str(tmp_path),
+        }
+        r = _post("generate_defense_plan", body)
+        assert r.status_code == 500
+        assert r.json()["error"]["code"] == "INTERNAL_ERROR"
+
+    def test_knowledge_dir_missing_500(self, tmp_path):
+        body = {
+            "targets": [T17.model_dump()],
+            "scenario": SCENARIO_DICT,
+            "knowledgeDir": str(tmp_path / "no_such_dir"),
         }
         r = _post("generate_defense_plan", body)
         assert r.status_code == 500
         assert r.json()["error"]["code"] == "INTERNAL_ERROR"
 
     def test_fallback_value_structure_invalid(self):
-        """回灌值结构非法 → 400 INVALID_VALUE。"""
+        """回灌值结构非法 → 400。"""
         body = {
             "target": T17.model_dump(),
             "scenario": SCENARIO_DICT,
-            "intent_result": {"primary_intent": "confrontation"},  # 缺大量必填键
+            "intentResult": {"primaryIntent": "confrontation"},  # 缺大量必填键
         }
         r = _post("evaluate_threat", body)
         assert r.status_code == 400
@@ -349,20 +413,20 @@ class TestErrorMatrix:
 
 
 # ==============================================================================
-# 三、分层精度（一般浮点 ≤4 位 / features_summary 位置距离 ≤2 位）
+# 三、分层精度（一般浮点 ≤4 位 / position 3 位 / 距离类 1 位）
 # ==============================================================================
 
 
 class TestPrecision:
-    def test_features_summary_position_precision(self):
+    def test_features_summary_precision(self):
         r = _post("assess_intent", _target_body(T17))
         assert r.status_code == 200
-        fs = r.json()["features_summary"]
-        for v in fs["position_km"]:
-            assert round(v, 2) == v
-        pa = fs["primary_asset"]
-        for k in ("range_km", "cpa_km"):
-            assert round(pa[k], 2) == pa[k]
+        fs = r.json()["featuresSummary"]
+        for v in fs["position"]:
+            assert round(v, 3) == v  # 经纬度 3 位
+        pa = fs["primaryAsset"]
+        for k in ("range", "cpa"):
+            assert round(pa[k], 1) == pa[k]  # 距离 m 1 位
 
     def test_general_float_precision(self):
         r = _post("assess_intent", _target_body(T17))
@@ -402,27 +466,36 @@ class TestIntent:
         assert len(r.json()["intent"]["conflicts"]) == 5
 
     def test_hostile_boat_attack_intent(self):
-        """v2 基线：hostile armed_fishing 直插 → 对抗/接近域。"""
+        """V1.0 基线：hostile boat 直插 → 对抗/接近/可疑域（E1 两值表）。"""
         r = _post("assess_intent", _target_body(T17))
-        primary = r.json()["intent"]["primary_intent"]
+        primary = r.json()["intent"]["primaryIntent"]
         assert primary in ("confrontation", "approach", "suspicious")
 
     def test_ambiguous_label(self):
-        """ambiguous=true 时 primary_label 恒「意图待定」。"""
+        """ambiguous=true 时 primaryLabel 恒「意图待定」。"""
         for t in ALL_TARGETS:
-            _, feat = fuse_intent(t, SCENARIO)
-            intent, _ = fuse_intent(t, SCENARIO)
+            intent, _ = fuse_intent(t, SCENE)
             if intent.ambiguous:
-                assert intent.primary_label == "意图待定"
+                assert intent.primaryLabel == "意图待定"
             else:
-                assert intent.primary_label != "意图待定"
+                assert intent.primaryLabel != "意图待定"
 
-    def test_far_merchant_normal_transit(self):
-        """v2 基线：远域 unknown merchant 平行过境 → 低攻击性意图。"""
+    def test_far_boat_low_aggression(self):
+        """V1.0 基线：远域 unknown boat 平行过境 → 低攻击性意图或待定。"""
         r = _post("assess_intent", _target_body(T05))
         intent = r.json()["intent"]
         attackish = {"confrontation", "approach", "suspicious"}
-        assert intent["primary_intent"] not in attackish or intent["ambiguous"]
+        assert intent["primaryIntent"] not in attackish or intent["ambiguous"]
+
+    def test_e1_two_value_table(self):
+        """E1 两值表（type × iff）：friendly boat → normal_transit 主导。"""
+        friendly_boat = TargetSchema.model_validate({
+            "uuid": "FB-1", "type": "boat", "iff": "friendly",
+            "track": _track([(0, -5.0, 0.0, 0, 5.0), (60, -4.0, 0.0, 0, 5.0)]),
+        })
+        intent, _ = fuse_intent(friendly_boat, SCENE)
+        top2 = sorted(intent.betp.items(), key=lambda kv: kv[1], reverse=True)[:2]
+        assert "normal_transit" in {k for k, _ in top2}
 
 
 # ==============================================================================
@@ -437,35 +510,56 @@ class TestThreat:
 
     def test_threat_index_in_range_and_levels(self):
         for t in ALL_TARGETS:
-            threat, _, _ = evaluate_threat_core(t, SCENARIO)
-            assert 0.0 <= threat.threat_index <= 1.0
-            assert level_of(threat.threat_index).value == threat.threat_level.value
+            threat, _, _ = evaluate_threat_core(t, SCENE)
+            assert 0.0 <= threat.threatIndex <= 1.0
+            assert level_of(threat.threatIndex).value == threat.threatLevel.value
 
     def test_criteria_chinese_keys(self):
-        threat, _, _ = evaluate_threat_core(T17, SCENARIO)
+        threat, _, _ = evaluate_threat_core(T17, SCENE)
         assert set(threat.criteria.model_dump().keys()) == {"目标能力", "意图威胁", "时空紧迫", "要地价值"}
+
+    def test_c1_two_value_prior(self):
+        """C1 两值基线：uav 0.60 / boat 0.50（rcs 无修正档）。"""
+        from app.operators.threat import _c1_capability
+        base_boat = _c1_capability(T17, {"rcs": 0.5})
+        uav_like = TargetSchema.model_validate({
+            "uuid": "U1", "type": "uav", "iff": "unknown",
+            "track": _track([(0, 0.0, 5.0, 500, 10.0), (30, 0.0, 4.0, 500, 10.0)]),
+        })
+        assert math.isclose(base_boat, 0.50, abs_tol=1e-6)
+        assert math.isclose(_c1_capability(uav_like, {"rcs": 1.0}), 0.60, abs_tol=1e-6)
 
     def test_fuzzy_evaluate_monotonic(self):
         """模糊评判单调性：分数整体越高指数越高。"""
         low = fuzzy_evaluate((0.1, 0.1, 0.1, 0.1))
         high = fuzzy_evaluate((0.9, 0.9, 0.9, 0.9))
-        assert low < 0.32 and high >= 0.75  # v2 基线：低分→low、高分→severe
+        assert low < 0.32 and high >= 0.75
 
     def test_hostile_boat_high_threat(self):
-        """v2 基线：T-17 直插指挥中心 hostile → ≥high。"""
-        threat, _, _ = evaluate_threat_core(T17, SCENARIO)
-        assert threat.threat_index >= 0.55
-        assert threat.primary_asset == "指挥中心"
+        """V1.0 基线：T-17 直插指挥中心 hostile → severe（0.8696），首要要地=指挥中心。"""
+        threat, _, _ = evaluate_threat_core(T17, SCENE)
+        assert threat.threatIndex >= 0.75
+        assert threat.primaryAsset == "指挥中心"
 
-    def test_friendly_destroyer_low(self):
-        """v2 基线：friendly destroyer 远离 → low。"""
-        threat, _, _ = evaluate_threat_core(T03, SCENARIO)
-        assert threat.threat_level.value == "low"
+    def test_friendly_boat_low(self):
+        """V1.0 基线：friendly boat 远离 → low。"""
+        threat, _, _ = evaluate_threat_core(T03, SCENE)
+        assert threat.threatLevel.value == "low"
+
+    def test_stealth_rcs_boost(self):
+        """rcs<0.1 强隐身 → C1 加成（0.50 → 0.65）。"""
+        from app.operators.threat import _c1_capability
+        stealth = _c1_capability(T04, {"rcs": 0.08})
+        assert math.isclose(stealth, 0.65, abs_tol=1e-6)
 
 
 # ==============================================================================
 # 六、态势算子（聚合/主攻方向/告警）
 # ==============================================================================
+
+
+def _row(index: float) -> dict:
+    return {"threat": SimpleNamespace(threatIndex=index)}
 
 
 class TestSituation:
@@ -474,63 +568,67 @@ class TestSituation:
         body.update(kw)
         return _post("assess_situation", body).json()
 
-    def test_global_level_counting_rule(self):
-        """≥0.75 或 ≥0.55×2 → severe（T04 severe + T17 high 构成 severe）。"""
-        out = self._run(ALL_TARGETS)
-        assert out["global_threat_level"] == "severe"
+    def test_global_level_counting_rule_unit(self):
+        """计数规则单元：≥0.75 或 ≥0.55×2 → severe；≥0.55 → high；≥0.32 → moderate。"""
+        assert global_level_of([_row(0.80)])[0] == "severe"
+        assert global_level_of([_row(0.60), _row(0.56)])[0] == "severe"
+        assert global_level_of([_row(0.60)])[0] == "high"
+        assert global_level_of([_row(0.40)])[0] == "moderate"
+        assert global_level_of([_row(0.10), _row(0.20)])[0] == "low"
 
-    def test_single_target_global(self):
+    def test_global_level_integration(self):
+        """V1.0 基线：T-17(0.870)/T-04(0.756) 双 severe → 全局 severe。"""
+        out = self._run(ALL_TARGETS)
+        assert out["globalThreatLevel"] == "severe"
+
+    def test_single_friendly_target_global(self):
         out = self._run([T03])
-        assert out["global_threat_level"] == "low"
+        assert out["globalThreatLevel"] == "low"
 
     def test_main_attack_single_direction(self):
-        """T-17（正南向心）单目标 → 单方向 + 一致性系数。"""
+        """T-17（正南向心）单高危目标 → 单方向 + 一致性系数。"""
         out = self._run([T17])
-        assert "方向一致性" in out["main_attack_text"]
-        assert out["main_attack_bearing"] is not None
+        assert "方向一致性" in out["mainAttackText"]
+        assert out["mainAttackBearing"] is not None
 
     def test_main_attack_none(self):
         out = self._run([T03])
-        assert out["main_attack_text"] == "无显著威胁方向"
-        assert out["main_attack_bearing"] is None
+        assert out["mainAttackText"] == "无显著威胁方向"
+        assert out["mainAttackBearing"] is None
 
     def test_main_attack_multi_direction(self):
-        """南向 T17 + 东北向徘徊 T02（若达 high）→ 离散分簇或单方向。
-        构造必然分簇：T17 与 T04 都在南侧——改用 T17+东北 uav 强制分簇检查
-        文案结构（任一非空场景不出错即可）。"""
+        """南侧 T-17/T-04 + 东北向 T-02 → 离散分簇或单方向（结构非空即可）。"""
         out = self._run([T17, T04, T02])
-        assert isinstance(out["main_attack_text"], str) and out["main_attack_text"]
+        assert isinstance(out["mainAttackText"], str) and out["mainAttackText"]
 
     def test_priority_order_sorted(self):
         out = self._run(ALL_TARGETS)
-        idx = {t: i for i, t in enumerate(out["priority_order"])}
-        sums = {s["tid"]: s["threat"]["threat_index"] for s in out["target_summaries"]}
-        order = out["priority_order"]
+        sums = {s["uuid"]: s["threat"]["threatIndex"] for s in out["targetSummaries"]}
+        order = out["priorityOrder"]
+        assert set(order) == set(sums)
         for a, b in zip(order, order[1:]):
             assert sums[a] >= sums[b]
 
     def test_alert_templates(self):
         out = self._run(ALL_TARGETS)
         joined = "\n".join(out["alerts"])
-        # 分级告警文案模板
+        # 分级告警文案模板（红/橙/黄）
         assert "威胁指数" in joined and "研判意图" in joined
-        # 空域/海域事件（uav 在识别区/告警圈内 → 空域事件）
-        assert "事件：" in joined
-        # 持续监视（T05 沿基线平行）
+        # 海域事件（T-17 hostile boat 入核心禁区）
+        assert "海域事件" in joined
+        # 持续监视（T-05 沿基线平行）
         assert "持续监视" in joined
 
     def test_target_summaries_carry_type_label(self):
         out = self._run(ALL_TARGETS)
-        labels = {s["tid"]: s["type_label"] for s in out["target_summaries"]}
-        assert labels["T-17"] == "武装渔船"
-        assert labels["T-03"] == "驱逐舰"
+        labels = {s["uuid"]: s["typeLabel"] for s in out["targetSummaries"]}
+        assert labels["T-17"] == "船"
+        assert labels["T-02"] == "无人机"
 
-    def test_zone_deepest_on_overlap(self):
-        """重叠取最深：指挥中心附近点同时处 alert+identification+early_warning → 核心禁区。"""
-        feat = extract_features(T17, SCENARIO)
-        # T17 起点距心 25km（识别区）；构造 8km 内的点直查
-        from app.operators.features import zone_label
-        assert zone_label(5.0, 5.0, SCENARIO.zones) == "核心禁区"
+    def test_asset_threats_camel(self):
+        out = self._run(ALL_TARGETS)
+        assert out["assetThreats"]  # 指挥中心 → 非 None 指数
+        assert set(out["assetThreats"]) <= {"指挥中心"}
 
 
 # ==============================================================================
@@ -541,102 +639,136 @@ class TestSituation:
 class TestPlan:
     def _run(self, targets=ALL_TARGETS, **kw):
         return generate_plan(
-            targets, SCENARIO, KNOWLEDGE,
+            targets, SCENE, KNOWLEDGE,
             kw.get("intent_results"), kw.get("threat_results"),
         )
 
     def test_summary_counts_add_up(self):
         out = self._run()
         s = out.summary
-        assert s.n_targets == len(ALL_TARGETS)
-        assert s.n_intercepted + s.n_monitored + s.n_constrained + s.n_skipped == s.n_targets
+        assert s.nTargets == len(ALL_TARGETS)
+        assert s.nIntercepted + s.nMonitored + s.nConstrained + s.nSkipped == s.nTargets
 
     def test_friendly_skipped(self):
         out = self._run()
-        t03 = next(p for p in out.target_plans if p.tid == "T-03")
-        assert not t03.assigned and t03.skip_reason
+        t03 = next(p for p in out.targetPlans if p.uuid == "T-03")
+        assert not t03.assigned and t03.skipReason
 
     def test_soft_kill_intercept_equals_launch(self):
-        """软杀伤瞬时：intercept_t_s == launch_t_s。"""
+        """软杀伤瞬时：intercept == launch。"""
         out = self._run()
-        for p in out.target_plans:
-            if p.soft_kill is not None:
-                assert p.soft_kill.intercept_t_s == p.soft_kill.launch_t_s
-                assert p.soft_kill.launch_t_s >= 0
+        for p in out.targetPlans:
+            if p.softKill is not None:
+                assert p.softKill.intercept == p.softKill.launch
+                assert p.softKill.launch >= 0
 
     def test_launch_after_reaction(self):
         out = self._run()
-        unit_reaction = {u.uid: u.reaction_s for u in KNOWLEDGE.units}
-        for p in out.target_plans:
-            for it in [p.soft_kill, *p.intercept_layers]:
+        unit_reaction = {u.uid: u.reaction for u in KNOWLEDGE.units}
+        for p in out.targetPlans:
+            for it in [p.softKill, *p.interceptLayers]:
                 if it is not None:
-                    assert it.launch_t_s >= unit_reaction[it.unit_uid] - 1e-6
+                    assert it.launch >= unit_reaction[it.unitUid] - 1e-6
+
+    def test_distance_unit_meters(self):
+        """distance 单位 m（V1.0 基线：T-06 layer2 ≈20.4km 处发射 → 20419）。"""
+        out = self._run([T06])
+        p = next(p for p in out.targetPlans if p.uuid == "T-06")
+        hard = [l for l in p.interceptLayers if l.feasible]
+        assert hard, "T-06 远处逼近应存在可行硬拦截"
+        for it in hard:
+            assert 15000.0 < it.distance < 25000.0  # m 量纲（错成 km 会落在 20 一带）
 
     def test_cumulative_pk_formula(self):
         out = self._run()
-        for p in out.target_plans:
+        for p in out.targetPlans:
             pks = []
-            if p.soft_kill is not None:
-                pks.append(p.soft_kill.pk_effective)
-            pks.extend(l.pk_effective for l in p.intercept_layers)
+            if p.softKill is not None:
+                pks.append(p.softKill.pkEffective)
+            pks.extend(l.pkEffective for l in p.interceptLayers)
             if pks:
                 expect = 1.0 - math.prod(1.0 - pk for pk in pks)
-                assert math.isclose(p.cumulative_pk, round(expect, 4), abs_tol=1e-3)
+                assert math.isclose(p.cumulativePk, round(expect, 4), abs_tol=1e-3)
 
     def test_layer_budget_caps(self):
-        """层数预算：威胁 <0.75 → ≤2 层（打击力修正后才可能到 3）。"""
+        """层数预算：威胁 <0.55 → ≤1 层（monitor/skip 除外）。"""
         out = self._run()
-        for p in out.target_plans:
-            assert len(p.intercept_layers) <= 3
-            if p.threat_index < 0.55:
-                assert len(p.intercept_layers) <= 1 or p.monitor_only or not p.assigned
+        for p in out.targetPlans:
+            assert len(p.interceptLayers) <= 3
+            if p.threatIndex < 0.55:
+                assert len(p.interceptLayers) <= 1 or p.monitorOnly or not p.assigned
+
+    def test_actions_structure(self):
+        """actions 结构化（tOffsetS/actor/actorUid/uuid），时刻与分配项一致。"""
+        out = self._run()
+        for p in out.targetPlans:
+            for a in p.actions:
+                assert a.uuid == p.uuid
+                assert a.tOffsetS >= 0 and a.actor and a.actorUid
 
     def test_monitor_targets_in_timeline(self):
-        """monitor_only 目标也进 timeline（t=0 持续监视文案）。"""
-        out = self._run([T02, T03])  # uav 侦察策略 → monitor
-        monitor_tids = {p.tid for p in out.target_plans if p.monitor_only}
-        tl_tids = {e.tid for e in out.timeline}
-        assert monitor_tids <= tl_tids
-        if monitor_tids:
-            e = next(e for e in out.timeline if e.tid in monitor_tids)
-            assert "持续跟踪监视" in e.action and e.t_offset_s == 0
+        """monitorOnly 目标也进 timeline（t=0 持续监视文案）。"""
+        out = self._run([T02, T03])
+        monitor_uuids = {p.uuid for p in out.targetPlans if p.monitorOnly}
+        tl_uuids = {e.uuid for e in out.timeline}
+        assert monitor_uuids <= tl_uuids
+        if monitor_uuids:
+            e = next(e for e in out.timeline if e.uuid in monitor_uuids)
+            assert "持续跟踪监视" in e.action and e.tOffsetS == 0
 
     def test_ammo_ledger(self):
         """弹药逐次扣减：used 计数与剩余量守恒。"""
         out = self._run()
         initial = {u.uid: u.magazine for u in KNOWLEDGE.units}
-        for ru in out.resource_usage:
+        for ru in out.resourceUsage:
             if initial[ru.uid] == -1:
                 assert ru.magazine == -1
             else:
                 assert ru.magazine == initial[ru.uid] - ru.used
 
     def test_snake_degrades_pk(self):
-        """T04 蛇形机动命中 feature_rules → 中程拦截 pk 衰减（0.70×0.7=0.49）。"""
-        out = self._run([T04])
-        p = next(p for p in out.target_plans if p.tid == "T-04")
-        for ly in p.intercept_layers:
-            if ly.capability == "中程拦截":
-                assert ly.pk_effective <= 0.70 * 0.7 + 1e-6
+        """蛇形机动命中 featureRules → 航线封堵拦截 pk 衰减（0.70×0.7=0.49）；
+        隐身（rcs<0.1）另衰减 0.8。集成路径 maneuver 分类近段敏感，故直接锁
+        effective_pk 纯函数数值。"""
+        from app.operators.plan import effective_pk
+        snake_ctx = {"domain": "surface", "altitude_km": 0.0, "maneuver": "snake",
+                     "speed_kmh": 100.0, "rcs": 1.0}
+        assert math.isclose(
+            effective_pk("航线封堵拦截", 0.70, KNOWLEDGE, snake_ctx), 0.49, abs_tol=1e-6
+        )
+        snake_stealth = dict(snake_ctx, rcs=0.08)
+        assert math.isclose(
+            effective_pk("航线封堵拦截", 0.70, KNOWLEDGE, snake_stealth),
+            0.70 * 0.7 * 0.8, abs_tol=1e-6,
+        )
+
+    def test_uav_only_engages_uav_capabilities(self):
+        """uav 目标不会被 boat-only 能力处置（engages 两值收窄）。"""
+        out = self._run([T02])
+        p = next(p for p in out.targetPlans if p.uuid == "T-02")
+        boat_only = {n for n, c in KNOWLEDGE.capabilities.items() if c.engages == ["boat"]}
+        for it in [p.softKill, *p.interceptLayers]:
+            if it is not None:
+                assert it.capability not in boat_only
 
     def test_graph_counts(self):
         out = self._run()
         s = out.summary
         expect_nodes = (
             len(KNOWLEDGE.units) + len(KNOWLEDGE.capabilities)
-            + len(SCENARIO.assets) + len(ALL_TARGETS)
+            + len(SCENE.assets) + len(ALL_TARGETS)
         )
         expect_edges = (
             sum(len(u.capabilities) for u in KNOWLEDGE.units)
             + len(KNOWLEDGE.units)
             + sum(len(c.engages) for c in KNOWLEDGE.capabilities.values())
         )
-        assert s.graph_nodes == expect_nodes and s.graph_edges == expect_edges
+        assert s.graphNodes == expect_nodes and s.graphEdges == expect_edges
 
     def test_plan_text_sections(self):
         out = self._run()
         for sec in ("一、态势综述", "二、逐目标处置策略", "三、统一步调时间轴", "四、资源占用审计"):
-            assert sec in out.plan_text
+            assert sec in out.planText
 
     def test_knowledge_dir_load(self, tmp_path):
         import json
@@ -648,8 +780,8 @@ class TestPlan:
             json.dumps(
                 {
                     "capabilities": {k: v.model_dump() for k, v in KNOWLEDGE.capabilities.items()},
-                    "feature_rules": {k: v.model_dump() for k, v in KNOWLEDGE.feature_rules.items()},
-                    "intent_policies": {k: v.model_dump() for k, v in KNOWLEDGE.intent_policies.items()},
+                    "featureRules": {k: v.model_dump() for k, v in KNOWLEDGE.featureRules.items()},
+                    "intentPolicies": {k: v.model_dump() for k, v in KNOWLEDGE.intentPolicies.items()},
                 },
                 ensure_ascii=False,
             ),
@@ -658,60 +790,85 @@ class TestPlan:
         body = {
             "targets": [T17.model_dump()],
             "scenario": SCENARIO_DICT,
-            "knowledge_dir": str(tmp_path),
+            "knowledgeDir": str(tmp_path),
         }
         r = _post("generate_defense_plan", body)
         assert r.status_code == 200
-        assert r.json()["summary"]["n_targets"] == 1
+        assert r.json()["summary"]["nTargets"] == 1
+
+    def test_builtin_knowledge_fallback(self):
+        """knowledge/knowledgeDir 均缺 → 加载内置 operator/data/knowledge/（V1.0 三级兜底）。"""
+        body = {
+            "targets": [T17.model_dump()],
+            "scenario": SCENARIO_DICT,
+        }
+        r = _post("generate_defense_plan", body)
+        assert r.status_code == 200
+        s = r.json()["summary"]
+        assert s["nTargets"] == 1
+        assert s["nIntercepted"] + s["nMonitored"] + s["nConstrained"] + s["nSkipped"] == 1
+        assert r.json()["planText"]
+
+    def test_knowledge_direct_overrides_builtin(self):
+        """直传 knowledge 优先于内置库（数值取直传装备）。"""
+        body = {
+            "targets": [T17.model_dump()],
+            "scenario": SCENARIO_DICT,
+            "knowledge": KNOWLEDGE.model_dump(),
+        }
+        r = _post("generate_defense_plan", body)
+        assert r.status_code == 200
+        used_uids = {ru["uid"] for ru in r.json()["resourceUsage"]}
+        assert used_uids <= {u.uid for u in KNOWLEDGE.units}
 
 
 # ==============================================================================
-# 八、链式回灌一致性（回灌 vs 全内部计算结论全等）
+# 八、链式回灌一致性（回灌 vs 全内部计算结论全等；键=uuid）
 # ==============================================================================
 
 
 class TestChaining:
     def test_threat_intent_backfill_consistent(self):
-        a = evaluate_threat_core(T17, SCENARIO)  # 全内部
-        intent, _ = fuse_intent(T17, SCENARIO)
-        b = evaluate_threat_core(T17, SCENARIO, intent_result=intent)  # 回灌
+        a = evaluate_threat_core(T17, SCENE)  # 全内部
+        intent, _ = fuse_intent(T17, SCENE)
+        b = evaluate_threat_core(T17, SCENE, intent_result=intent)  # 回灌
         assert a[0].model_dump() == b[0].model_dump()
 
     def test_situation_backfill_consistent(self):
-        rows_a, intents, threats = assess_all(ALL_TARGETS, SCENARIO, None, None)
-        rows_b, _, _ = assess_all(ALL_TARGETS, SCENARIO, intents, threats)
+        rows_a, intents, threats = assess_all(ALL_TARGETS, SCENE, None, None)
+        rows_b, _, _ = assess_all(ALL_TARGETS, SCENE, intents, threats)
         for ra, rb in zip(rows_a, rows_b):
             assert ra["threat"].model_dump() == rb["threat"].model_dump()
             assert ra["intent"].model_dump() == rb["intent"].model_dump()
 
     def test_http_backfill_consistent(self):
-        """HTTP 层：situation 回灌与全内部结论一致。"""
+        """HTTP 层：situation 回灌（intentResults/threatResults 键=uuid）与全内部结论一致。"""
         full = _post("assess_situation", {
             "targets": [t.model_dump() for t in ALL_TARGETS],
             "scenario": SCENARIO_DICT,
         }).json()
-        summaries = {s["tid"]: (s["intent"], s["threat"]) for s in full["target_summaries"]}
+        summaries = {s["uuid"]: (s["intent"], s["threat"]) for s in full["targetSummaries"]}
         backfilled = _post("assess_situation", {
             "targets": [t.model_dump() for t in ALL_TARGETS],
             "scenario": SCENARIO_DICT,
-            "intent_results": {k: v[0] for k, v in summaries.items()},
-            "threat_results": {k: v[1] for k, v in summaries.items()},
+            "intentResults": {k: v[0] for k, v in summaries.items()},
+            "threatResults": {k: v[1] for k, v in summaries.items()},
         }).json()
-        assert full["global_threat_level"] == backfilled["global_threat_level"]
-        assert full["priority_order"] == backfilled["priority_order"]
-        assert full["asset_threats"] == backfilled["asset_threats"]
+        assert full["globalThreatLevel"] == backfilled["globalThreatLevel"]
+        assert full["priorityOrder"] == backfilled["priorityOrder"]
+        assert full["assetThreats"] == backfilled["assetThreats"]
 
     def test_plan_backfill_consistent(self):
-        _, intents, threats = assess_all(ALL_TARGETS, SCENARIO, None, None)
-        a = generate_plan(ALL_TARGETS, SCENARIO, KNOWLEDGE, None, None)
-        b = generate_plan(ALL_TARGETS, SCENARIO, KNOWLEDGE, intents, threats)
+        _, intents, threats = assess_all(ALL_TARGETS, SCENE, None, None)
+        a = generate_plan(ALL_TARGETS, SCENE, KNOWLEDGE, None, None)
+        b = generate_plan(ALL_TARGETS, SCENE, KNOWLEDGE, intents, threats)
         assert a.summary.model_dump() == b.summary.model_dump()
-        for pa, pb in zip(a.target_plans, b.target_plans):
+        for pa, pb in zip(a.targetPlans, b.targetPlans):
             assert pa.model_dump() == pb.model_dump()
 
 
 # ==============================================================================
-# 九、几何与方位（CPA/TCPA/十六方位）
+# 九、几何与投影（经纬度往返 / 多边形 ray-casting / CPA·TCPA / 十六方位）
 # ==============================================================================
 
 
@@ -721,17 +878,58 @@ class TestGeometry:
         assert bearing_text(143.0) == "东南(143°)"
         assert bearing_text(0.0) == "北(0°)"
 
+    def test_projection_roundtrip(self):
+        """经纬度 → km 投影 → 反投影 ≈ 原经纬度（equirectangular 可逆）。"""
+        track_km = project_track(T17, SCENE)
+        for p, raw in zip(track_km, T17.track):
+            lon, lat = to_lonlat(SCENE, p.x, p.y)
+            assert abs(lon - raw.longitude) < 1e-4
+            assert abs(lat - raw.latitude) < 1e-4
+            assert math.isclose(p.alt * 1000.0, raw.altitude, abs_tol=1e-6)
+            assert math.isclose(p.speed * 1000.0, raw.speed, abs_tol=1e-6)
+
+    def test_origin_is_assets_centroid(self):
+        """投影原点 = assets 顶点质心（指挥中心对称多边形 → 质心 (0,0)）。"""
+        assert abs(SCENE.lon0) < 1e-9 and abs(SCENE.lat0) < 1e-9
+        assert math.isclose(SCENE.assets[0].x, 0.0, abs_tol=1e-6)
+        assert math.isclose(SCENE.assets[0].y, 0.0, abs_tol=1e-6)
+
+    def test_point_in_poly_square(self):
+        square = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]
+        assert point_in_poly(5.0, 5.0, square)
+        assert point_in_poly(0.5, 9.5, square)
+        assert not point_in_poly(10.5, 5.0, square)
+        assert not point_in_poly(-0.1, -0.1, square)
+
+    def test_zone_deepest_on_overlap(self):
+        """重叠取最深：核心禁区与识别区重叠区 → 核心禁区（alert 深度 3）。"""
+        assert zone_label(1.0, 1.0, SCENE.zones) == "核心禁区"
+        # 领海与预警区重叠（y ∈ [-30,-24] 且 |x|<40）→ 领海（深度 3 > 预警区 1）
+        assert zone_label(5.0, -27.0, SCENE.zones) == "领海"
+
+    def test_far_zone_label(self):
+        assert zone_label(0.0, 60.0, SCENE.zones) == "远域（预警区外）"
+
     def test_features_bearing_from_center(self):
         r = _post("assess_intent", _target_body(T17))
-        fs = r.json()["features_summary"]
-        assert fs["bearing_from_center"].startswith("南")
+        fs = r.json()["featuresSummary"]
+        assert fs["bearingFromCenter"].startswith("南")
+
+    def test_features_summary_si_units(self):
+        """出口单位 m / m/s：T-02 高度 1200m、速度 ≈5.6m/s。"""
+        r = _post("assess_intent", _target_body(T02))
+        fs = r.json()["featuresSummary"]
+        assert math.isclose(fs["altitude"], 1200.0, rel_tol=1e-3)
+        assert math.isclose(fs["speed"], 5.6, rel_tol=1e-2)
+        assert -180.0 <= fs["position"][0] <= 180.0
+        assert -90.0 <= fs["position"][1] <= 90.0
 
     def test_tcpa_closing_semantics(self):
-        """逼近目标 tcpa>0、closing=True；远离目标 tcpa≤0、closing=False。"""
-        feat_in = extract_features(T17, SCENARIO)
+        """逼近目标 tcpa>0、closing=True；远离目标 closing=False。"""
+        feat_in = extract_features(T17, SCENE)
         assert feat_in["primary_asset"]["closing"] is True
         assert feat_in["primary_asset"]["tcpa_s"] > 0
-        feat_out = extract_features(T03, SCENARIO)
+        feat_out = extract_features(T03, SCENE)
         assert feat_out["primary_asset"]["closing"] is False
 
     def test_solve_entry_time(self):
@@ -745,12 +943,12 @@ class TestGeometry:
 
     def test_maneuver_enum_values(self):
         from app.schemas import ManeuverEnum
-        feat = extract_features(T17, SCENARIO)
+        feat = extract_features(T17, SCENE)
         assert feat["maneuver"] in ManeuverEnum
         assert feat["maneuver_label"]  # 分域中文标签非空
 
     def test_border_parallel_detection(self):
-        """T05 沿基线平行 → border_parallel=True。"""
-        feat = extract_features(T05, SCENARIO)
+        """T-05 沿基线平行 → border_parallel=True、borderDistMean 可得。"""
+        feat = extract_features(T05, SCENE)
         assert feat["border_parallel"] is True
         assert feat["border_dist_mean_km"] is not None

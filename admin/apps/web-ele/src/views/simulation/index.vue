@@ -49,13 +49,18 @@ const reportDialogOpen = ref(false);
 /** 简报评审提交中 */
 const reviewSubmitting = ref(false);
 
-/** 评审对象（实际下发方案）：内存 coaBySid 按 currentReport 的 sid 取
- * override ?? structured；miss（刷新页面）时 ReportDialog 内部 GET 兜底 */
+/** 评审对象（实际下发方案）：内存最新方案帧五键；miss（刷新页面）时
+ * ReportDialog 内部按 sid GET 兜底回读（override ?? structured） */
 const reportPlan = computed(() => {
-  const sid = feed.currentReport.value?.situation_id;
-  if (!sid) return null;
-  const frame = feed.coaBySid[sid];
-  return frame?.override ?? frame?.structured ?? null;
+  const frame = feed.currentCoa.value;
+  if (!frame || frame.error) return null;
+  return {
+    planText: frame.planText,
+    resourceUsage: frame.resourceUsage,
+    summary: frame.summary,
+    targetPlans: frame.targetPlans,
+    timeline: frame.timeline,
+  };
 });
 
 watch(feed.coaArrivedSid, (sid) => {
@@ -64,10 +69,10 @@ watch(feed.coaArrivedSid, (sid) => {
   feed.coaArrivedSid.value = null; // 消费即清，防同帧重复触发
 });
 
-watch(feed.reportArrivedSid, (sid) => {
-  if (!sid) return;
+watch(feed.reportArrivedTaskId, (tid) => {
+  if (!tid) return;
   reportDialogOpen.value = true;
-  feed.reportArrivedSid.value = null; // 消费即清，防同帧重复触发
+  feed.reportArrivedTaskId.value = null; // 消费即清，防同帧重复触发
 });
 
 function formatStart(ts: null | number): string {
@@ -107,7 +112,7 @@ async function onSubmitCoa(payload: SimulationApi.CoaRequestParams) {
 }
 
 /** 方案编辑「任务生成」：回写修改后方案（override 同行覆盖）；成功关框 */
-async function onSubmitCoaOverride(override: SimulationApi.CoaStructuredPlan) {
+async function onSubmitCoaOverride(override: SimulationApi.CoaPlanPayload) {
   if (!feed.currentCoa.value) return;
   overrideSubmitting.value = true;
   try {
@@ -120,17 +125,19 @@ async function onSubmitCoaOverride(override: SimulationApi.CoaStructuredPlan) {
   }
 }
 
-/** 方案编辑「下发任务」：本期无人协同平台任务接口不实现——若有未保存
- * 修改先 PUT override 定稿（复用回写链），成功即提示已下发 */
+/** 方案编辑「下发任务」（6.4 任务推送）：若有未保存修改先 PUT override
+ * 定稿（复用回写链）→ 本地取号 taskId（1~9999 循环）→ POST /agent/task
+ * （backend 按 taskId upsert 落库并回显）→ 提示回显 taskId */
 async function onDispatchCoa(
-  plan: SimulationApi.CoaStructuredPlan,
+  plan: SimulationApi.CoaPlanPayload,
   dirty: boolean,
 ) {
   if (!feed.currentCoa.value) return;
   dispatchSubmitting.value = true;
   try {
     if (dirty) await feed.submitCoaOverride(plan);
-    ElMessage.success('结构化处置指令已下发');
+    const taskId = await feed.pushTask();
+    ElMessage.success(`任务已下发（taskId ${taskId ?? '--'}）`);
     coaDispatched.value = true;
     setTimeout(() => {
       coaDispatched.value = false;
@@ -142,12 +149,10 @@ async function onDispatchCoa(
   }
 }
 
-/** footer「任务终结」：以当前显示卡 sid 通知任务执行完成（简报帧回流自动弹框） */
+/** footer「任务终结」：以最近下发 taskId 通知任务执行完成（简报帧回流自动弹框） */
 async function onCompleteTaskFromPanel() {
-  const card = feed.displayCard.value;
-  if (!card) return;
   try {
-    await feed.completeTask(card.situation_id);
+    await feed.completeTask();
   } catch {
     // 全局响应拦截器弹错（预校验失败 400/404 等）；生成态已复位可重试
   }
@@ -155,7 +160,7 @@ async function onCompleteTaskFromPanel() {
 
 /** 简报模态框「提交评审」：逐目标合理性 + 调整意见回传（落 expert_review 列）；成功关框 */
 async function onSubmitReview(params: SimulationApi.ReportReviewParams) {
-  const sid = feed.currentReport.value?.situation_id;
+  const sid = feed.lastCoaSid.value;
   if (!sid) return;
   reviewSubmitting.value = true;
   try {
@@ -172,7 +177,7 @@ async function onSubmitReview(params: SimulationApi.ReportReviewParams) {
 <template>
   <div
     class="sim-root"
-    :class="feed.activeCard.value?.priority?.toLowerCase() || ''"
+    :class="`threat-${feed.activeCard.value?.synthesis?.globalThreatLevel ?? ''}`"
   >
     <!-- 顶部控制条 -->
     <div class="ctrl">
@@ -235,9 +240,9 @@ async function onSubmitReview(params: SimulationApi.ReportReviewParams) {
         <ElSplitterPanel min="120px" size="50%">
           <SituationPanel
             :card="feed.displayCard.value"
-            :coa-state="feed.coaStateFor(feed.displayCard.value?.situation_id)"
+            :coa-state="feed.coaStateFor(feed.displayCard.value?.situationId)"
             :locked="feed.locked.value"
-            :report-state="feed.reportStateFor(feed.displayCard.value?.situation_id)"
+            :report-state="feed.reportState.value"
             @lock-toggle="feed.lockToggle"
             @request-coa="onRequestCoaFromPanel"
             @complete-task="onCompleteTaskFromPanel"
@@ -275,6 +280,7 @@ async function onSubmitReview(params: SimulationApi.ReportReviewParams) {
       v-model:open="reportDialogOpen"
       :plan="reportPlan"
       :report="feed.currentReport.value"
+      :sid="feed.lastCoaSid.value"
       :submitting="reviewSubmitting"
       @submit="onSubmitReview"
     />
@@ -393,17 +399,18 @@ async function onSubmitReview(params: SimulationApi.ReportReviewParams) {
   font-family: 'Consolas', monospace;
 }
 
-/* P0/P1 整页背景告警闪烁（0.83Hz 低于光敏安全阈值；只动 background-color
-   与 inset 阴影——无重排，子面板不透明背景不受影响） */
-.sim-root.p0 {
-  animation: page-flash-p0 1.2s ease-in-out infinite;
+/* severe/high 整页背景告警闪烁（0.83Hz 低于光敏安全阈值；只动
+   background-color 与 inset 阴影——无重排，子面板不透明背景不受影响；
+   priority P0/P1 三档已随 V1.0 契约退役，等级语义改 globalThreatLevel） */
+.sim-root.threat-severe {
+  animation: page-flash-severe 1.2s ease-in-out infinite;
 }
 
-.sim-root.p1 {
-  animation: page-flash-p1 1.2s ease-in-out infinite;
+.sim-root.threat-high {
+  animation: page-flash-high 1.2s ease-in-out infinite;
 }
 
-@keyframes page-flash-p0 {
+@keyframes page-flash-severe {
   0%,
   100% {
     background-color: var(--el-bg-color-page);
@@ -421,7 +428,7 @@ async function onSubmitReview(params: SimulationApi.ReportReviewParams) {
   }
 }
 
-@keyframes page-flash-p1 {
+@keyframes page-flash-high {
   0%,
   100% {
     background-color: var(--el-bg-color-page);
@@ -441,7 +448,7 @@ async function onSubmitReview(params: SimulationApi.ReportReviewParams) {
 
 /* 无障碍降级：系统「减少动态效果」时停止脉动，保留静态着色级别提示 */
 @media (prefers-reduced-motion: reduce) {
-  .sim-root.p0 {
+  .sim-root.threat-severe {
     animation: none;
     background-color: color-mix(
       in srgb,
@@ -450,7 +457,7 @@ async function onSubmitReview(params: SimulationApi.ReportReviewParams) {
     );
   }
 
-  .sim-root.p1 {
+  .sim-root.threat-high {
     animation: none;
     background-color: color-mix(
       in srgb,

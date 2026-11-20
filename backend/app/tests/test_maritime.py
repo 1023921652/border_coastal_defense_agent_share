@@ -1,20 +1,19 @@
-"""maritime 子图测试：classify_priority 确定性定级（global_threat_level 映射）/
-StateGraph Send 并行 / barrier / 单目标降级 / 每轮必推 + AI 文案透传与降级路径。
+"""maritime 子图测试：StateGraph Send 并行 / barrier / 单目标降级 /
+每轮必推 + AI 文案透传与降级路径 + 图 checkpointer。
 
 纯内存单测（算子/publish/LLM 全 mock，不触 MySQL/Redis）——
 pytestmark no_db_reset 跳过 conftest 每测试全表 TRUNCATE。
+契约对齐接口文档 V1.0（camel 键 / situationId 1~9999 / priority
+已全链退役——全局等级由 globalThreatLevel 确定性承载）。
 """
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 
 import pytest
 
-from app.agent.subagent.maritime.classify import (
-    TargetSnapshot,
-    classify_priority,
-)
 from app.agent.subagent.maritime.state import merge_dicts
 from app.c2 import client as c2_mod
 from app.agent.tool._shared.exceptions import OperatorError
@@ -23,27 +22,26 @@ pytestmark = pytest.mark.no_db_reset
 
 
 @pytest.fixture(autouse=True)
-def _isolate_maritime_round_state():
+def _isolate_maritime_round_state(monkeypatch):
     """隔离图实例缓存（模块级单例）：残留会复用旧 saver，
-    checkpointer 用例 monkeypatch settings 后也须重建。"""
+    checkpointer 用例 monkeypatch settings 后也须重建。
+    同时隔离威胁跃变自动推方案：模块级状态归零 + no-op 打桩——
+    auto-coa 的正向用例在 test_coa_agent.py，此处防 fire-and-forget
+    触真 coa service（延迟 import 不在打桩面内）。"""
     from app.agent.subagent.maritime import graph as graph_mod
 
     graph_mod.reset_maritime_graph()
+    graph_mod._last_global_level = None
+    graph_mod._last_auto_coa_ts = 0.0
+
+    async def _noop_auto_coa(matrix, synthesis):
+        return None
+
+    monkeypatch.setattr(graph_mod, "_maybe_auto_coa", _noop_auto_coa)
     yield
     graph_mod.reset_maritime_graph()
-
-
-def _snap(
-    tid="T-1", iff="unknown", intent_label="正常过境", confidence=0.9,
-    index=0.3, level="low", zone="公海/无管制区", maneuver="常规巡航",
-    tcpa=600.0, status="ok",
-) -> dict:
-    """matrix 元素（TargetSnapshot.vars 形状 dict，对齐 assembly.build_matrix 输出）。"""
-    return vars(TargetSnapshot(
-        target_id=tid, iff=iff, intent_label=intent_label, confidence=confidence,
-        threat_index=index, threat_level=level,
-        zone=zone, maneuver=maneuver, tcpa=tcpa, status=status,
-    ))
+    graph_mod._last_global_level = None
+    graph_mod._last_auto_coa_ts = 0.0
 
 
 # ============ merge_dicts reducer ============
@@ -55,49 +53,16 @@ def test_merge_dicts_parallel_writes():
     assert merge_dicts({"a": 1}, None) == {"a": 1}
 
 
-# ============ classify_priority：global_threat_level 确定性定级 ============
-
-
-class TestClassifyPriority:
-    def test_severe_p0(self):
-        assert classify_priority("severe") == "P0"
-
-    def test_high_p1(self):
-        assert classify_priority("high") == "P1"
-
-    def test_moderate_p2(self):
-        assert classify_priority("moderate") == "P2"
-
-    def test_low_p2(self):
-        assert classify_priority("low") == "P2"
-
-    def test_unknown_value_p2(self):
-        """未知值（含 v2 前旧枚举 important/normal）→ P2（宁可不升级）。"""
-        assert classify_priority("critical") == "P2"
-        assert classify_priority("important") == "P2"
-        assert classify_priority("normal") == "P2"
-
-    def test_missing_none_p2(self):
-        """缺失（None/空串）→ P2。"""
-        assert classify_priority(None) == "P2"
-        assert classify_priority("") == "P2"
-
-    def test_case_and_whitespace_normalized(self):
-        """大小写/空白归一（operator 契约外漂移容错）。"""
-        assert classify_priority(" Severe ") == "P0"
-        assert classify_priority("HIGH") == "P1"
-
-
 # ============ StateGraph：Send 并行 / barrier / 降级 / 每轮必推 ============
 
 
-def _inc(tid: str, ts: int, x: float = 1.0, iff: str = "unknown"):
+def _inc(tid: str, ts: int, lon: float = 121.63, iff: str = "unknown"):
     from app.agent.tracks.schemas import UpstreamTargetIncrement
     return UpstreamTargetIncrement(
-        target_id=tid, timestamp=ts, name="不明导弹快艇", type="missile_boat",
-        iff=iff, rcs=0.4,
-        position={"x": x, "y": 2.0, "lon": 121.63, "lat": 31.21, "alt": 0.0},
-        motion={"speed": 20.0, "heading": 300.0}, domain="vessel",
+        uuid=tid, t=ts, type="boat", iff=iff, rcs=0.4,
+        longitude=lon, latitude=31.21,
+        altitude=0.0, speed=20.0,
+        domain="surface",
     )
 
 
@@ -110,8 +75,11 @@ class TestMaritimeGraph:
         pts = []
         for i in range(n):
             iff = "hostile" if i == 0 else "unknown"
-            # 每目标 2 点（<2 点会被 prepare 跳过）
-            pts += [_inc(f"T-{i}", now - 1, x=1.0 + i, iff=iff), _inc(f"T-{i}", now, x=1.1 + i, iff=iff)]
+            # 每目标 2 点（<2 点会被 prepare 跳过），第二点经度微移便于快照断言
+            pts += [
+                _inc(f"T-{i}", now - 1, lon=121.63 + 0.01 * i, iff=iff),
+                _inc(f"T-{i}", now, lon=121.631 + 0.01 * i, iff=iff),
+            ]
         await track_registry.append_batch(pts)
         return track_registry
 
@@ -119,10 +87,9 @@ class TestMaritimeGraph:
                                 agent_result=None):
         """mock 算子 + 海防智能体 + 回写 + publish；返回观测记录。
 
-        agent_result=None 模拟智能体降级（ai_assess=None，无 AI 文案）。
-        fake_af_situation 返回 global_threat_level=severe → 定级恒 P0
-        （确定性映射，与智能体成败无关）；T-0（hostile）威胁指数 0.82，
-        其余目标 0.40 常态。
+        agent_result=None 模拟智能体降级（aiAssess=None，无 AI 文案）。
+        fake_af_situation 返回 globalThreatLevel=severe（全局等级由算子
+        确定性承载）；T-0（hostile）威胁指数 0.82，其余目标 0.40 常态。
         """
         from app.agent.subagent.maritime import assembly as asm_mod
         from app.agent.subagent.maritime import graph as graph_mod
@@ -130,20 +97,22 @@ class TestMaritimeGraph:
         obs = {"concurrent": 0, "peak": 0, "threat_intents": [],
                "agent_calls": 0, "writebacks": []}
 
-        # fake 响应体对齐 2026-11 规范 v2 契约：features_summary 带
-        # primary_asset 嵌套（cpa_km/tcpa_s）+ maneuver_label；意图 8 类枚举
+        # fake 响应体对齐接口文档 V1.0 契约（camel）：featuresSummary 带
+        # primaryAsset 嵌套（cpa/tcpa m/s）+ maneuverLabel
         _FEAT = {
-            "position_km": [1.0, 2.0], "speed_kmh": 72.0, "heading_deg": 300.0,
-            "zone": "识别区", "maneuver": "straight", "maneuver_label": "直线突防",
-            "primary_asset": {"name": "指挥中心", "range_km": 5.0,
-                              "cpa_km": 2.0, "tcpa_s": 600.0, "closing": True},
-            "domain": "surface",
+            "domain": "surface", "position": [121.63, 31.21],
+            "altitude": 0.0, "speed": 20.0, "headingDeg": 300.0,
+            "maneuver": "straight", "maneuverLabel": "直线突防",
+            "primaryAsset": {"name": "指挥中心", "range": 5000.0,
+                             "cpa": 2000.0, "tcpa": 600.0, "closing": True},
+            "zone": "识别区", "borderParallel": False,
+            "borderDistMean": 4000.0, "bearingFromCenter": 90.0,
         }
-        _INTENT = {"primary_intent": "confrontation", "primary_label": "对抗活动",
+        _INTENT = {"primaryIntent": "confrontation", "primaryLabel": "对抗活动",
                    "confidence": 0.9, "ambiguous": False}
 
         async def fake_af_intent(schema, scenario):
-            tid = schema["id"]
+            tid = schema["uuid"]
             obs["concurrent"] += 1
             obs["peak"] = max(obs["peak"], obs["concurrent"])
             await asyncio.sleep(delay)
@@ -151,56 +120,52 @@ class TestMaritimeGraph:
             if tid in fail_targets:
                 raise OperatorError(f"{tid} 算子不可达")
             return {
-                "tid": tid,
+                "uuid": tid,
                 "intent": dict(_INTENT),
-                "features_summary": dict(_FEAT),
+                "featuresSummary": dict(_FEAT),
             }
 
         async def fake_af_threat(schema, scenario, intent_result=None):
-            tid = schema["id"]
+            tid = schema["uuid"]
             obs["concurrent"] += 1
             obs["peak"] = max(obs["peak"], obs["concurrent"])
             await asyncio.sleep(delay)
             obs["concurrent"] -= 1
-            # barrier 断言：threat 恰好 N 次且拿到完整意图（join 收敛语义）
-            obs["threat_intents"].append((tid, (intent_result or {}).get("primary_label")))
+            # barrier 断言：threat 恰好 N 次且拿到完整意图（join 收敛语义；
+            # graph 回灌的是 intent 子 dict）
+            obs["threat_intents"].append((tid, (intent_result or {}).get("primaryLabel")))
             if tid in fail_targets:
                 raise OperatorError(f"{tid} 算子不可达")
             index = 0.82 if tid == "T-0" else 0.40
             level = "severe" if tid == "T-0" else "moderate"
             return {
-                "tid": tid,
-                "name": "不明导弹快艇",
-                "threat": {"threat_index": index, "threat_level": level,
-                           "level_label": "严重" if tid == "T-0" else "一般",
-                           "primary_asset": "指挥中心"},
+                "uuid": tid,
+                "threat": {"threatIndex": index, "threatLevel": level,
+                           "levelLabel": "严重" if tid == "T-0" else "一般",
+                           "primaryAsset": "指挥中心"},
                 "intent": dict(_INTENT),
-                "features_summary": dict(_FEAT),
+                "featuresSummary": dict(_FEAT),
             }
 
         async def fake_af_situation(schemas, scenario, intents=None, threats=None):
-            order = sorted(
-                schemas, key=lambda s: -((threats or {}).get(s["id"], {}).get("threat_index", 0.0)
-                                         if isinstance((threats or {}).get(s["id"]), dict) else 0.0)
-            )
-            # threats 映射值是 ThreatResult 整包（含 threat 子 dict）
+            # threats 映射值是 threat 子 dict（assemble_node 预提取）
             def _idx(s):
-                r = (threats or {}).get(s["id"]) or {}
-                return (r.get("threat") or {}).get("threat_index", 0.0)
+                r = (threats or {}).get(s["uuid"]) or {}
+                return r.get("threatIndex", 0.0)
 
             order = sorted(schemas, key=lambda s: -_idx(s))
             return {
-                "global_threat_level": "severe", "global_level_label": "严重",
-                "main_attack_text": "东侧不明快艇高速抵近", "main_attack_bearing": 90.0,
-                "asset_threats": {"指挥中心": 0.82},
-                "priority_order": [s["id"] for s in order],
+                "globalThreatLevel": "severe", "globalLevelLabel": "严重",
+                "mainAttackText": "东侧不明快艇高速抵近", "mainAttackBearing": 90.0,
+                "assetThreats": {"指挥中心": 0.82},
+                "priorityOrder": [s["uuid"] for s in order],
                 "alerts": ["【红】T-0 敌性目标抵近指挥中心"],
-                "target_summaries": [
-                    {"tid": s["id"], "name": "不明导弹快艇", "type": "missile_boat",
-                     "type_label": "导弹艇", "iff": "hostile" if s["id"] == "T-0" else "unknown",
-                     "features_summary": {"position_km": [1.0, 2.0], "speed_kmh": 72.0,
-                                          "heading_deg": 300.0},
-                     "alerts": [f"【红】{s['id']} 越入核心禁区"]}
+                "targetSummaries": [
+                    {"uuid": s["uuid"], "type": "boat", "typeLabel": "船",
+                     "iff": "hostile" if s["uuid"] == "T-0" else "unknown",
+                     "featuresSummary": {"position": [121.63, 31.21], "speed": 20.0,
+                                          "headingDeg": 300.0},
+                     "alerts": [f"【红】{s['uuid']} 越入核心禁区"]}
                     for s in schemas
                 ],
             }
@@ -215,9 +180,9 @@ class TestMaritimeGraph:
 
         published = []
         saved_cards = []
-        sid_counter = iter(str(i) for i in range(1, 1000))
+        sid_counter = iter(str(i) for i in range(1, 10000))
 
-        async def fake_push_card(card):
+        async def fake_push_situation(card):
             published.append(card)
             return True
 
@@ -233,7 +198,7 @@ class TestMaritimeGraph:
         monkeypatch.setattr(graph_mod, "af_assess_situation", fake_af_situation)
         monkeypatch.setattr(graph_mod, "ainvoke_maritime_agent", fake_ainvoke_maritime_agent)
         monkeypatch.setattr(graph_mod, "writeback_to_supervisor", fake_writeback)
-        monkeypatch.setattr(c2_mod, "push_situation_card", fake_push_card)
+        monkeypatch.setattr(c2_mod, "push_situation", fake_push_situation)
         monkeypatch.setattr(asm_mod, "save_card", fake_save_card)
         monkeypatch.setattr(asm_mod, "new_situation_id", fake_new_sid)
         return obs, published, saved_cards
@@ -249,14 +214,13 @@ class TestMaritimeGraph:
         # barrier：threat 恰好 N 次（N²=Send 条件出边按实例求值的回归守护）且拿到完整意图
         assert len(obs["threat_intents"]) == 3
         assert all(intent == "对抗活动" for _, intent in obs["threat_intents"])
-        # 每轮必推：智能体降级（None）不影响定级（global severe 映射 → P0）
-        assert result["priority"] == "P0"
+        # 每轮必推：智能体降级（None）不影响推卡（全局等级 severe 由算子承载）
         assert result["card"] is not None
-        assert published  # 每轮必推（c2.push_situation_card 被调）
-        # 推卡携带态势 id（1~999 纯数字）且 publish/落库同一张卡
-        sid = result["card"]["situation_id"]
-        assert sid.isdigit() and 1 <= int(sid) <= 999
-        assert saved and saved[0]["situation_id"] == sid
+        assert published  # 每轮必推（c2.push_situation 被调）
+        # 推卡携带态势 id（1~9999 纯数字）且 publish/落库同一张卡
+        sid = result["card"]["situationId"]
+        assert sid.isdigit() and 1 <= int(sid) <= 9999
+        assert saved and saved[0]["situationId"] == sid
         await reg.clear()
 
     async def test_tracks_window_span_snapshot(self, monkeypatch):
@@ -272,10 +236,10 @@ class TestMaritimeGraph:
             assert spans, "tracks_window span 应已记录"
             snap = spans[0]["request"]["snapshot"]
             assert set(snap) == {"T-0", "T-1", "T-2"}
-            # 全量点入档（每目标 2 点，含 timestamp/position/motion 逐点）
+            # 全量点入档（每目标 2 点，经纬度点 camel 键逐点透传）
             assert len(snap["T-0"]) == 2
-            assert {p["position"]["x"] for p in snap["T-0"]} == {1.0, 1.1}
-            assert "timestamp" in snap["T-0"][0] and "motion" in snap["T-0"][0]
+            assert {p["longitude"] for p in snap["T-0"]} == {121.63, 121.631}
+            assert snap["T-0"][0]["t"] > 0 and snap["T-0"][0]["latitude"] == 31.21
         finally:
             recorder.reset_for_test()
         await reg.clear()
@@ -287,7 +251,7 @@ class TestMaritimeGraph:
         result = await ainvoke_maritime()
         assert result["matrix"]["T-1"]["status"] == "failed"
         assert result["matrix"]["T-0"]["status"] == "ok"
-        assert "T-1" in (result["card"] or {}).get("degraded_targets", [])
+        assert "T-1" in (result["card"] or {}).get("degradedTargets", [])
         await reg.clear()
 
     async def test_every_round_pushes(self, monkeypatch):
@@ -313,7 +277,8 @@ class TestMaritimeGraph:
     # ============ analyze_node 节点：AI 文案透传 / 降级无 AI 区块 ============
 
     async def test_agent_text_used(self, monkeypatch):
-        """智能体成功 → headline 与 synthesis.ai_assess 均为 AI 产出；定级恒确定性（与智能体无关）。"""
+        """智能体成功 → headline 与 synthesis.aiAssess 均为 AI 产出；
+        数据字段（等级/指数/时间）一律算子确定性结果。"""
         reg = await self._seed_registry(n=2)
         agent_out = {
             "headline": "T-0 快艇高速突防 威胁严重",
@@ -326,30 +291,32 @@ class TestMaritimeGraph:
         from app.agent.subagent.maritime.service import ainvoke_maritime
         result = await ainvoke_maritime()
         assert obs["agent_calls"] == 1
-        # 定级来自映射（fake_af_situation global severe → P0），非智能体输出
-        assert result["priority"] == "P0"
         card = result["card"]
-        assert card["priority"] == "P0"
-        # reason 字段已永久删除（卡片契约不含）
+        # priority/reason 已随 V1.0 契约全链退役（卡片/返回值均无此键）
+        assert "priority" not in card and "priority" not in result
         assert "reason" not in card
         # headline 由智能体产出（AI 成功路径）
         assert card["headline"] == "T-0 快艇高速突防 威胁严重"
-        # AI 研判文案透传 synthesis.ai_assess（前端「AI 研判」标签数据源）
-        assert card["synthesis"]["ai_assess"] == "智能体综合文案"
+        # AI 研判文案透传 synthesis.aiAssess（前端「AI 研判」标签数据源）
+        assert card["synthesis"]["aiAssess"] == "智能体综合文案"
         assert result["analysis_md"] == agent_out["analysis_md"]
         # 数据字段仍是算子确定性结果（LLM 不碰数字）
-        assert card["synthesis"]["global_level_label"] == "严重"
-        assert card["synthesis"]["priority_order"] == ["T-0", "T-1"]
-        assert card["targets"][0]["tid"] == "T-0"
-        assert card["targets"][0]["threat_index"] == 0.82
-        assert card["targets"][0]["threat_level"] == "severe"
-        # synthesis 全字段透传（main_attack_bearing / asset_threats / 全局 alerts）
-        assert card["synthesis"]["main_attack_bearing"] == 90.0
-        assert card["synthesis"]["asset_threats"] == {"指挥中心": 0.82}
+        assert card["synthesis"]["globalThreatLevel"] == "severe"
+        assert card["synthesis"]["globalLevelLabel"] == "严重"
+        assert card["synthesis"]["priorityOrder"] == ["T-0", "T-1"]
+        assert card["targets"][0]["uuid"] == "T-0"
+        assert card["targets"][0]["threatIndex"] == 0.82
+        assert card["targets"][0]["threatLevel"] == "severe"
+        assert card["targets"][0]["typeLabel"] == "船"
+        # synthesis 全字段透传（mainAttackBearing / assetThreats / 全局 alerts）
+        assert card["synthesis"]["mainAttackBearing"] == 90.0
+        assert card["synthesis"]["assetThreats"] == {"指挥中心": 0.82}
         assert card["synthesis"]["alerts"] == ["【红】T-0 敌性目标抵近指挥中心"]
-        # 每目标 alerts 字段透传（build_card_targets 新增）
-        assert isinstance(card["targets"][0]["alerts"], list)
-        assert card["targets"][0]["alerts"][0].startswith("【红】T-0")
+        # 卡片 targets 契约（3.1.5）：无 alerts 键；position 含 rcs
+        assert "alerts" not in card["targets"][0]
+        assert card["targets"][0]["position"]["rcs"] == 0.4
+        # createTime 表格格式（北京时间）
+        assert re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", card["createTime"])
         # 回写主控已启用（graph.py analyze 后 writeback_to_supervisor）：
         # 智能体 analysis_md 以 [海防研判] 问答对入主控记忆
         assert len(obs["writebacks"]) == 1
@@ -359,30 +326,30 @@ class TestMaritimeGraph:
         await reg.clear()
 
     async def test_agent_degrades_no_ai_assess(self, monkeypatch):
-        """智能体降级（None）→ ai_assess=None + headline 模板降级；定级不变，card 仍推。"""
+        """智能体降级（None）→ aiAssess=None + headline 模板降级；card 仍推。"""
         reg = await self._seed_registry(n=2)
         obs, published, _ = self._install_operator_mocks(monkeypatch, agent_result=None)
         from app.agent.subagent.maritime.service import ainvoke_maritime
         result = await ainvoke_maritime()
         card = result["card"]
-        assert result["priority"] == "P0"
-        assert "reason" not in card
-        # 模板 headline 降级：威胁指数最高目标（T-0 severe 0.82）
-        assert card["headline"] == "T-0 不明导弹快艇 威胁严重（指数 0.82）"
-        # 降级不冒充 AI：ai_assess 为 None（算子文案在 main_attack_text 等字段照常）
-        assert card["synthesis"]["ai_assess"] is None
+        assert "priority" not in card and "reason" not in card
+        # 模板 headline 降级：威胁指数最高目标（T-0 severe 0.82），
+        # 契约已无 name——模板即「uuid 威胁label（指数 x.xx）」
+        assert card["headline"] == "T-0 威胁严重（指数 0.82）"
+        # 降级不冒充 AI：aiAssess 为 None（算子文案在 mainAttackText 等字段照常）
+        assert card["synthesis"]["aiAssess"] is None
         assert published, "降级轮 card 必推"
         # 回写主控已启用：降级轮模板 analysis_md 同样入主控记忆
         assert len(obs["writebacks"]) == 1
         wb_headline, _wb_md = obs["writebacks"][0]
-        assert wb_headline == "T-0 不明导弹快艇 威胁严重（指数 0.82）"
+        assert wb_headline == "T-0 威胁严重（指数 0.82）"
         await reg.clear()
 
     # ============ 图 checkpointer（每轮唯一 thread，state 可回看）============
 
     async def test_graph_checkpointer_state_replayable(self, monkeypatch):
         """图 checkpointer：每轮唯一 thread_id 快照，事后 aget_state 回看整轮
-        state（matrix/priority/card；含 targets 内 pydantic TargetSchema 的
+        state（matrix/card/analysis_md；含 targets 内 pydantic TargetSchema 的
         序列化往返）。Redis 不可达 → skip（无 saver 降级路径由其余用例覆盖）。"""
         from app.agent import checkpointer as cp_mod
         from app.agent.checkpointer import get_subagent_checkpointer
@@ -409,7 +376,7 @@ class TestMaritimeGraph:
         app = await get_maritime_app()
         snap = await app.aget_state({"configurable": {"thread_id": r1["thread_id"]}})
         values = snap.values or {}
-        assert values.get("priority") == "P0"
+        assert "priority" not in values  # V1.0 契约：state 不再承载定级
         assert "T-0" in (values.get("matrix") or {})
         assert values.get("card") is not None
         assert values.get("analysis_md") is not None

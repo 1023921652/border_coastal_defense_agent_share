@@ -57,18 +57,18 @@ async def op_intent(target_id: str) -> str:
         schema = await _schema_of(target_id)
         r = await af_assess_intent(schema, await aget_scenario())
         intent = r.get("intent") or {}
-        feat = r.get("features_summary") or {}
-        pa = feat.get("primary_asset") or {}
+        feat = r.get("featuresSummary") or {}
+        pa = feat.get("primaryAsset") or {}
         betp = intent.get("betp") or {}
         betp_text = "、".join(
             f"{k} {v:.2f}" for k, v in sorted(betp.items(), key=lambda kv: -kv[1])
         )
         return (
-            f"**{target_id} {r.get('name', '')} 意图研判**\n"
-            f"- 意图：{intent.get('primary_label')}（置信度 {intent.get('confidence', 0):.2f}）\n"
+            f"**{target_id} 意图研判**\n"
+            f"- 意图：{intent.get('primaryLabel')}（置信度 {intent.get('confidence', 0):.2f}）\n"
             f"- 概率分布：{betp_text or '无'}\n"
-            f"- 运动特征：{feat.get('maneuver_label')}，位于{feat.get('zone')}，"
-            f"CPA {pa.get('cpa_km', 0)}km / TCPA {pa.get('tcpa_s', 0)}s"
+            f"- 运动特征：{feat.get('maneuverLabel')}，位于{feat.get('zone')}，"
+            f"CPA {pa.get('cpa', 0):.0f}m / TCPA {pa.get('tcpa', 0):.0f}s"
         )
     except TenantContextMissingError:
         raise
@@ -89,17 +89,17 @@ async def op_threat(target_id: str) -> str:
         threat = r.get("threat") or {}
         c = threat.get("criteria") or {}
         intent = r.get("intent") or {}
-        feat = r.get("features_summary") or {}
-        pa = feat.get("primary_asset") or {}
+        feat = r.get("featuresSummary") or {}
+        pa = feat.get("primaryAsset") or {}
         return (
-            f"**{target_id} {r.get('name', '')} 威胁评估**\n"
-            f"- 威胁指数：{threat.get('threat_index', 0):.2f}/1.00，"
-            f"等级 **{threat.get('level_label')}**（首要受威胁要地：{threat.get('primary_asset')}）\n"
-            f"- 意图：{intent.get('primary_label')}（置信度 {intent.get('confidence', 0):.2f}）\n"
+            f"**{target_id} 威胁评估**\n"
+            f"- 威胁指数：{threat.get('threatIndex', 0):.2f}/1.00，"
+            f"等级 **{threat.get('levelLabel')}**（首要受威胁要地：{threat.get('primaryAsset')}）\n"
+            f"- 意图：{intent.get('primaryLabel')}（置信度 {intent.get('confidence', 0):.2f}）\n"
             f"- 准则得分：目标能力 {c.get('目标能力', 0):.2f} / 意图威胁 {c.get('意图威胁', 0):.2f} / "
             f"时空紧迫 {c.get('时空紧迫', 0):.2f} / 要地价值 {c.get('要地价值', 0):.2f}\n"
-            f"- 运动特征：{feat.get('maneuver_label')}，位于{feat.get('zone')}，"
-            f"CPA {pa.get('cpa_km', 0)}km / TCPA {pa.get('tcpa_s', 0)}s"
+            f"- 运动特征：{feat.get('maneuverLabel')}，位于{feat.get('zone')}，"
+            f"CPA {pa.get('cpa', 0):.0f}m / TCPA {pa.get('tcpa', 0):.0f}s"
         )
     except TenantContextMissingError:
         raise
@@ -153,22 +153,22 @@ async def op_situation_synthesis() -> str:
             schemas, await aget_scenario(), intents, threats
         )
         summaries = sorted(
-            r.get("target_summaries") or [],
-            key=lambda s: -float((s.get("threat") or {}).get("threat_index") or 0.0),
+            r.get("targetSummaries") or [],
+            key=lambda s: -float((s.get("threat") or {}).get("threatIndex") or 0.0),
         )
         detail = "\n".join(
-            f"- {s.get('tid')}（{s.get('iff')}）{s.get('name')}："
-            f"{(s.get('intent') or {}).get('primary_label')} / 威胁指数 "
-            f"{float((s.get('threat') or {}).get('threat_index') or 0):.2f}"
-            f"（{(s.get('threat') or {}).get('level_label')}）"
+            f"- {s.get('uuid')}（{s.get('iff')}）{s.get('typeLabel')}："
+            f"{(s.get('intent') or {}).get('primaryLabel')} / 威胁指数 "
+            f"{float((s.get('threat') or {}).get('threatIndex') or 0):.2f}"
+            f"（{(s.get('threat') or {}).get('levelLabel')}）"
             for s in summaries
         )
         alerts = r.get("alerts") or []
         alert_text = "\n".join(f"  - {a}" for a in alerts[:5])
         head = (
-            f"**全域态势综合**（全局威胁「{r.get('global_level_label')}」）\n"
-            f"- 主攻方向：{r.get('main_attack_text')}\n"
-            f"- 处置优先级：{' > '.join(r.get('priority_order') or []) or '无'}\n"
+            f"**全域态势综合**（全局威胁「{r.get('globalLevelLabel')}」）\n"
+            f"- 主攻方向：{r.get('mainAttackText')}\n"
+            f"- 处置优先级：{' > '.join(r.get('priorityOrder') or []) or '无'}\n"
         )
         if alerts:
             head += f"- 告警事件：\n{alert_text}\n"
@@ -198,11 +198,11 @@ async def op_coa(target_id: str) -> str:
         summary = r.get("summary") or {}
         head = (
             f"**{target_id} 防御处置方案**"
-            f"（全局威胁「{summary.get('global_level_label', '')}」，"
-            f"处置 {summary.get('n_intercepted', 0)} / 监视 {summary.get('n_monitored', 0)} / "
-            f"受限 {summary.get('n_constrained', 0)} / 跳过 {summary.get('n_skipped', 0)}）"
+            f"（全局威胁「{summary.get('globalLevelLabel', '')}」，"
+            f"处置 {summary.get('nIntercepted', 0)} / 监视 {summary.get('nMonitored', 0)} / "
+            f"受限 {summary.get('nConstrained', 0)} / 跳过 {summary.get('nSkipped', 0)}）"
         )
-        plan_text = r.get("plan_text") or "（算子未返回方案文本）"
+        plan_text = r.get("planText") or "（算子未返回方案文本）"
         return f"{head}\n\n{plan_text}"
     except TenantContextMissingError:
         raise

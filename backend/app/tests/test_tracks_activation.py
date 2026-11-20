@@ -41,15 +41,16 @@ def _pts(tid="T-9", n=1):
 
     return [
         UpstreamTargetIncrement(
-            target_id=tid,
-            timestamp=int(_time.time()),
-            name="测试目标",
-            type="fishing",
+            uuid=tid,
+            t=int(_time.time()),
+            type="boat",
             iff="unknown",
             rcs=0.8,
-            position={"x": 1.0, "y": 2.0, "lon": 121.63, "lat": 31.21, "alt": 0.0},
-            motion={"speed": 5.14, "heading": 90.0},
-            domain="vessel",
+            longitude=121.63,
+            latitude=31.21,
+            altitude=0.0,
+            speed=5.14,
+            domain="surface",
         )
         for _ in range(n)
     ]
@@ -147,9 +148,8 @@ class TestActivatorRound:
 
         async def fake_ainvoke():
             seen.append(True)
-            return {"matrix": {"T-1": {"threat_index": 0.4}},
-                    "priority": "P2", "card": {},
-                    "analysis_md": "x", "elapsed": 0.1}
+            return {"matrix": {"T-1": {"threatIndex": 0.4}},
+                    "card": {}, "analysis_md": "x", "elapsed": 0.1}
 
         # _run_maritime_round 函数内 import，mock service 模块属性即生效
         monkeypatch.setattr(maritime_svc, "ainvoke_maritime", fake_ainvoke)
@@ -194,10 +194,10 @@ class TestSubscriber:
         # 非 JSON / 旧数组格式 / 缺必填字段：全部丢弃不炸，也不刷新推送时间戳（坏包不污染闸③）
         act_mod._last_push_ts = 0.0
         await sub_mod._handle_message("not-json")
-        await sub_mod._handle_message('{"a": 1}')  # 缺 batch_timestamp/targets
-        await sub_mod._handle_message('[{"target_id": "T-9"}]')  # 旧数组包格式已废
+        await sub_mod._handle_message('{"a": 1}')  # 缺 batchTimestamp/targets
+        await sub_mod._handle_message('[{"uuid": "T-9"}]')  # 旧数组包格式已废
         await sub_mod._handle_message(
-            '{"batch_timestamp": 1, "targets": [{"target_id": "T-9"}]}',  # 目标缺必填字段
+            '{"batchTimestamp": 1, "targets": [{"uuid": "T-9"}]}',  # 目标缺必填字段
         )
         ids = await track_registry.target_ids()
         assert ids == []
@@ -206,12 +206,12 @@ class TestSubscriber:
     async def test_good_payload_enqueue(self):
         import time as _time
 
+        now = int(_time.time())
         await sub_mod._handle_message(
-            f'{{"batch_timestamp":{int(_time.time())},'
-            f'"targets":[{{"target_id":"T-9","timestamp":{int(_time.time())},'
-            f'"name":"渔船","type":"fishing","iff":"unknown","rcs":0.8,'
-            f'"position":{{"x":1.0,"y":2.0,"lon":121.63,"lat":31.21,"alt":0.0}},'
-            f'"motion":{{"speed":5.14,"heading":90.0}},"domain":"vessel"}}]}}',
+            f'{{"batchTimestamp":{now},'
+            f'"targets":[{{"t":{now},"uuid":"T-9","type":"boat","iff":"unknown","rcs":0.8,'
+            f'"longitude":121.63,"latitude":31.21,"altitude":0.0,"speed":5.14,'
+            f'"domain":"surface"}}]}}',
         )
         assert await track_registry.target_ids() == ["T-9"]
         # 入队成功 → 刷新近端推送时间戳（activator 闸③依据）
@@ -219,7 +219,7 @@ class TestSubscriber:
 
     @staticmethod
     def _payload(entries: list[tuple[str, str]]) -> str:
-        """构造一批 (target_id, iff) 增量点的合法 JSON 包（ts 取当前时刻，
+        """构造一批 (uuid, iff) 增量点的合法 JSON 包（ts 取当前时刻，
         写死历史时间跨天会被 TTL 窗口清掉——踩过的坑）。"""
         import json as _json
         import time as _time
@@ -227,14 +227,14 @@ class TestSubscriber:
         now = int(_time.time())
         targets = [
             UpstreamTargetIncrement(
-                target_id=tid, timestamp=now, name="测试目标", type="fishing",
+                uuid=tid, t=now, type="boat",
                 iff=iff, rcs=0.8,
-                position={"x": 1.0, "y": 2.0, "lon": 121.63, "lat": 31.21, "alt": 0.0},
-                motion={"speed": 5.14, "heading": 90.0}, domain="vessel",
+                longitude=121.63, latitude=31.21, altitude=0.0, speed=5.14,
+                domain="surface",
             ).model_dump()
             for tid, iff in entries
         ]
-        return _json.dumps({"batch_timestamp": now, "targets": targets})
+        return _json.dumps({"batchTimestamp": now, "targets": targets})
 
     async def test_friendly_targets_filtered(self):
         # 友方目标入窗前整点丢弃：混合批只留非 friendly，窗口不残留友方点

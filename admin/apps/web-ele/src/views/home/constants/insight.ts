@@ -21,6 +21,21 @@ export const INTENT_LABELS: Record<string, string> = {
 /** 意图待定（ambiguous=true 时 operator 恒输出该 label） */
 export const INTENT_AMBIGUOUS_LABEL = '意图待定';
 
+/** 目标类型两值枚举 → 中文（V1.0 契约 uav/boat；typeLabel 缺席时兜底） */
+export const TYPE_LABELS: Record<string, string> = {
+  boat: '船',
+  uav: '无人机',
+};
+
+/** typeLabel 兜底：卡/摘要自带 typeLabel 用原值，缺席按 type 两值映射，均无 '--' */
+export function typeLabelOf(t?: {
+  type?: string;
+  typeLabel?: string;
+}): string {
+  if (t?.typeLabel) return t.typeLabel;
+  return TYPE_LABELS[t?.type ?? ''] ?? '--';
+}
+
 /** 威胁四级 → { label, color }（等级由后端给出，阈值仅注释参考：0.32/0.55/0.75） */
 export const THREAT_LEVELS: Record<
   string,
@@ -39,31 +54,25 @@ export const IFF_COLORS: Record<string, string> = {
   unknown: '#FF9F43',
 };
 
-/** 态势优先级徽章色（P0 红 / P1 橙 / P2 青） */
-export const PRIORITY_COLORS: Record<string, string> = {
-  P0: '#FF4757',
-  P1: '#FF9F43',
-  P2: '#00E5FF',
-};
-
 /** 算子/c2 接口短名 → 中文（W7 流水 + L1 span 名兜底 + W1 任务流水环节名） */
 export const OPERATOR_LABELS: Record<string, string> = {
+  supervisor_dispatch: '主控智能体调度',
   assess_intent: '意图研判',
   evaluate_threat: '威胁评估',
   assess_situation: '态势综合',
   generate_defense_plan: '方案生成',
   maritime_round: '研判轮次',
   tracks_window: '航迹窗口',
-  maritime_analyze: '定级与AI文案',
-  maritime_agent: '海防分析智能体',
-  coa_agent: '方案生成智能体',
-  report_agent: '任务简报智能体',
-  c2_push_card: '态势卡推送',
+  maritime_analyze: '态势综合·研判收尾',
+  maritime_agent: '态势综合智能体',
+  coa_round: '方案生成轮次',
+  report_round: '任务简报生成',
+  c2_push_situation: '态势卡推送',
   c2_push_coa: '方案结果推送',
   c2_push_report: '任务简报推送',
   c2_get_scenario: '想定拉取',
   c2_get_knowledge: '知识库拉取',
-  c2_get_task_log: '任务日志拉取',
+  c2_get_target_history: '目标航迹史拉取',
 };
 
 /** 六证据 BPA 键（operator EVIDENCE_KEYS，固定中文） */
@@ -85,26 +94,29 @@ export const OPERATOR_BADGE_COLORS: Record<string, string> = {
   evaluate_threat: '#FF9F43',
   assess_situation: '#A55BEA',
   generate_defense_plan: '#2ECC71',
-  c2_push_card: '#A55BEA',
+  c2_push_situation: '#A55BEA',
   c2_push_coa: '#A55BEA',
   c2_push_report: '#A55BEA',
   c2_get_scenario: '#8E7CC3',
   c2_get_knowledge: '#8E7CC3',
-  c2_get_task_log: '#8E7CC3',
+  c2_get_target_history: '#8E7CC3',
 };
 
-/** L1 Trace 业务阶段号 → 标签（backend trace_spans.stage_no 镜像） */
+/** L1 Trace 业务阶段号 → 标签（backend trace_spans.stage_no 镜像；
+ *  六阶段叙事口径与 W1 矩阵列/TraceOverlay 管线树一致——阶段名即
+ *  该阶段叙事对应的智能体角色名） */
 export const STAGE_LABELS: Record<number, string> = {
-  1: 'Ⅰ 航迹接入',
-  2: 'Ⅱ 态势研判',
-  3: 'Ⅲ 算子服务',
-  4: 'Ⅳ 方案生成',
-  5: 'Ⅴ 指控推送',
-  6: 'Ⅵ 任务终结',
+  1: 'Ⅰ 主控智能体',
+  2: 'Ⅱ 海防研判智能体',
+  3: 'Ⅲ 态势分析智能体',
+  4: 'Ⅳ 方案生成智能体',
+  5: 'Ⅴ 任务监控智能体',
+  6: 'Ⅵ 任务复盘智能体',
 };
 
-/** span agent → 色板（L1 徽章/时间轴色条；W7 c2 徽章同源） */
+/** span agent → 色板（L1 徽章/时间轴色条；W7 c2 徽章同源；supervisor 金=主控叙事） */
 export const TRACE_AGENT_COLORS: Record<string, string> = {
+  supervisor: '#FFD166',
   research: '#00E5FF',
   operator: '#FF9F43',
   c2: '#A55BEA',

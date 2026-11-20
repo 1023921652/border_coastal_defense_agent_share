@@ -3,6 +3,7 @@ import { computed, onUnmounted, reactive, ref, watch } from 'vue';
 import {
   completeTaskApi,
   fetchSimulationState,
+  pushTaskApi,
   requestCoaApi,
   startScriptApi,
   stopScriptApi,
@@ -14,32 +15,48 @@ import {
 /** 轮询链路状态：idle 首拍未回 | running 正常 | degraded 连续失败降级（2s 慢轮询） */
 export type FeedStatus = 'degraded' | 'idle' | 'running';
 
-/** 流水条目（最新在前；P0/P1 上限 30 条、P2 单独上限 10 条） */
+/** 流水条目（最新在前；统一上限 30 条——priority 三档已随 V1.0 契约删除） */
 export interface TimelineEntry {
   card: SimulationApi.SituationCard;
   /** 本地生成的时间展示 HH:MM:SS */
   time: string;
-  /** seq 或 situation_id+generated_at 组合的稳定 key */
+  /** seq 稳定 key */
   key: string;
 }
 
 /** COA 按钮/展示四态 */
 export type CoaState = 'done' | 'error' | 'generating' | 'none';
 
-/** 任务终结按钮三态：done 简报已生成（点击=回看）| generating 简报生成中 | none 可终结 */
+/** 任务终结按钮三态：done 简报已生成（点击=回看）| generating 简报生成中 | none 可终结（未下发过任务） */
 export type ReportState = 'done' | 'generating' | 'none';
 
-const TIMELINE_MAJOR_MAX = 30;
-const TIMELINE_P2_MAX = 10;
+const TIMELINE_MAX = 30;
 const FAIL_THRESHOLD = 3;
 const POLL_INTERVAL_MS = 1000;
 const POLL_INTERVAL_DEGRADED_MS = 2000;
+/** 本地任务号计数器 key（1~9999 循环；taskId 由指控侧生成——admin 模拟指控） */
+const TASK_ID_SEQ_KEY = 'sim-task-id-seq';
 
 function isAbortError(e: unknown): boolean {
   return (
     e instanceof Error &&
     (e.name === 'AbortError' || e.name === 'CanceledError')
   );
+}
+
+/** 本地取号：localStorage 计数器 1~9999 循环 */
+function nextTaskId(): string {
+  const prev = Number(localStorage.getItem(TASK_ID_SEQ_KEY) ?? '0');
+  const seq = prev >= 9999 ? 1 : prev + 1;
+  localStorage.setItem(TASK_ID_SEQ_KEY, String(seq));
+  return String(seq);
+}
+
+/** 北京时间 `YYYY-MM-DD HH:MM:SS`（契约 createTime 格式） */
+function nowBeijing(): string {
+  const d = new Date();
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
 export function useSimulationFeed() {
@@ -54,7 +71,7 @@ export function useSimulationFeed() {
   const scriptBusy = ref(false);
 
   // --- 数据面 ---
-  /** 单卡槽：最新卡（含 P2）原位替换，无人工关闭 */
+  /** 单卡槽：最新卡原位替换，无人工关闭 */
   const activeCard = ref<null | SimulationApi.SituationCard>(null);
   /** 锁定快照（lockToggle 锁定时拍的 activeCard 副本；解锁后保留至下次推送） */
   const lockedCard = ref<null | SimulationApi.SituationCard>(null);
@@ -71,21 +88,24 @@ export function useSimulationFeed() {
   });
   /** 流水（最新在前） */
   const timeline = ref<TimelineEntry[]>([]);
-  /** situation_id → 最新方案帧 */
+  /** situationId → 最新方案帧 */
   const coaBySid = reactive<Record<string, SimulationApi.CoaResult>>({});
   const generatingSids = reactive<Record<string, boolean>>({});
   const lastCoaSid = ref<null | string>(null);
   /** 刚回流待弹框的 sid（消费后置回 null，防同帧重复触发） */
   const coaArrivedSid = ref<null | string>(null);
 
-  // --- 任务终结闭环（简报帧） ---
-  /** situation_id → 最新任务简报帧 */
-  const reportBySid = reactive<Record<string, SimulationApi.ReportResult>>({});
+  // --- 任务链闭环（下发任务 → 任务终结 → 简报帧；均按 taskId 索引） ---
+  /** 最近下发任务的 taskId（本地取号、POST /agent/task 回显；任务终结按键） */
+  const lastTaskId = ref<null | string>(null);
+  /** taskId → 最新任务简报帧 */
+  const reportByTaskId = reactive<Record<string, SimulationApi.ReportResult>>(
+    {},
+  );
   /** 简报生成中（任务终结已下发，帧未回流） */
-  const generatingReportSids = reactive<Record<string, boolean>>({});
-  const lastReportSid = ref<null | string>(null);
-  /** 刚回流待弹框的简报 sid（消费后置回 null） */
-  const reportArrivedSid = ref<null | string>(null);
+  const generatingReportTasks = reactive<Record<string, boolean>>({});
+  /** 刚回流待弹框的简报 taskId（消费后置回 null） */
+  const reportArrivedTaskId = ref<null | string>(null);
 
   let cursor = -1;
   let timer: ReturnType<typeof setInterval> | null = null;
@@ -113,17 +133,19 @@ export function useSimulationFeed() {
     return generatingSids[sid] ? 'generating' : 'none';
   }
 
-  /** 简报面板当前展示帧（恒为最新） */
+  /** 简报面板当前展示帧（恒最新任务） */
   const currentReport = computed(() => {
-    const sid = lastReportSid.value;
-    return sid ? (reportBySid[sid] ?? null) : null;
+    const tid = lastTaskId.value;
+    return tid ? (reportByTaskId[tid] ?? null) : null;
   });
 
-  function reportStateFor(sid: string | undefined): ReportState {
-    if (!sid) return 'none';
-    if (reportBySid[sid]) return 'done';
-    return generatingReportSids[sid] ? 'generating' : 'none';
-  }
+  /** 任务终结按钮三态（按最近下发任务） */
+  const reportState = computed<ReportState>(() => {
+    const tid = lastTaskId.value;
+    if (!tid) return 'none';
+    if (reportByTaskId[tid]) return 'done';
+    return generatingReportTasks[tid] ? 'generating' : 'none';
+  });
 
   /** 锁定/解锁切换：锁定时快照当前 displayCard；解锁时保留显示等下次推送 */
   function lockToggle() {
@@ -147,32 +169,20 @@ export function useSimulationFeed() {
   });
 
   function handleCard(card: SimulationApi.SituationCard, seqKey: string) {
-    const time = (card.generated_at ?? '').slice(11, 19) || '--:--:--';
+    // createTime 为 `YYYY-MM-DD HH:MM:SS`，slice(11,19) 取 HH:MM:SS
+    const time = (card.createTime ?? '').slice(11, 19) || '--:--:--';
     timeline.value.unshift({ card, key: seqKey, time });
-
-    // 分级裁剪：P0/P1 合计 30、P2 单独 10（防心跳卡挤掉历史态势），
-    // 从列表尾端按类丢弃，保持时间倒序不被打乱
-    let majorCount = 0;
-    let minorCount = 0;
-    const kept: TimelineEntry[] = [];
-    for (const e of timeline.value) {
-      if (e.card.priority === 'P2') {
-        if (minorCount >= TIMELINE_P2_MAX) continue;
-        minorCount += 1;
-      } else {
-        if (majorCount >= TIMELINE_MAJOR_MAX) continue;
-        majorCount += 1;
-      }
-      kept.push(e);
+    // 统一 30 条上限（priority 分档已随契约删除），保时间倒序
+    if (timeline.value.length > TIMELINE_MAX) {
+      timeline.value = timeline.value.slice(0, TIMELINE_MAX);
     }
-    timeline.value = kept;
 
-    // 单卡槽语义：所有新卡（含 P2）替换内容
+    // 单卡槽语义：所有新卡替换内容
     activeCard.value = card;
   }
 
   function handleCoa(frame: SimulationApi.CoaResult) {
-    const sid = String(frame.situation_id ?? '');
+    const sid = String(frame.situationId ?? '');
     if (!sid) return;
     coaBySid[sid] = frame;
     generatingSids[sid] = false;
@@ -185,13 +195,12 @@ export function useSimulationFeed() {
   }
 
   function handleReport(frame: SimulationApi.ReportResult) {
-    const sid = String(frame.situation_id ?? '');
-    if (!sid) return;
-    reportBySid[sid] = frame;
-    generatingReportSids[sid] = false;
-    lastReportSid.value = sid;
+    const tid = String(frame.taskId ?? '');
+    if (!tid) return;
+    reportByTaskId[tid] = frame;
+    generatingReportTasks[tid] = false;
     // 新生成帧自动弹简报模态框（当前帧源恒 generate；首拍恢复走合并路径不进此函数）
-    reportArrivedSid.value = sid;
+    reportArrivedTaskId.value = tid;
   }
 
   function applyResponse(resp: SimulationApi.SimulationStateResp) {
@@ -214,17 +223,17 @@ export function useSimulationFeed() {
     // 首拍全量恢复：只补「显示处置方案」可用的最新位，不触发自动弹框
     if (mergedLastSid && !lastCoaSid.value) lastCoaSid.value = mergedLastSid;
 
-    // 简报帧同款合并语义（首拍/truncated 全量，平时只补缺失 sid；不触发弹框）
-    let mergedLastReportSid: null | string = null;
-    for (const [sid, frame] of Object.entries(resp.report_by_sid ?? {})) {
-      if (first || resp.truncated || !(sid in reportBySid)) {
-        reportBySid[sid] = frame;
-        generatingReportSids[sid] = false;
-        mergedLastReportSid = sid;
+    // 简报帧同款合并语义（taskId 键；首拍/truncated 全量，平时只补缺失；不触发弹框）
+    let mergedLastTaskId: null | string = null;
+    for (const [tid, frame] of Object.entries(resp.report_by_sid ?? {})) {
+      if (first || resp.truncated || !(tid in reportByTaskId)) {
+        reportByTaskId[tid] = frame;
+        generatingReportTasks[tid] = false;
+        mergedLastTaskId = tid;
       }
     }
-    if (mergedLastReportSid && !lastReportSid.value) {
-      lastReportSid.value = mergedLastReportSid;
+    if (mergedLastTaskId && !lastTaskId.value) {
+      lastTaskId.value = mergedLastTaskId;
     }
 
     const events = [...(resp.events ?? [])].sort((a, b) => a.seq - b.seq);
@@ -243,7 +252,7 @@ export function useSimulationFeed() {
     }
     cursor = resp.next_cursor;
 
-    // 游标撕裂（客户端落后环头）：以服务端最新卡片重建单卡槽（任意优先级）
+    // 游标撕裂（客户端落后环头）：以服务端最新卡片重建单卡槽
     if (resp.truncated) {
       const latest = timeline.value[0];
       if (latest) {
@@ -255,14 +264,21 @@ export function useSimulationFeed() {
 
   async function poll() {
     if (inFlight) return; // 上一拍未返回，本拍跳过（防重入堆积）
-    if (status.value === 'degraded' && Date.now() - lastPollAt < POLL_INTERVAL_DEGRADED_MS) {
+    if (
+      status.value === 'degraded' &&
+      Date.now() - lastPollAt < POLL_INTERVAL_DEGRADED_MS
+    ) {
       return;
     }
     inFlight = true;
     lastPollAt = Date.now();
     abortController = new AbortController();
     try {
-      const resp = await fetchSimulationState(cursor, 100, abortController.signal);
+      const resp = await fetchSimulationState(
+        cursor,
+        100,
+        abortController.signal,
+      );
       applyResponse(resp);
       failCount = 0;
       status.value = 'running';
@@ -318,35 +334,71 @@ export function useSimulationFeed() {
     }
   }
 
-  /** 方案生成请求（generating 态本地即时置位；结果帧回流时清除并自动弹框） */
+  /** 方案生成请求（generating 态按当前展示卡 situationId 即时置位；
+   * 结果帧回流时清除并自动弹框） */
   async function submitCoa(params: SimulationApi.CoaRequestParams) {
-    generatingSids[params.situation_id] = true;
+    const sid = displayCard.value?.situationId;
+    if (!sid) return;
+    generatingSids[sid] = true;
     try {
       await requestCoaApi(params);
       void poll();
     } catch (e) {
-      generatingSids[params.situation_id] = false;
+      generatingSids[sid] = false;
       throw e;
     }
   }
 
   /** 指挥员修改后方案回写（PUT 同行覆盖 override 列；帧回流刷新 coaBySid） */
-  async function submitCoaOverride(override: SimulationApi.CoaStructuredPlan) {
+  async function submitCoaOverride(
+    override: SimulationApi.CoaPlanPayload,
+  ): Promise<SimulationApi.CoaPlanPayload> {
     const sid = lastCoaSid.value;
-    if (!sid) return;
+    if (!sid) return override;
     // 不立即本地应用 override——backend 推帧后下一拍轮询回流覆盖（真相源是 MySQL）
     await updateCoaApi(sid, override);
     void poll();
+    return override;
   }
 
-  /** 任务终结（指控语义 GET 传送态势 id；简报帧回流时清除生成态并自动弹框） */
-  async function completeTask(sid: string) {
-    generatingReportSids[sid] = true;
+  /**
+   * 指控下发任务（6.4 任务推送）：定稿方案（override 优先）→ 本地取号
+   * taskId（1~9999 循环）→ POST /agent/task（backend 按 taskId upsert 落库
+   * 并回显）→ 记录回显 taskId 供任务终结（task-complete?taskId=）。
+   */
+  async function pushTask(): Promise<null | string> {
+    const sid = lastCoaSid.value;
+    const frame = sid ? coaBySid[sid] : null;
+    const plan: SimulationApi.CoaPlanPayload = frame
+      ? {
+          planText: frame.planText,
+          resourceUsage: frame.resourceUsage,
+          summary: frame.summary,
+          targetPlans: frame.targetPlans,
+          timeline: frame.timeline,
+        }
+      : {};
+    const taskId = nextTaskId();
+    const resp = await pushTaskApi({
+      createTime: nowBeijing(),
+      plan,
+      situationId: sid ?? '',
+      taskId,
+    });
+    lastTaskId.value = resp.taskId || taskId;
+    return lastTaskId.value;
+  }
+
+  /** 任务终结（GET task-complete?taskId=；简报帧回流时清除生成态并自动弹框） */
+  async function completeTask() {
+    const tid = lastTaskId.value;
+    if (!tid) return;
+    generatingReportTasks[tid] = true;
     try {
-      await completeTaskApi(sid);
+      await completeTaskApi(tid);
       void poll();
     } catch (e) {
-      generatingReportSids[sid] = false;
+      generatingReportTasks[tid] = false;
       throw e;
     }
   }
@@ -383,18 +435,21 @@ export function useSimulationFeed() {
     currentCoaGenerating,
     displayCard,
     hasCoa,
+    lastCoaSid,
+    lastTaskId,
     locked,
     lockToggle,
+    pushTask,
     showCardFromTimeline,
     submitCoa,
     submitCoaOverride,
     timeline,
-    // 任务终结闭环
+    // 任务链闭环
     completeTask,
     currentReport,
-    reportArrivedSid,
-    reportBySid,
-    reportStateFor,
+    reportArrivedTaskId,
+    reportByTaskId,
+    reportState,
     submitReportReview,
   };
 }

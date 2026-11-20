@@ -19,23 +19,23 @@ from app.trace import recorder
 pytestmark = pytest.mark.no_db_reset
 
 _MATRIX = {
-    "T-17": {"target_id": "T-17", "name": "不明导弹快艇", "type": "missile_boat",
-             "iff": "hostile", "intent_label": "攻击突防", "primary_intent": "attack",
+    "T-17": {"uuid": "T-17", "type": "boat", "typeLabel": "船",
+             "iff": "hostile", "intentLabel": "攻击突防", "primaryIntent": "attack",
              "confidence": 0.86, "ambiguous": False,
-             "threat_index": 0.82, "threat_level": "severe", "threat_level_label": "严重",
-             "zone": "核心禁区", "maneuver": "直线突防", "cpa": 2.0, "tcpa": 120.0,
-             "status": "ok"},
-    "T-09": {"target_id": "T-09", "name": "海巡巡逻艇", "type": "patrol",
-             "iff": "friendly", "intent_label": "例行巡逻", "primary_intent": "benign",
+             "threatIndex": 0.82, "threatLevel": "severe", "threatLevelLabel": "严重",
+             "primaryAsset": "指挥中心", "zone": "核心禁区", "maneuver": "直线突防",
+             "cpa": 2000.0, "tcpa": 120.0, "domain": "surface", "status": "ok"},
+    "T-09": {"uuid": "T-09", "type": "uav", "typeLabel": "无人机",
+             "iff": "friendly", "intentLabel": "例行巡逻", "primaryIntent": "benign",
              "confidence": 0.9, "ambiguous": False,
-             "threat_index": 0.20, "threat_level": "low", "threat_level_label": "低",
-             "zone": "外围警戒带", "maneuver": "平行巡航", "cpa": 8.0, "tcpa": 600.0,
-             "status": "ok"},
+             "threatIndex": 0.20, "threatLevel": "low", "threatLevelLabel": "低",
+             "primaryAsset": "指挥中心", "zone": "外围警戒带", "maneuver": "平行巡航",
+             "cpa": 8000.0, "tcpa": 600.0, "domain": "air", "status": "ok"},
 }
 _SYNTHESIS = {
-    "global_threat_level": "severe", "global_level_label": "严重",
-    "main_attack_text": "东侧不明快艇高速抵近指挥中心",
-    "priority_order": ["T-17", "T-09"],
+    "globalThreatLevel": "severe", "globalLevelLabel": "严重",
+    "mainAttackText": "东侧不明快艇高速抵近指挥中心",
+    "priorityOrder": ["T-17", "T-09"],
 }
 
 _CARD_JSON = '{"headline": "T-17 快艇突防核心禁区 威胁严重", "synthesis_text": "全域指数抬升，T-17 连续抵近。"}'
@@ -115,16 +115,16 @@ class TestPromptIsolation:
         assert '"headline"' in p and "maxLength" in p
         assert '"priority"' not in p and '"reason"' not in p
         assert "分级职责" not in p
-        # 分级已外移：铁律声明无需输出分级
-        assert "无需输出分级" in p
+        # 等级已外移：铁律声明由态势综合算子确定性输出、无需输出等级
+        assert "无需输出等级" in p and "态势综合算子确定性输出" in p
         # 历史态势记忆视角保留（四段取材核心）
         assert "演变趋势" in p and "不要臆测" in p and "禁止编造" in p
-        # 四段结构契约：【研判】每轮必出，后三段对话记忆驱动
-        assert "【研判】" in p and "每轮必出" in p
-        assert "【变化】" in p and "【前兆】" in p and "【稳定】" in p
-        # 三段取材源 = checkpoint 对话记忆与当轮对比；无记忆只出【研判】
+        # 四段结构契约：【全局态势】每轮必出，后三段对话记忆驱动
+        assert "【全局态势】" in p and "每轮必出" in p
+        assert "【轮间变化】" in p and "【前兆预警】" in p and "【预警抖动】" in p
+        # 三段取材源 = checkpoint 对话记忆与当轮对比；无记忆只出【全局态势】
         assert "对话记忆" in p and "对比" in p
-        assert "记忆中无历史研判记录" in p and "只输出【研判】段" in p
+        assert "记忆中无历史研判记录" in p and "只输出【全局态势】段" in p
         assert "结论抖动" in p and "勿随单轮结论反复调整" in p
         assert "200字" in p
 
@@ -290,8 +290,8 @@ class TestTraceSpan:
             recorder.reset_for_test()
         assert span is not None
         assert span["ok"] is True
-        assert span["agent"] == "research" and span["stage_no"] == 2
-        assert span["name"] == "海防分析智能体"
+        assert span["agent"] == "research" and span["stage_no"] == 3
+        assert span["name"] == "态势综合智能体"
         # request = 注入 LLM 的完整 user 消息（矩阵行 + 综合标签）
         assert "目标研判矩阵" in span["request"]["user_prompt"]
         assert "T-17" in span["request"]["user_prompt"]

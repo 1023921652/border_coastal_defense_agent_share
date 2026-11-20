@@ -59,8 +59,10 @@ async def _pipeline_and_supervisor() -> dict[str, Any]:
     broadcasts = await trace_repository.arecent_summaries(
         ["research"], ["maritime_agent"], 8
     )
+    # interface 名对齐生产打点（coa_round/report_round）——原 coa_agent/
+    # report_agent 名恒空（W1「按需」任务流水缺陷）
     demand_tasks = await trace_repository.arecent_summaries(
-        ["plan", "report"], ["coa_agent", "report_agent"], 6
+        ["plan", "report"], ["coa_round", "report_round"], 6
     )
     payload = {
         "pipeline": pipeline,
@@ -103,21 +105,25 @@ async def get_insight_overview(ctx: CurrentUser) -> dict:
         logger.warning("[insight] 接口流水聚合失败", exc_info=True)
 
     try:
-        # 航迹窗口目标（每 tid 最新点；friendly 已在 subscriber 入窗前过滤）
+        # 航迹窗口目标（每 uuid 最新点；friendly 已在 subscriber 入窗前过滤；
+        # 点结构 = UpstreamTargetIncrement camel 平铺：longitude/latitude/
+        # altitude/speed 顶层，name/heading 已随 V1.0 契约删除）
         snap = await track_registry.snapshot()
         data["window_targets"] = [
             {
-                "tid": tid,
-                "name": (pts[-1] or {}).get("name"),
-                "type": (pts[-1] or {}).get("type"),
-                "iff": (pts[-1] or {}).get("iff"),
-                "domain": (pts[-1] or {}).get("domain"),
-                "position": (pts[-1] or {}).get("position"),
-                "motion": (pts[-1] or {}).get("motion"),
-                "timestamp": (pts[-1] or {}).get("timestamp"),
+                "uuid": tid,
+                "type": p.get("type"),
+                "iff": p.get("iff"),
+                "domain": p.get("domain"),
+                "rcs": p.get("rcs"),
+                "longitude": p.get("longitude"),
+                "latitude": p.get("latitude"),
+                "altitude": p.get("altitude"),
+                "speed": p.get("speed"),
+                "t": p.get("t"),
             }
             for tid, pts in snap.items()
-            if pts
+            if pts and (p := pts[-1])
         ]
     except Exception:  # noqa: BLE001 —— 窗口节故障不拖垮其余节
         logger.warning("[insight] 航迹窗口快照聚合失败", exc_info=True)

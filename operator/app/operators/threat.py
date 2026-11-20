@@ -9,14 +9,19 @@ AHP 判断矩阵常量在模块加载时特征值法求权 + CR 复核，CR ≥ 
 """
 from __future__ import annotations
 
-from app.operators.features import clamp01, extract_features, nearest_asset
+from app.operators.features import (
+    Scene,
+    build_scene,
+    clamp01,
+    extract_features,
+    features_summary_from_feat,
+    nearest_asset,
+)
 from app.operators.intent import fuse_intent
 from app.schemas import (
     EvaluateThreatInput,
     EvaluateThreatOutput,
-    FeaturesSummary,
     IntentResult,
-    Scenario,
     THREAT_THRESHOLDS,
     ThreatCriteria,
     ThreatLevelEnum,
@@ -82,22 +87,10 @@ AHP_CR = (
 # C1~C4 准则打分
 # ==============================================================================
 
-# 类型能力先验（突防/打击能力量级）
+# 类型能力先验（两值口径：uav 突防/察打一体能力高于常规船舶）
 _TYPE_CAPABILITY: dict[str, float] = {
-    "cruise_missile": 0.95,
-    "anti_ship_missile": 0.95,
-    "fighter": 0.85,
-    "bomber": 0.85,
-    "destroyer": 0.75,
-    "missile_boat": 0.70,
-    "uav": 0.55,
-    "unknown": 0.50,
-    "recon": 0.50,
-    "helicopter": 0.45,
-    "armed_fishing": 0.45,
-    "survey_ship": 0.30,
-    "merchant": 0.20,
-    "civil": 0.15,
+    "uav": 0.60,
+    "boat": 0.50,
 }
 
 # C2 意图攻击性（betp 加权用）
@@ -160,13 +153,14 @@ def _c3_urgency(feat: dict) -> float:
     return clamp01(0.45 * d_score + 0.45 * t_score + 0.10 * (1.0 if closing else 0.0))
 
 
-def _c4_asset_value(feat: dict, scenario: Scenario) -> tuple[float, str]:
-    """要地价值：首要受威胁要地 importance（警戒圈内直取，圈外距离衰减）。
+def _c4_asset_value(feat: dict, scene: Scene) -> tuple[float, str]:
+    """要地价值：首要受威胁要地 importance（等效警戒圈内直取，圈外距离衰减）。
 
+    等效警戒半径 = 要地多边形最远顶点距离（build_scene 推导）。
     返回 (分值, 要地名)。"""
     pa = feat["primary_asset"]
     name = pa["name"]
-    asset = next((a for a in scenario.assets if a.name == name), None)
+    asset = next((a for a in scene.assets if a.name == name), None)
     if asset is None:  # 空想定退化的虚拟要地
         return clamp01(0.5), name
     if pa["range_km"] <= asset.alert_radius:
@@ -241,29 +235,29 @@ def level_of(index: float) -> ThreatLevelEnum:
 
 def evaluate_threat_core(
     target: TargetSchema,
-    scenario: Scenario,
+    scene: Scene,
     intent_result: IntentResult | None = None,
 ) -> tuple[ThreatResult, IntentResult, dict]:
     """威胁核心：返回 (ThreatResult, IntentResult, features dict)。
 
     intent_result 回灌有效则跳过内部意图计算（链式语义）。"""
     if intent_result is None:
-        intent_result, feat = fuse_intent(target, scenario)
+        intent_result, feat = fuse_intent(target, scene)
     else:
-        feat = extract_features(target, scenario)
+        feat = extract_features(target, scene)
 
     c1 = _c1_capability(target, feat)
     c2 = _c2_intent(intent_result.betp, target.iff)
     c3 = _c3_urgency(feat)
-    c4, primary_asset = _c4_asset_value(feat, scenario)
+    c4, primary_asset = _c4_asset_value(feat, scene)
 
     index = fuzzy_evaluate((c1, c2, c3, c4))
     level = level_of(index)
 
     threat = ThreatResult(
-        threat_index=round(index, 4),
-        threat_level=level,
-        level_label=THREAT_LEVEL_LABELS[level.value],
+        threatIndex=round(index, 4),
+        threatLevel=level,
+        levelLabel=THREAT_LEVEL_LABELS[level.value],
         criteria=ThreatCriteria(
             **{
                 "目标能力": round(c1, 4),
@@ -272,19 +266,19 @@ def evaluate_threat_core(
                 "要地价值": round(c4, 4),
             }
         ),
-        primary_asset=primary_asset,
+        primaryAsset=primary_asset,
     )
     return threat, intent_result, feat
 
 
 async def evaluate_threat(req: EvaluateThreatInput) -> EvaluateThreatOutput:
+    scene = build_scene(req.scenario)
     threat, intent, feat = evaluate_threat_core(
-        req.target, req.scenario, req.intent_result
+        req.target, scene, req.intentResult
     )
     return EvaluateThreatOutput(
-        tid=req.target.id,
-        name=req.target.name or req.target.id,
+        uuid=req.target.uuid,
         threat=threat,
         intent=intent,
-        features_summary=FeaturesSummary.model_validate(feat),
+        featuresSummary=features_summary_from_feat(feat, scene),
     )

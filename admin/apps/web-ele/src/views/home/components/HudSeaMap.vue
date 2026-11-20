@@ -5,10 +5,12 @@ import { ZONE_KIND_LABELS } from '../constants/insight';
 
 /**
  * V3 多目标态势海图（原生 canvas 自绘，绘制层次对齐原型）：径向渐变背景 →
- * 网格 → 旋转扫描线 → 警戒海域（想定 zones 圆/带 + 基线折线）→ 尾迹 →
+ * 网格 → 旋转扫描线 → 警戒海域（想定 zones 多边形 + 基线折线）→ 尾迹 →
  * 目标标记（焦点亮/背景暗 + 十字脉冲 + ⚠ 告警）；点击最近目标置焦点。
  *
- * 真实数据坐标系沿用 km 直角坐标（x 东 y 北，原点指挥所）；目标身份色取
+ * 数据契约 V1.0：tracks/zones/border 均为经纬度（度）——入口统一投影为
+ * 局部 km 平面（x 东 y 北，原点 121.62E/31.20N 指挥所，与 backend
+ * script/knowledge 投影常数同源），绘制层全部消费 km。目标身份色取
  * colorMap（与队列/矩阵/W7 同源）；想定为静态数据（启动期一次拉取，缺席
  * 时跳过海域层照常渲染）。原型的计划航线/背景渔船/stageTag/banner/
  * 播放控制依赖模拟剧本数据，按范围裁定不实现。
@@ -19,7 +21,7 @@ import { ZONE_KIND_LABELS } from '../constants/insight';
 defineOptions({ name: 'HudSeaMap' });
 
 const props = defineProps<{
-  /** 目标身份色（tid → 色，useInsightFeed 派生同源色） */
+  /** 目标身份色（uuid → 色，useInsightFeed 派生同源色） */
   colorMap?: Map<string, string>;
   /** 焦点目标 id（亮态/十字/脉冲环） */
   focusTid?: null | string;
@@ -32,7 +34,7 @@ const props = defineProps<{
   tracks: SimulationApi_TrackPoint[];
 }>();
 
-const emit = defineEmits<{ select: [tid: string] }>();
+const emit = defineEmits<{ select: [uuid: string] }>();
 
 type SimulationApi_TrackPoint = import('#/api').SimulationApi.TrackPoint;
 type InsightApi_IntentSpanOut = import('#/api').InsightApi.IntentSpanOut;
@@ -43,6 +45,20 @@ const BASE_X = 30;
 const BASE_Y = 25;
 const TRAIL_MAX = 40;
 const HIT_RADIUS_PX = 14;
+
+// --- 经纬度 → 局部 km 投影（与 backend app/c2/knowledge.py 常数同源） ---
+const ORIGIN_LON = 121.62;
+const ORIGIN_LAT = 31.2;
+const M_PER_DEG = 111_320;
+const COS_LAT = Math.cos((31.2 * Math.PI) / 180);
+
+function lonToX(lon: number): number {
+  return ((lon - ORIGIN_LON) * M_PER_DEG * COS_LAT) / 1000;
+}
+
+function latToY(lat: number): number {
+  return ((lat - ORIGIN_LAT) * M_PER_DEG) / 1000;
+}
 
 const canvasRef = ref<HTMLCanvasElement>();
 
@@ -58,24 +74,30 @@ let lastDrawAt = 0;
 let resizeTimer: null | ReturnType<typeof setTimeout> = null;
 let resizeObserver: null | ResizeObserver = null;
 
-/** tid → 意图研判算子输出（焦点标签第二行；渠道划分后告警归综合态势不画） */
+/** uuid → 意图研判算子输出（焦点标签第二行；渠道划分后告警归综合态势不画） */
 
-function targetColor(tid: string): string {
-  return props.colorMap?.get(tid) ?? '#00E5FF';
+function targetColor(uuid: string): string {
+  return props.colorMap?.get(uuid) ?? '#00E5FF';
 }
 
-// --- 尾迹维护：watch tracks 引用变化（每拍新数组） ---
+// --- 尾迹维护：watch tracks 引用变化（每拍新数组；经纬度投影入迹） ---
 watch(
   () => props.tracks,
   (list) => {
     const alive = new Set<string>();
     for (const t of list ?? []) {
-      if (!t || !Number.isFinite(t.x) || !Number.isFinite(t.y)) continue;
-      alive.add(t.target_id);
-      const arr = trailMap.get(t.target_id) ?? [];
-      arr.push({ x: t.x, y: t.y });
+      if (
+        !t ||
+        !Number.isFinite(t.longitude) ||
+        !Number.isFinite(t.latitude)
+      ) {
+        continue;
+      }
+      alive.add(t.uuid);
+      const arr = trailMap.get(t.uuid) ?? [];
+      arr.push({ x: lonToX(t.longitude), y: latToY(t.latitude) });
       if (arr.length > TRAIL_MAX) arr.splice(0, arr.length - TRAIL_MAX);
-      trailMap.set(t.target_id, arr);
+      trailMap.set(t.uuid, arr);
     }
     for (const id of trailMap.keys()) {
       if (!alive.has(id)) trailMap.delete(id);
@@ -83,42 +105,32 @@ watch(
   },
 );
 
-// --- 想定 zones 预解析（静态数据一次展开；异常单区跳过不拖垮整层） ---
+// --- 想定 zones 预解析（多边形顶点环经纬度 → km；异常单区跳过不拖垮整层） ---
 interface ZoneShape {
-  /** 带状闭合多边形（km） */
-  band?: Array<[number, number]>;
+  /** 多边形顶点环（局部 km） */
+  points: Array<[number, number]>;
+  /** 标签锚点（首个顶点） */
+  anchor: [number, number];
   label: string;
-  /** 圆形（km） */
-  circle?: { r: number; x: number; y: number };
 }
 
 const zoneShapes = computed<ZoneShape[]>(() => {
   const out: ZoneShape[] = [];
   for (const z of props.scenario?.zones ?? []) {
     try {
-      const label =
-        ZONE_KIND_LABELS[z.kind ?? ''] ?? z.name ?? '';
-      if (
-        Array.isArray(z.center) &&
-        z.center.length === 2 &&
-        typeof z.radius === 'number' &&
-        z.radius > 0
-      ) {
-        out.push({
-          circle: { r: z.radius, x: z.center[0]!, y: z.center[1]! },
-          label: z.name || label,
-        });
-      } else if (
-        Array.isArray(z.baseline) &&
-        z.baseline.length >= 2 &&
-        typeof z.band_width === 'number' &&
-        z.band_width > 0
-      ) {
-        out.push({
-          band: bandPolygon(z.baseline, z.band_width),
-          label: z.name || label,
-        });
-      }
+      const pts = (z.zonesCoordinates ?? []).filter(
+        (p) =>
+          Array.isArray(p) &&
+          Number.isFinite(p[0]) &&
+          Number.isFinite(p[1]),
+      ) as Array<[number, number]>;
+      if (pts.length < 3) continue;
+      const km = pts.map(([lon, lat]) => [lonToX(lon), latToY(lat)] as [number, number]);
+      out.push({
+        anchor: km[0]!,
+        label: z.name || (ZONE_KIND_LABELS[z.kind ?? ''] ?? ''),
+        points: km,
+      });
     } catch {
       /* 单区结构异常跳过 */
     }
@@ -126,41 +138,16 @@ const zoneShapes = computed<ZoneShape[]>(() => {
   return out;
 });
 
-/** 基线折线 ±band_width/2 法向偏移 → 闭合多边形（端点用单侧段法向） */
-function bandPolygon(
-  baseline: number[][],
-  width: number,
-): Array<[number, number]> {
-  const pts = baseline.filter(
-    (p) => Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1]),
-  ) as Array<[number, number]>;
-  if (pts.length < 2) return [];
-  const half = width / 2;
-  const normals: Array<[number, number]> = pts.map((_, i) => {
-    const a = pts[Math.max(0, i - 1)]!;
-    const b = pts[Math.min(pts.length - 1, i + 1)]!;
-    const dx = b[0] - a[0];
-    const dy = b[1] - a[1];
-    const len = Math.hypot(dx, dy) || 1;
-    return [-dy / len, dx / len];
-  });
-  const upper = pts.map(
-    (p, i) => [p[0]! + normals[i]![0]! * half, p[1]! + normals[i]![1]! * half] as [number, number],
-  );
-  const lower = pts
-    .map(
-      (p, i) => [p[0]! - normals[i]![0]! * half, p[1]! - normals[i]![1]! * half] as [number, number],
+/** 基线折线（经纬度投影 km；非法点过滤） */
+const borderLine = computed(() =>
+  (props.scenario?.border ?? [])
+    .filter(
+      (p): p is [number, number] =>
+        Array.isArray(p) &&
+        Number.isFinite(p[0]) &&
+        Number.isFinite(p[1]),
     )
-    .toReversed();
-  return [...upper, ...lower];
-}
-
-/** 基线折线（非法点过滤） */
-const borderLine = computed(
-  () =>
-    (props.scenario?.border ?? []).filter(
-      (p) => Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1]),
-    ) as Array<[number, number]>,
+    .map(([lon, lat]) => [lonToX(lon), latToY(lat)] as [number, number]),
 );
 
 /** 视口：基础窗口与（目标 + 海域）包围盒取并集 + 10% padding */
@@ -176,15 +163,17 @@ function computeView() {
     maxY = Math.max(maxY, y);
   };
   for (const t of props.tracks ?? []) {
-    if (!Number.isFinite(t?.x) || !Number.isFinite(t?.y)) continue;
-    absorb(t.x, t.y);
+    if (
+      !t ||
+      !Number.isFinite(t.longitude) ||
+      !Number.isFinite(t.latitude)
+    ) {
+      continue;
+    }
+    absorb(lonToX(t.longitude), latToY(t.latitude));
   }
   for (const z of zoneShapes.value) {
-    if (z.circle) {
-      absorb(z.circle.x - z.circle.r, z.circle.y - z.circle.r);
-      absorb(z.circle.x + z.circle.r, z.circle.y + z.circle.r);
-    }
-    for (const [x, y] of z.band ?? []) absorb(x, y);
+    for (const [x, y] of z.points) absorb(x, y);
   }
   for (const [x, y] of borderLine.value) absorb(x, y);
 
@@ -278,46 +267,28 @@ function drawSweep(ctx: CanvasRenderingContext2D, now: number) {
   ctx.restore();
 }
 
-/** 警戒海域：圆（dashed circle + 半透明填充 + 标签）/ 带（法向偏移多边形）+ 基线折线 */
+/** 警戒海域：zones 多边形（dashed 边 + 半透明填充 + 标签锚首顶点）+ 基线折线 */
 function drawZones(ctx: CanvasRenderingContext2D) {
   ctx.save();
   for (const z of zoneShapes.value) {
-    if (z.circle) {
-      const { sx, sy } = kmToPx(z.circle.x, z.circle.y);
-      const rPx = z.circle.r * view.scale;
-      ctx.beginPath();
-      ctx.fillStyle = 'rgba(255, 159, 67, 0.06)';
-      ctx.strokeStyle = 'rgba(255, 159, 67, 0.55)';
-      ctx.lineWidth = 1.4;
-      ctx.setLineDash([8, 6]);
-      ctx.arc(sx, sy, rPx, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-      ctx.setLineDash([]);
-      ctx.fillStyle = 'rgba(255, 159, 67, 0.9)';
-      ctx.font = '10.5px sans-serif';
-      ctx.fillText(z.label, sx + 8, sy - rPx - 4);
-    } else if (z.band && z.band.length > 2) {
-      ctx.beginPath();
-      z.band.forEach(([x, y], i) => {
-        const { sx, sy } = kmToPx(x, y);
-        if (i === 0) ctx.moveTo(sx, sy);
-        else ctx.lineTo(sx, sy);
-      });
-      ctx.closePath();
-      ctx.fillStyle = 'rgba(255, 159, 67, 0.06)';
-      ctx.strokeStyle = 'rgba(255, 159, 67, 0.55)';
-      ctx.lineWidth = 1.4;
-      ctx.setLineDash([8, 6]);
-      ctx.fill();
-      ctx.stroke();
-      ctx.setLineDash([]);
-      const mid = z.band[Math.floor(z.band.length / 4)]!;
-      const { sx, sy } = kmToPx(mid[0], mid[1]);
-      ctx.fillStyle = 'rgba(255, 159, 67, 0.9)';
-      ctx.font = '10.5px sans-serif';
-      ctx.fillText(z.label, sx + 6, sy - 6);
-    }
+    ctx.beginPath();
+    z.points.forEach(([x, y], i) => {
+      const { sx, sy } = kmToPx(x, y);
+      if (i === 0) ctx.moveTo(sx, sy);
+      else ctx.lineTo(sx, sy);
+    });
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(255, 159, 67, 0.06)';
+    ctx.strokeStyle = 'rgba(255, 159, 67, 0.55)';
+    ctx.lineWidth = 1.4;
+    ctx.setLineDash([8, 6]);
+    ctx.fill();
+    ctx.stroke();
+    ctx.setLineDash([]);
+    const { sx, sy } = kmToPx(z.anchor[0], z.anchor[1]);
+    ctx.fillStyle = 'rgba(255, 159, 67, 0.9)';
+    ctx.font = '10.5px sans-serif';
+    ctx.fillText(z.label, sx + 6, sy - 6);
   }
 
   const border = borderLine.value;
@@ -333,7 +304,7 @@ function drawZones(ctx: CanvasRenderingContext2D) {
     ctx.setLineDash([4, 4]);
     ctx.stroke();
     ctx.setLineDash([]);
-    const label = props.scenario?.border_label;
+    const label = props.scenario?.borderLabel;
     if (label) {
       const first = border[0]!;
       const { sx, sy } = kmToPx(first[0], first[1]);
@@ -374,23 +345,34 @@ function drawMarkers(ctx: CanvasRenderingContext2D, now: number) {
   const dpr = window.devicePixelRatio || 1;
   screenPos.clear();
   for (const t of props.tracks ?? []) {
-    if (!Number.isFinite(t?.x) || !Number.isFinite(t?.y)) continue;
-    const { sx, sy } = kmToPx(t.x, t.y);
-    screenPos.set(t.target_id, { sx, sy });
-    const isFocus = t.target_id === props.focusTid;
-    const color = targetColor(t.target_id);
+    if (
+      !t ||
+      !Number.isFinite(t.longitude) ||
+      !Number.isFinite(t.latitude)
+    ) {
+      continue;
+    }
+    const { sx, sy } = kmToPx(lonToX(t.longitude), latToY(t.latitude));
+    screenPos.set(t.uuid, { sx, sy });
+    const isFocus = t.uuid === props.focusTid;
+    const color = targetColor(t.uuid);
 
-    // 尾迹方向 heading 矢量（0°=北=屏上方向，仅焦点）
-    if (isFocus && Number.isFinite(t.heading)) {
-      const rad = ((t.heading ?? 0) * Math.PI) / 180;
-      ctx.strokeStyle = color;
-      ctx.globalAlpha = 0.7;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(sx, sy);
-      ctx.lineTo(sx + Math.sin(rad) * 16, sy - Math.cos(rad) * 16);
-      ctx.stroke();
-      ctx.globalAlpha = 1;
+    // 航向矢量（V1.0 契约 heading 已删——尾迹末两点推算，0°=北=屏上方向；仅焦点）
+    if (isFocus) {
+      const trail = trailMap.get(t.uuid);
+      const last = trail?.at(-1);
+      const prev = trail?.at(-2);
+      if (last && prev && (last.x !== prev.x || last.y !== prev.y)) {
+        const rad = Math.atan2(last.x - prev.x, last.y - prev.y);
+        ctx.strokeStyle = color;
+        ctx.globalAlpha = 0.7;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(sx, sy);
+        ctx.lineTo(sx + Math.sin(rad) * 16, sy - Math.cos(rad) * 16);
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+      }
     }
 
     // 目标圆点（焦点 5px 实色 / 背景 3.4px 半透明）+ 敌我描边
@@ -429,22 +411,22 @@ function drawMarkers(ctx: CanvasRenderingContext2D, now: number) {
       ctx.stroke();
       ctx.globalAlpha = 1;
 
-      // 焦点标签：第一行 tid（目标色加粗）、第二行意图（青，意图算子输出）
+      // 焦点标签：第一行 uuid（目标色加粗）、第二行意图（青，意图算子输出）
       ctx.fillStyle = color;
       ctx.font = 'bold 11px monospace';
-      ctx.fillText(t.target_id, sx + 10 * dpr, sy - 6 * dpr);
-      const intentLabel = props.intentByTid?.get(t.target_id)?.intent
-        ?.primary_label;
+      ctx.fillText(t.uuid, sx + 10 * dpr, sy - 6 * dpr);
+      const intentLabel = props.intentByTid?.get(t.uuid)?.intent
+        ?.primaryLabel;
       if (intentLabel) {
         ctx.fillStyle = 'rgba(0, 229, 255, 0.85)';
         ctx.font = '10px sans-serif';
         ctx.fillText(intentLabel, sx + 10 * dpr, sy + 8 * dpr);
       }
     } else {
-      // 背景标签：tid 灰（告警归综合态势顶栏 ticker，海图不画）
+      // 背景标签：uuid 灰（告警归综合态势顶栏 ticker，海图不画）
       ctx.fillStyle = 'rgba(216, 230, 245, 0.6)';
       ctx.font = '9.5px monospace';
-      ctx.fillText(t.target_id, sx + 8 * dpr, sy - 5 * dpr);
+      ctx.fillText(t.uuid, sx + 8 * dpr, sy - 5 * dpr);
     }
   }
 }
@@ -526,12 +508,12 @@ function onClick(e: MouseEvent) {
   const rect = canvas.getBoundingClientRect();
   const px = e.clientX - rect.left;
   const py = e.clientY - rect.top;
-  let best: null | { d: number; tid: string } = null;
-  for (const [tid, { sx, sy }] of screenPos) {
+  let best: null | { d: number; uuid: string } = null;
+  for (const [uuid, { sx, sy }] of screenPos) {
     const d = Math.hypot(sx - px, sy - py);
-    if (d <= HIT_RADIUS_PX && (!best || d < best.d)) best = { d, tid };
+    if (d <= HIT_RADIUS_PX && (!best || d < best.d)) best = { d, uuid };
   }
-  if (best) emit('select', best.tid);
+  if (best) emit('select', best.uuid);
 }
 
 onMounted(() => {

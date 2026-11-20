@@ -16,11 +16,11 @@ const props = defineProps<{
   focusTid?: null | string;
   /** 航迹窗口目标（身份基座） */
   targets: InsightApi_WindowTarget[];
-  /** 威胁评估算子输出（tid → ThreatSpanOut；缺席=待研判灰底） */
+  /** 威胁评估算子输出（uuid → ThreatSpanOut；缺席=待研判灰底） */
   threatByTid: Map<string, InsightApi_ThreatSpanOut>;
 }>();
 
-const emit = defineEmits<{ select: [tid: string] }>();
+const emit = defineEmits<{ select: [uuid: string] }>();
 
 type InsightApi_WindowTarget = import('#/api').InsightApi.WindowTarget;
 type InsightApi_ThreatSpanOut = import('#/api').InsightApi.ThreatSpanOut;
@@ -47,21 +47,21 @@ interface Row {
   grade: { color: string; label: string };
   isFocus: boolean;
   name: string;
-  tid: string;
+  uuid: string;
 }
 
 /** 行 = 窗口目标按威胁算子指数降序；因子值缺失/非数 → undefined（灰底 --） */
 const rows = computed<Row[]>(() => {
   const sorted = props.targets.toSorted((a, b) => {
-    const ta = props.threatByTid.get(a.tid)?.threat?.threat_index ?? 0;
-    const tb = props.threatByTid.get(b.tid)?.threat?.threat_index ?? 0;
+    const ta = props.threatByTid.get(a.uuid)?.threat?.threatIndex ?? 0;
+    const tb = props.threatByTid.get(b.uuid)?.threat?.threatIndex ?? 0;
     return tb - ta;
   });
   return sorted.map((t) => {
-    const threat = props.threatByTid.get(t.tid)?.threat;
-    const meta = THREAT_LEVELS[threat?.threat_level ?? ''];
+    const threat = props.threatByTid.get(t.uuid)?.threat;
+    const meta = THREAT_LEVELS[threat?.threatLevel ?? ''];
     return {
-      color: props.colorMap?.get(t.tid) ?? '#7C93B0',
+      color: props.colorMap?.get(t.uuid) ?? '#7C93B0',
       factors: factorKeys.value.map((k) => {
         const v = threat?.criteria?.[k];
         return typeof v === 'number' && Number.isFinite(v)
@@ -69,11 +69,11 @@ const rows = computed<Row[]>(() => {
           : undefined;
       }),
       grade: meta
-        ? { color: meta.color, label: threat?.level_label ?? meta.label }
+        ? { color: meta.color, label: threat?.levelLabel ?? meta.label }
         : { color: '#7C93B0', label: '--' },
-      isFocus: t.tid === props.focusTid,
-      name: t.name || t.tid,
-      tid: t.tid,
+      isFocus: t.uuid === props.focusTid,
+      name: t.uuid,
+      uuid: t.uuid,
     };
   });
 });
@@ -100,7 +100,7 @@ function cellText(v: number | undefined): string {
 
     <div
       v-for="row in rows"
-      :key="row.tid"
+      :key="row.uuid"
       class="tm-grid tm-grid--row"
       :class="{ 'is-focus': row.isFocus }"
       :style="{ gridTemplateColumns: gridCols }"
@@ -110,9 +110,9 @@ function cellText(v: number | undefined): string {
         :class="{ 'is-focus': row.isFocus }"
         type="button"
         :title="row.name"
-        @click="emit('select', row.tid)"
+        @click="emit('select', row.uuid)"
       >
-        <i :style="{ background: row.color }"></i>{{ row.tid }}
+        <i :style="{ background: row.color }"></i>{{ row.uuid }}
       </button>
       <div
         v-for="(v, i) in row.factors"

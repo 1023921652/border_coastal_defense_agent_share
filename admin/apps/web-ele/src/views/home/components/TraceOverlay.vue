@@ -146,20 +146,46 @@ const filteredSpans = computed(() => {
   return spans.value;
 });
 
-/** 研判管线节点（按 span.interface 映射；顺序即管线顺序） */
+/** 管线节点（六阶段叙事，阶段名即智能体角色名；顺序即叙事顺序；
+ *  Ⅴ 任务监控智能体暂无数据源恒空置灰，未来接入执行链路打点后自动
+ *  点亮——节点恒渲染保结构稳定） */
 const PIPELINE_NODES = [
-  { key: 'window', label: '航迹窗口', interfaces: ['tracks_window'] },
-  { key: 'intent', label: '意图研判', interfaces: ['assess_intent'] },
-  { key: 'threat', label: '威胁评估', interfaces: ['evaluate_threat'] },
   {
-    key: 'situation',
-    label: '态势分析',
-    interfaces: ['assess_situation', 'maritime_agent', 'c2_push_card'],
+    key: 'perceive',
+    label: 'Ⅰ 主控智能体',
+    interfaces: ['supervisor_dispatch', 'tracks_window'],
+  },
+  {
+    key: 'assess',
+    label: 'Ⅱ 海防研判智能体',
+    interfaces: ['assess_intent', 'evaluate_threat'],
+  },
+  {
+    key: 'synthesis',
+    label: 'Ⅲ 态势分析智能体',
+    interfaces: [
+      'assess_situation',
+      'maritime_analyze',
+      'maritime_agent',
+      'c2_push_situation',
+    ],
   },
   {
     key: 'plan',
-    label: '处置方案',
-    interfaces: ['generate_defense_plan', 'coa_agent', 'c2_push_coa'],
+    label: 'Ⅳ 方案生成智能体',
+    interfaces: [
+      'generate_defense_plan',
+      'coa_round',
+      'c2_push_coa',
+      'c2_get_scenario',
+      'c2_get_knowledge',
+    ],
+  },
+  { key: 'monitor', label: 'Ⅴ 任务监控智能体', interfaces: [] },
+  {
+    key: 'review',
+    label: 'Ⅵ 任务复盘智能体',
+    interfaces: ['report_round', 'c2_get_target_history', 'c2_push_report'],
   },
 ] as const;
 
@@ -171,7 +197,7 @@ interface TreeNode {
   totalMs: number;
 }
 
-/** 管线树：5 节点恒渲染（空态置灰保结构稳定）+ 尾部「链路支撑」收未匹配 span */
+/** 管线树：6 阶段节点恒渲染（空态置灰保结构稳定）+ 尾部「链路支撑」收未匹配 span */
 const tree = computed<TreeNode[]>(() => {
   const nodeOfInterface = new Map<string, string>();
   for (const n of PIPELINE_NODES) {
@@ -240,6 +266,7 @@ const selectedTrace = computed(
 // ---------- 渲染辅助 ----------
 
 const AGENT_LABELS: Record<string, string> = {
+  supervisor: '主控',
   research: '研判',
   operator: '算子',
   c2: '指控',
@@ -285,7 +312,7 @@ function barWidth(ms?: null | number): string {
     <header class="tr-head">
       <div class="tr-head__title">
         <b>L1 TRACE</b>
-        <span>全链路透视 · 航迹窗口 → 意图研判 → 威胁评估 → 态势分析 → 处置方案</span>
+        <span>全链路透视 · 主控智能体 → 海防研判智能体 → 态势分析智能体 → 方案生成智能体 → 任务监控智能体 → 任务复盘智能体</span>
       </div>
 
       <select
@@ -348,6 +375,7 @@ function barWidth(ms?: null | number): string {
               <button
                 class="tr-node__head"
                 type="button"
+                :title="node.label"
                 @click="toggleNode(node.key)"
               >
                 <i
@@ -663,10 +691,14 @@ function barWidth(ms?: null | number): string {
   border-left-color: var(--txt-faint);
 }
 
+/* 阶段名（智能体名）较长：允许收缩截断，悬浮按钮 title 可看全名 */
 .tr-node__label {
+  overflow: hidden;
   font-weight: 700;
   letter-spacing: 1px;
   color: var(--txt);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .tr-node.is-empty .tr-node__label {
@@ -683,6 +715,7 @@ function barWidth(ms?: null | number): string {
 }
 
 .tr-node__meta {
+  flex-shrink: 0;
   margin-left: auto;
   font-size: 9.5px;
   color: var(--txt-dim);
@@ -799,30 +832,49 @@ function barWidth(ms?: null | number): string {
   border-radius: 2px;
 }
 
+/* 参数表：每字段独占一行（dt 左标签 / dd 右值），长值换行可读不截断 */
 .tr-detail__fields {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
-  gap: 4px;
-  margin: 0 0 8px;
+  grid-template-columns: 1fr;
+  margin: 0 0 10px;
+  background: var(--bg3);
+  border: 1px solid rgba(0, 229, 255, 0.08);
 }
 
 .tr-detail__fields > div {
-  padding: 3px 7px;
-  background: var(--bg3);
-  border-left: 2px solid rgba(165, 91, 234, 0.4);
+  display: flex;
+  gap: 10px;
+  align-items: baseline;
+  padding: 4px 9px;
+  border-bottom: 1px solid rgba(122, 147, 176, 0.12);
+}
+
+.tr-detail__fields > div:last-child {
+  border-bottom: none;
 }
 
 .tr-detail__fields dt {
+  flex-shrink: 0;
   font-size: 9px;
+  letter-spacing: 2px;
   color: var(--txt-faint);
 }
 
 .tr-detail__fields dd {
-  overflow: hidden;
+  min-width: 0;
+  margin: 0 0 0 auto;
   font-size: 11px;
+  text-align: right;
+  word-break: break-all;
   color: var(--txt-dim);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+}
+
+/* 状态行：圆点 + 文字（成功绿 / 失败红）快速扫读 */
+.tr-detail__fields dd.is-ok,
+.tr-detail__fields dd.is-fail {
+  display: inline-flex;
+  gap: 5px;
+  align-items: center;
 }
 
 .tr-detail__fields dd.is-ok {
@@ -831,6 +883,25 @@ function barWidth(ms?: null | number): string {
 
 .tr-detail__fields dd.is-fail {
   color: var(--red);
+}
+
+.tr-detail__fields dd.is-ok::before,
+.tr-detail__fields dd.is-fail::before {
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  content: '';
+  border-radius: 50%;
+}
+
+.tr-detail__fields dd.is-ok::before {
+  background: var(--green);
+  box-shadow: 0 0 5px var(--green);
+}
+
+.tr-detail__fields dd.is-fail::before {
+  background: var(--red);
+  box-shadow: 0 0 5px var(--red);
 }
 
 .tr-detail__summary {

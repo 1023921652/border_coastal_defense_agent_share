@@ -1,5 +1,11 @@
 # HTTP 接口文档
 
+> **⚠️ 本文档已废弃（2026-11-20）**：所述为 2026-11 规范 v2 契约（situation_id 1~999、
+> `/api/v1/agent/situation/coa-request`、战术库 tactic_ids 等均已退役）。现行契约为
+> **接口文档 V1.0 + 算子接口规范 V1.0**（camelCase / situationId 1~9999 / type uav|boat /
+> 经纬度 + m / m/s / 任务链 taskId 指控携带）；路径映射与信封码表见
+> `backend/docs/api-envelope.md`，链路语义见 `backend/CLAUDE.md`。本文档仅存档不维护。
+
 版本：V1.0　|　编写人：智能体平台组　|　日期：2026-11-06
 
 ## 1 文档说明

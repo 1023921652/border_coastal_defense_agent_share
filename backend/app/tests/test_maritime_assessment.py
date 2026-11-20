@@ -30,11 +30,13 @@ async def _seed_registry(n=3):
         # 每目标 2 点（<2 点 schema_from_points 返 None 被跳过）
         for dt in (-1, 0):
             pts.append(UpstreamTargetIncrement(
-                target_id=f"T-{i}", timestamp=now + dt, name="不明快艇",
-                type="missile_boat", iff="hostile" if i == 0 else "unknown",
+                uuid=f"T-{i}", t=now + dt,
+                type="uav" if i == 1 else "boat",
+                iff="hostile" if i == 0 else "unknown",
                 rcs=0.4,
-                position={"x": 1.0 + i, "y": 2.0, "lon": 121.63, "lat": 31.21, "alt": 0.0},
-                motion={"speed": 20.0, "heading": 300.0}, domain="vessel",
+                longitude=121.63 + i * 0.001, latitude=31.21,
+                altitude=0.0, speed=20.0,
+                domain="air" if i == 1 else "surface",
             ))
     await track_registry.append_batch(pts)
     return track_registry
@@ -50,7 +52,7 @@ def _install_operator_mocks(monkeypatch, fail_intent=(), fail_threat=(), delay=0
     obs = {"concurrent": 0, "peak": 0, "threat_intents": []}
 
     async def fake_af_intent(schema, scenario):
-        tid = schema["id"]
+        tid = schema["uuid"]
         obs["concurrent"] += 1
         obs["peak"] = max(obs["peak"], obs["concurrent"])
         await asyncio.sleep(delay)
@@ -58,18 +60,19 @@ def _install_operator_mocks(monkeypatch, fail_intent=(), fail_threat=(), delay=0
         if tid in fail_intent:
             raise OperatorError(f"{tid} 意图算子不可达")
         return {
-            "tid": tid,
-            "intent": {"primary_intent": "benign", "primary_label": "正常过境",
+            "uuid": tid,
+            "intent": {"primaryIntent": "benign", "primaryLabel": "正常过境",
                        "confidence": 0.9, "ambiguous": False},
-            "features_summary": {
-                "position": [1.0, 2.0], "speed": 20.0, "heading": 300.0,
-                "zone": "公海/无管制区", "maneuver": "常规巡航",
-                "cpa": 6.0, "tcpa": 600.0, "domain": "surface",
+            "featuresSummary": {
+                "position": [121.63, 31.21], "speed": 20.0, "headingDeg": 300.0,
+                "zone": "远域（预警区外）", "maneuverLabel": "常规航行",
+                "primaryAsset": {"name": "指挥中心", "cpa": 6000.0, "tcpa": 600.0},
+                "domain": "surface",
             },
         }
 
     async def fake_af_threat(schema, scenario, intent_result=None):
-        tid = schema["id"]
+        tid = schema["uuid"]
         obs["concurrent"] += 1
         obs["peak"] = max(obs["peak"], obs["concurrent"])
         await asyncio.sleep(delay)
@@ -82,27 +85,27 @@ def _install_operator_mocks(monkeypatch, fail_intent=(), fail_threat=(), delay=0
             round(index, 2), ("low", "低")
         )
         return {
-            "tid": tid,
-            "name": "不明快艇",
-            "threat": {"threat_index": index, "threat_level": level[0],
-                       "level_label": level[1], "primary_asset": "指挥中心"},
-            "intent": {"primary_intent": "benign", "primary_label": "正常过境",
+            "uuid": tid,
+            "threat": {"threatIndex": index, "threatLevel": level[0],
+                       "levelLabel": level[1], "primaryAsset": "指挥中心"},
+            "intent": {"primaryIntent": "benign", "primaryLabel": "正常过境",
                        "confidence": 0.9, "ambiguous": False},
-            "features_summary": {
-                "position": [1.0, 2.0], "speed": 20.0, "heading": 300.0,
-                "zone": "公海/无管制区", "maneuver": "常规巡航",
-                "cpa": 6.0, "tcpa": 600.0, "domain": "surface",
+            "featuresSummary": {
+                "position": [121.63, 31.21], "speed": 20.0, "headingDeg": 300.0,
+                "zone": "远域（预警区外）", "maneuverLabel": "常规航行",
+                "primaryAsset": {"name": "指挥中心", "cpa": 6000.0, "tcpa": 600.0},
+                "domain": "surface",
             },
         }
 
     async def fake_af_situation(schemas, scenario, intents=None, threats=None):
         return {
-            "global_threat_level": "normal", "global_level_label": "普通",
-            "main_attack_text": "测试简报", "main_attack_bearing": 90.0,
-            "asset_threats": {},
-            "priority_order": [s["id"] for s in schemas],
+            "globalThreatLevel": "low", "globalLevelLabel": "低",
+            "mainAttackText": "测试简报", "mainAttackBearing": 90.0,
+            "assetThreats": {},
+            "priorityOrder": [s["uuid"] for s in schemas],
             "alerts": [],
-            "target_summaries": [],
+            "targetSummaries": [],
         }
 
     monkeypatch.setattr(asmt, "af_assess_intent", fake_af_intent)
@@ -117,7 +120,7 @@ class TestRefreshAssessment:
         obs = _install_operator_mocks(monkeypatch)
         out = await asmt.refresh_maritime_assessment.ainvoke({})
         # 综合 + 矩阵行齐全
-        assert "全域威胁等级「普通」" in out and "测试简报" in out
+        assert "全域威胁等级「低」" in out and "测试简报" in out
         assert "处置顺序：T-0 > T-1 > T-2" in out  # mock synthesis 按输入序回显
         for tid in ("T-0", "T-1", "T-2"):
             assert tid in out and "正常过境" in out
@@ -128,7 +131,7 @@ class TestRefreshAssessment:
         # 三目标全部 threat 拿到完整意图（无丢失；传的是 IntentResult 子 dict）
         assert len(obs["threat_intents"]) == 3
         assert all(
-            (ir or {}).get("primary_label") == "正常过境"
+            (ir or {}).get("primaryLabel") == "正常过境"
             for _, ir in obs["threat_intents"]
         )
         # 并行发生（3 目标 × 50ms 串行 >300ms，并行应观测到并发峰值 ≥2）

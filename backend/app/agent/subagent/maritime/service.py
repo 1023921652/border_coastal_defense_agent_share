@@ -34,12 +34,24 @@ def _record_round(
         trace_id=trace_id, ok=ok, duration_ms=elapsed_sec * 1000,
         input_summary=f"时间窗 {tid_count} 目标",
         output_summary=(
-            f"priority={final.get('priority') or 'N/A'} sid={card.get('situation_id') or '-'}"
+            f"sid={card.get('situationId') or '-'}"
             if final else None
         ),
-        task_id=card.get("situation_id"),
+        task_id=card.get("situationId"),
         attributes={"thread_id": trace_id},
         error=str(error) if error else None,
+    )
+
+
+def _record_dispatch(tid_count: int, trace_id: str) -> None:
+    """主控智能体调度叙事 span（阶段Ⅰ 感知接入；周期激活与调度海防研判
+    智能体是同一动作，单条 span 承载；record_span 纯内存永不抛）。"""
+    recorder.record_span(
+        interface="supervisor_dispatch", name="主控智能体调度",
+        agent="supervisor", stage_no=1, trace_id=trace_id,
+        input_summary=f"时间窗 {tid_count} 目标",
+        output_summary="周期激活 · 调度海防研判智能体",
+        attributes={"thread_id": trace_id, "trigger": "timer"},
     )
 
 
@@ -48,8 +60,7 @@ async def ainvoke_maritime() -> dict:
 
     返回：
         {
-          "matrix": {target_id: {...研判快照}},
-          "priority": str,                  # P0/P1/P2 分级（classify 确定性映射）
+          "matrix": {uuid: {...研判快照}},
           "card": dict | None,              # 每轮必推（智能体失败也有模板降级卡）
           "analysis_md": str | None,        # 海防智能体分析 markdown（降级为模板版）
           "elapsed": float,
@@ -70,6 +81,9 @@ async def ainvoke_maritime() -> dict:
     # Send fanout 子 task 按 PEP 567 复制 context，算子 span 自动挂本轮。
     thread_id = "maritime-graph-" + now_bj_aware().strftime("%Y%m%d-%H%M%S-%f")[:-3]
     token = trace_context.set_trace(thread_id)
+    # 主控调度叙事 span（阶段Ⅰ 感知接入）打在图执行前——这正是「定时器激活
+    # → 一轮研判开工」的时刻；窗口无目标时上方已提前抛出，不会打到。
+    _record_dispatch(len(tids), thread_id)
     try:
         try:
             final = await asyncio.wait_for(
@@ -79,7 +93,6 @@ async def ainvoke_maritime() -> dict:
                         "intent_results": {},
                         "threat_results": {},
                         "matrix": {},
-                        "priority": "",
                         "synthesis": {},
                         "card_targets": [],
                         "agent_result": None,
@@ -120,8 +133,8 @@ async def ainvoke_maritime() -> dict:
 
     elapsed = time.monotonic() - started
     logger.info(
-        "[maritime] done: targets=%d priority=%s elapsed=%.1fs",
-        len(final.get("targets") or []), final.get("priority") or "N/A", elapsed,
+        "[maritime] done: targets=%d elapsed=%.1fs",
+        len(final.get("targets") or []), elapsed,
     )
     _record_round(
         trace_id=thread_id, ok=True, elapsed_sec=elapsed,
@@ -129,7 +142,6 @@ async def ainvoke_maritime() -> dict:
     )
     return {
         "matrix": final.get("matrix") or {},
-        "priority": final.get("priority", ""),
         "card": final.get("card"),
         "analysis_md": final.get("analysis_md"),
         "elapsed": elapsed,

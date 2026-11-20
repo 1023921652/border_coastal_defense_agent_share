@@ -12,7 +12,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 
 from langchain.agents import create_agent
@@ -94,17 +93,18 @@ def _agent_config() -> dict:
 
 
 async def ainvoke_report_agent(
-    task_log: dict, coa_plan_text: str, headline: str
+    tracks_md: str, plan_text: str, headline: str
 ) -> str:
-    """执行日志 + 处置指令 → 任务简报 markdown。
+    """目标历史航迹 + 处置方案定稿 → 任务简报 markdown。
 
-    单条 HumanMessage 注入（JSON 日志 + 处置指令文本块（service 层经
-    coa_agent/render.py 序列化）+ 态势标题）；LLM 纯文本输出直返。
+    单条 HumanMessage 注入（航迹材料（service 层经 c2.aget_target_history
+    取材序列化）+ 方案文本块（coa_agent/render.format_plan 序列化，
+    指挥员修改版优先）+ 态势标题）；LLM 纯文本输出直返。
     失败（构建/LLM/超时/空输出）抛 ReportAgentError。
     """
     user_content = (
-        f"【任务执行过程日志】\n```json\n{json.dumps(task_log, ensure_ascii=False)}\n```\n\n"
-        f"【处置指令】\n{coa_plan_text}\n\n"
+        f"【处置方案定稿】\n{plan_text}\n\n"
+        f"【目标历史航迹】\n{tracks_md}\n\n"
         f"【态势标题】{headline}"
     )
     try:

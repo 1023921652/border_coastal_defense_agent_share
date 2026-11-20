@@ -54,8 +54,8 @@ async def _sleep(sec: float) -> None:
 async def _handle_message(data) -> None:
     """单包处理：解析 → 入队；坏包 WARN 丢弃不炸循环。
 
-    UpstreamEventStream 嵌套校验（targets 逐点），任一点坏整包丢弃——
-    保持既有粒度：半包入队会造成时间窗点列残缺。
+    UpstreamEventStream 嵌套校验（targets 逐点，camelCase/extra=forbid），
+    任一点坏整包丢弃——保持既有粒度：半包入队会造成时间窗点列残缺。
 
     友方目标（iff=friendly）不参与研判链（意图/威胁/态势/方案），
     入窗前整点丢弃——上游契约仍接受 friendly（producer 无需改造），

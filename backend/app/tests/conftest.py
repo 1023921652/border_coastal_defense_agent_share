@@ -112,6 +112,7 @@ def _isolate_c2(monkeypatch: pytest.MonkeyPatch):
 
     - push 打桩 AsyncMock(返 True)：生产者（assembly/coa service）经模块
       属性访问调用，打桩即全链路生效；测试可断言 call_args_list 捕获帧；
+    - aget_target_history 打桩返 None（report_agent 走航迹史缺席降级）；
     - scenario GET 缓存预填本地真相源：aget_scenario 缓存命中直接返回，
       绝不发 HTTP（aget_knowledge 无缓存，仍走打桩的 get_c2_client，
       失败回退本地兜底——由各用例自行决定是否覆盖 get_c2_client）。
@@ -121,9 +122,10 @@ def _isolate_c2(monkeypatch: pytest.MonkeyPatch):
     from app.c2 import client as c2
     from app.c2 import knowledge
 
-    monkeypatch.setattr(c2, "push_situation_card", AsyncMock(return_value=True))
+    monkeypatch.setattr(c2, "push_situation", AsyncMock(return_value=True))
     monkeypatch.setattr(c2, "push_coa_result", AsyncMock(return_value=True))
     monkeypatch.setattr(c2, "push_report_result", AsyncMock(return_value=True))
+    monkeypatch.setattr(c2, "aget_target_history", AsyncMock(return_value=None))
     monkeypatch.setattr(c2, "_scenario_cache", knowledge.get_scenario())
     yield
 

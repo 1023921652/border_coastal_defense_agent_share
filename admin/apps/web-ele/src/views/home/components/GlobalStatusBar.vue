@@ -3,10 +3,12 @@ import type { FeedStatus } from '../composables/useInsightFeed';
 
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 
+import { THREAT_LEVELS } from '../constants/insight';
+
 /**
  * V3 顶栏：平台标识 + 焦点行（焦点目标/目标数/tick）+ 最新态势摘要
- * （P0-P2 徽章/全局威胁等级/headline/生成时刻）+ L1 TRACE 入口 +
- * 轮询状态灯 + 实时时钟。
+ * （全局威胁等级徽章/headline/生成时刻 createTime）+ L1 TRACE 入口 +
+ * 轮询状态灯 + 实时时钟（priority 徽章已随 V1.0 契约删除）。
  *
  * 原型的六阶段条/人工门禁灯为纯模拟回放特性（后端无对应数据），按范围
  * 裁定不实现；L1 全链路视图改为 TraceOverlay 全屏覆盖（按钮打开）。
@@ -41,7 +43,7 @@ const statusMeta = computed(() => {
 });
 
 const generatedTime = computed(
-  () => (props.card?.generated_at ?? '').slice(11, 19) || '--:--:--',
+  () => (props.card?.createTime ?? '').slice(11, 19) || '--:--:--',
 );
 
 /** 综合态势告警汇聚（渠道划分：全局 alerts 在前 + 逐目标 alerts 保序去重） */
@@ -50,7 +52,7 @@ const alertList = computed<string[]>(() => {
   const raw: string[] = [];
   const globalAlerts = synthesis?.alerts;
   if (Array.isArray(globalAlerts)) raw.push(...globalAlerts);
-  const summaries = synthesis?.target_summaries;
+  const summaries = synthesis?.targetSummaries;
   if (Array.isArray(summaries)) {
     for (const s of summaries) {
       if (Array.isArray(s?.alerts)) raw.push(...s.alerts);
@@ -58,9 +60,15 @@ const alertList = computed<string[]>(() => {
   }
   return [...new Set(raw.filter((a) => typeof a === 'string' && a))];
 });
-const priorityColor = computed(() => {
-  const p = props.card?.priority;
-  return p === 'P0' ? '#FF4757' : (p === 'P1' ? '#FF9F43' : '#00E5FF');
+
+/** 全局威胁等级徽章（色随四级；数据缺席青色占位） */
+const levelBadge = computed(() => {
+  const level = props.card?.synthesis?.globalThreatLevel ?? '';
+  const meta = THREAT_LEVELS[level];
+  return {
+    color: meta?.color ?? '#00E5FF',
+    label: props.card?.synthesis?.globalLevelLabel ?? meta?.label ?? '--',
+  };
 });
 
 /** 本地实时时钟（HH:MM:SS，每秒刷新） */
@@ -95,11 +103,11 @@ onUnmounted(() => {
 
     <div class="situation">
       <template v-if="card">
-        <span class="badge" :style="{ borderColor: priorityColor, color: priorityColor }">
-          {{ card.priority }}
-        </span>
-        <span v-if="card.synthesis?.global_level_label" class="badge badge--level">
-          全局威胁 · {{ card.synthesis.global_level_label }}
+        <span
+          class="badge"
+          :style="{ borderColor: levelBadge.color, color: levelBadge.color }"
+        >
+          {{ levelBadge.label }}
         </span>
         <span class="headline" :title="card.headline">{{ card.headline }}</span>
         <span

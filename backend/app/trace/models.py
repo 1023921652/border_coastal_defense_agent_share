@@ -13,9 +13,10 @@
 - enterprise_id 恒 tracks_system_tenant_id（后台链路写入方决定，镜像
   situation.repository 租户铁律）。
 
-六阶段（stage_no）：
-  1 航迹接入 / 2 态势研判 / 3 算子服务 / 4 方案生成 / 5 指控推送 / 6 任务终结
-agent 枚举：research（研判链）/ operator（算子）/ c2（指控接口）/ plan（方案）/ report（简报）
+六阶段（stage_no，透视大屏叙事口径）：
+  1 感知接入 / 2 目标研判 / 3 态势综合 / 4 方案生成 / 5 执行监控 / 6 任务复盘
+agent 枚举：supervisor（主控调度叙事）/ research（研判链）/ operator（算子）/
+  c2（指控接口）/ plan（方案）/ report（简报）
 """
 from __future__ import annotations
 

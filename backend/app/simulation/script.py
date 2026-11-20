@@ -1,10 +1,13 @@
 """指控平台仿真剧本（Python 纯函数重实现）。
 
 五目标 1Hz 推演（海警无人装备跨域协同场景：《无人装备跨域协同典型场景
-与年底演示方案》），几何约定与真实契约一致（表1-1~1-4）：
-- 原点指挥所 (121.62, 31.20)，x 东 y 北 km，heading 北 0° 顺时针；
+与年底演示方案》），几何约定与真实契约一致（接口文档 V1.0 6.1）：
+- 内部推演仍用局部平面（原点指挥所 (121.62, 31.20)，x 东 y 北 km，
+  heading 北 0° 顺时针），上报时换算经纬度（度）——算子侧统一做投影；
 - 位置按拍积分：第 t 拍上报位置 = 起点 + Σ(第 k 拍速度步进, k=0..t-1)，
-  故 tick=0 即起点；上报的 heading/speed/iff/rcs 是第 t 拍当前状态。
+  故 tick=0 即起点；上报的 speed/iff/rcs 是第 t 拍当前状态
+  （heading 不上报，由算子从航迹推算）。
+- type 收窄两值（uav/boat，域由 type 硬表判定）；uuid 沿用旧编号。
 
 时空压缩声明：文档目标初距 20km/流程 45min → 画布 ±20km/300 拍 5min
 安全阀。阶段切换压缩进 300 拍：UAV 红外发现 t=60 / USV 前出占位
@@ -18,8 +21,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from app.agent.tracks.schemas import (
-    MotionState,
-    Position2D,
     UpstreamEventStream,
     UpstreamTargetIncrement,
 )
@@ -43,17 +44,16 @@ WARNING_EFFECT_TICK = 180 # 声光警告生效 → 目标减速（P1→常态演
 class _TargetSpec:
     """单目标剧本定义：起点 + 逐拍状态函数 (heading°, speed_kn, iff, rcs)。
 
-    domain 默认 vessel；alt_at 仅 air 目标提供（UAV 按阶段变换高度），
-    vessel 目标恒 0.0。
+    type 两值（uav/boat）；alt_at 仅 air 目标提供（UAV 按阶段变换高度），
+    boat 目标恒 0.0。
     """
 
     target_id: str
-    name: str
     type: str
     start_x: float
     start_y: float
     state_at: Callable[[int], tuple[float, float, str, float]]
-    domain: str = "vessel"
+    domain: str = "surface"
     alt_at: Callable[[int], float] | None = None
 
 
@@ -99,20 +99,18 @@ def _t21_state(tick: int) -> tuple[float, float, str, float]:
 
 _TARGET_SPECS: tuple[_TargetSpec, ...] = (
     # 我方「1+1+1」编成三平台 + 查缉目标 + 背景商船（五目标全上态势图）。
-    # type 对齐 2026-11 规范 v2 的 14 枚举：海警执法艇 patrol→destroyer、
-    # 无人机 uav、无人艇 usv→missile_boat、走私快艇 smuggling_boat→armed_fishing、
-    # 过路商船 cargo→merchant（domain 字段保留 upstream air|vessel 契约）。
-    _TargetSpec("T-01", "海警执法艇", "destroyer", -2.0, 2.0, _t01_state),
-    _TargetSpec("T-02", "前出侦察无人机", "uav", 7.5, -6.5, _t02_state,
+    # type 两值：T-02 前出侦察无人机 uav（air），其余平台/船舶 boat（surface）。
+    _TargetSpec("T-01", "boat", -2.0, 2.0, _t01_state),
+    _TargetSpec("T-02", "uav", 7.5, -6.5, _t02_state,
                 domain="air", alt_at=_t02_alt),
-    _TargetSpec("T-03", "无人拦截艇", "missile_boat", 0.0, 3.5, _t03_state),
-    _TargetSpec("T-17", "无AIS走私快艇", "armed_fishing", 4.0, -7.0, _t17_state),
-    _TargetSpec("T-21", "过路商船", "merchant", -12.0, -2.0, _t21_state),
+    _TargetSpec("T-03", "boat", 0.0, 3.5, _t03_state),
+    _TargetSpec("T-17", "boat", 4.0, -7.0, _t17_state),
+    _TargetSpec("T-21", "boat", -12.0, -2.0, _t21_state),
 )
 
 
 def _position_at(spec: _TargetSpec, tick: int) -> tuple[float, float]:
-    """起点按拍积分到第 tick 拍（每拍 1s），返回局部笛卡尔坐标 (km)。"""
+    """起点按拍积分到第 tick 拍（每拍 1s），返回局部平面坐标 (km)。"""
     x, y = spec.start_x, spec.start_y
     for k in range(tick):
         heading_deg, speed_kn, _, _ = spec.state_at(k)
@@ -127,33 +125,25 @@ def build_tick_payload(tick: int, now_ts: int) -> UpstreamEventStream:
     """构造第 tick 拍的完整仿真航迹包（pydantic 对象，publish 前自行 model_dump_json）。
 
     :param tick: 拍号（0 起），超出安全阀由 publisher 负责停机，此处不校验。
-    :param now_ts: 当前 UTC 时间戳（秒），同时用作 batch/target timestamp。
+    :param now_ts: 当前 UTC 时间戳（秒），同时用作 batch/target 时间戳。
     """
     targets: list[UpstreamTargetIncrement] = []
     for spec in _TARGET_SPECS:
-        heading, speed_kn, iff, rcs = spec.state_at(tick)
+        _, speed_kn, iff, rcs = spec.state_at(tick)
         x, y = _position_at(spec, tick)
         alt = spec.alt_at(tick) if spec.alt_at is not None else 0.0
         targets.append(
             UpstreamTargetIncrement(
-                timestamp=now_ts,
-                target_id=spec.target_id,
-                name=spec.name,
+                t=now_ts,
+                uuid=spec.target_id,
                 type=spec.type,
                 iff=iff,
                 rcs=rcs,
-                position=Position2D(
-                    x=round(x, 3),
-                    y=round(y, 3),
-                    lon=round(ORIGIN_LON + x * 1000.0 / (M_PER_DEG * COS_LAT), 6),
-                    lat=round(ORIGIN_LAT + y * 1000.0 / M_PER_DEG, 6),
-                    alt=alt,
-                ),
-                motion=MotionState(
-                    speed=round(speed_kn * KN_MS, 2),
-                    heading=heading,
-                ),
+                longitude=round(ORIGIN_LON + x * 1000.0 / (M_PER_DEG * COS_LAT), 6),
+                latitude=round(ORIGIN_LAT + y * 1000.0 / M_PER_DEG, 6),
+                altitude=alt,
+                speed=round(speed_kn * KN_MS, 2),
                 domain=spec.domain,
             )
         )
-    return UpstreamEventStream(batch_timestamp=now_ts, targets=targets)
+    return UpstreamEventStream(batchTimestamp=now_ts, targets=targets)

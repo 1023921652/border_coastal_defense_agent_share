@@ -1,7 +1,8 @@
 """仿真状态（进程内存单例）：环形事件缓冲 + 航迹快照 + 方案字典，供 HTTP 轮询读取。
 
-数据来源：publisher 写 tracks 快照与剧本节拍；card/coa-result 推送端点
-写归一化帧（card / coa_result）。并发模型：所有方法同事件循环单线程执行，
+数据来源：publisher 写 tracks 快照与剧本节拍；situation/coa-result/
+report-result 推送端点写归一化帧（card / coa_result / report_result）。
+并发模型：所有方法同事件循环单线程执行，
 多步变更内部无 await 不会被交叉；append_frame 加锁是防御性约定（未来引入
 await 点时语义不漂移）。
 
@@ -33,10 +34,10 @@ class SimulationState:
         self._lock = asyncio.Lock()
         self.seq: int = 0                     # 帧序号，单调递增（环形淘汰后不回绕）
         self.events: deque[dict] = deque(maxlen=EVENT_BUFFER_MAX)  # {seq, frame}
-        self.tracks: dict[str, dict] = {}     # target_id → 最新航迹扁平 dict
+        self.tracks: dict[str, dict] = {}     # uuid → 最新航迹扁平 dict
         self.latest_card: dict | None = None  # 最近一张态势卡片（单卡槽语义）
-        self.coa_by_sid: dict[str, dict] = {} # situation_id → 最新 coa_result 帧
-        self.report_by_sid: dict[str, dict] = {} # situation_id → 最新 report_result 帧
+        self.coa_by_sid: dict[str, dict] = {} # situationId → 最新 coa_result 帧
+        self.report_by_sid: dict[str, dict] = {} # taskId → 最新 report_result 帧
         self.running: bool = False
         self.tick: int = 0
         self.started_at: int | None = None    # 剧本启动 epoch 秒
@@ -56,16 +57,16 @@ class SimulationState:
             if ftype == "card":
                 self.latest_card = frame.get("data") or None
             elif ftype == "coa_result":
-                sid = str(frame.get("situation_id") or "")
+                sid = str(frame.get("situationId") or "")
                 if sid:
                     self.coa_by_sid[sid] = frame
                     if len(self.coa_by_sid) > COA_KEEP:
                         # dict 保插入序，弹出最旧（同 sid 重写不挪位）
                         self.coa_by_sid.pop(next(iter(self.coa_by_sid)))
             elif ftype == "report_result":
-                sid = str(frame.get("situation_id") or "")
-                if sid:
-                    self.report_by_sid[sid] = frame
+                tid = str(frame.get("taskId") or "")
+                if tid:
+                    self.report_by_sid[tid] = frame
                     if len(self.report_by_sid) > REPORT_KEEP:
                         self.report_by_sid.pop(next(iter(self.report_by_sid)))
             return self.seq
@@ -76,19 +77,17 @@ class SimulationState:
         """以最新一拍覆盖各目标航迹快照（扁平化，供前端地图直接消费）。"""
         for t in targets:
             d = t.model_dump()
-            self.tracks[d["target_id"]] = {
-                "target_id": d["target_id"],
-                "name": d["name"],
+            self.tracks[d["uuid"]] = {
+                "uuid": d["uuid"],
                 "type": d["type"],
+                "domain": d["domain"],
                 "iff": d["iff"],
                 "rcs": d["rcs"],
-                "x": d["position"]["x"],
-                "y": d["position"]["y"],
-                "lon": d["position"]["lon"],
-                "lat": d["position"]["lat"],
-                "speed": d["motion"]["speed"],
-                "heading": d["motion"]["heading"],
-                "timestamp": d["timestamp"],
+                "longitude": d["longitude"],
+                "latitude": d["latitude"],
+                "altitude": d["altitude"],
+                "speed": d["speed"],
+                "t": d["t"],
             }
 
     # --- 剧本节拍（router/publisher 调用） ---

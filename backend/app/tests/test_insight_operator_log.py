@@ -70,11 +70,11 @@ def _install_fake_client(monkeypatch, handler) -> _FakeClient:
     return client
 
 
-_TARGET = {"id": "T01", "name": "X", "type": "patrol_boat", "iff": "unknown",
-           "rcs": 1.0, "track": [{"t": 0, "x": 1, "y": 1, "alt": 0, "speed": 0.005},
-                                 {"t": 1, "x": 2, "y": 1, "alt": 0, "speed": 0.005}]}
-_SCENARIO = {"name": "s", "center": [0, 0], "enemy_side": "north",
-             "border_label": "L", "border": [], "assets": []}
+_TARGET = {"uuid": "T01", "type": "boat", "iff": "unknown",
+           "rcs": 1.0, "track": [{"t": 0, "longitude": 121.6, "latitude": 31.2, "altitude": 0.0, "speed": 5.0},
+                                 {"t": 1, "longitude": 121.601, "latitude": 31.2, "altitude": 0.0, "speed": 5.0}]}
+_SCENARIO = {"name": "s", "enemySide": "north", "borderLabel": "L",
+             "border": [[121.0, 31.0], [122.0, 31.0]], "assets": [], "zones": []}
 
 
 @pytest.fixture(autouse=True)
@@ -104,7 +104,7 @@ def _mock_auth_ctx() -> AuthContext:
 
 async def test_span_recorded_on_success(monkeypatch):
     """成功调用：1 条 ok span，request/response 完整入 payload 键。"""
-    resp_body = {"tid": "T01", "name": "X", "intent": {"betp": {}}, "features_summary": {}}
+    resp_body = {"uuid": "T01", "intent": {"betp": {}}, "featuresSummary": {}}
     _install_fake_client(
         monkeypatch, lambda ep, pl: _FakeResponse(200, resp_body)
     )
@@ -116,12 +116,12 @@ async def test_span_recorded_on_success(monkeypatch):
     span = spans[0]
     assert span["interface"] == "assess_intent"
     assert span["agent"] == "operator"
-    assert span["stage_no"] == 3
+    assert span["stage_no"] == 2
     assert span["target_id"] == "T01"
     assert span["ok"] is True
     assert span["error_text"] is None
     assert span["duration_ms"] >= 0
-    assert span["request"]["target"]["id"] == "T01"
+    assert span["request"]["target"]["uuid"] == "T01"
     assert span["response"] == resp_body
 
 
@@ -137,7 +137,7 @@ async def test_span_recorded_on_4xx(monkeypatch):
     span = _spans()[0]
     assert span["ok"] is False
     assert "422" in (span["error_text"] or "")
-    assert span["request"]["target"]["id"] == "T01"
+    assert span["request"]["target"]["uuid"] == "T01"
 
 
 async def test_span_retry_exhausted_single_entry(monkeypatch):
@@ -166,9 +166,9 @@ async def test_span_multi_target_tid_none(monkeypatch):
     """assess_situation 多目标算子 target_id=None（链路级 span 语义）。"""
     _install_fake_client(
         monkeypatch,
-        lambda ep, pl: _FakeResponse(200, {"target_summaries": []}),
+        lambda ep, pl: _FakeResponse(200, {"targetSummaries": []}),
     )
-    await ops.af_assess_situation([_TARGET, {**_TARGET, "id": "T02"}], _SCENARIO)
+    await ops.af_assess_situation([_TARGET, {**_TARGET, "uuid": "T02"}], _SCENARIO)
     span = _spans()[0]
     assert span["interface"] == "assess_situation"
     assert span["target_id"] is None
@@ -222,11 +222,11 @@ def test_endpoint_aggregates_state_and_items(monkeypatch):
     )
     _mock_round_reads(monkeypatch)
     simulation_state.apply_tracks([UpstreamTargetIncrement(
-        target_id="T01", name="X", type="patrol_boat", iff="unknown",
-        rcs=1.0, position={"x": 1, "y": 2, "lon": 121.6, "lat": 31.2, "alt": 0},
-        motion={"speed": 5.0, "heading": 90}, domain="vessel", timestamp=1,
+        uuid="T01", type="boat", iff="unknown",
+        rcs=1.0, longitude=121.6, latitude=31.2, altitude=0.0, speed=5.0,
+        domain="surface", t=1,
     )])
-    simulation_state.latest_card = {"situation_id": "1", "priority": "P1",
+    simulation_state.latest_card = {"situationId": "1",
                                     "headline": "h", "targets": [], "synthesis": {}}
 
     _auth_override()
@@ -235,8 +235,8 @@ def test_endpoint_aggregates_state_and_items(monkeypatch):
             r = client.get("/api/v1/agent/insight/overview")
             assert r.status_code == 200
             data = r.json()["data"]
-            assert data["card"]["situation_id"] == "1"
-            assert data["tracks"][0]["target_id"] == "T01"
+            assert data["card"]["situationId"] == "1"
+            assert data["tracks"][0]["uuid"] == "T01"
             assert data["operator_log"]["items"][0]["operator"] == "assess_intent"
             assert data["operator_log"]["items"][0]["tid"] == "T01"
     finally:
@@ -250,7 +250,7 @@ def test_endpoint_items_failure_degrades(monkeypatch):
         AsyncMock(side_effect=RuntimeError("db boom")),
     )
     _mock_round_reads(monkeypatch)
-    simulation_state.latest_card = {"situation_id": "2", "priority": "P2",
+    simulation_state.latest_card = {"situationId": "2",
                                     "headline": "x", "targets": []}
 
     _auth_override()
@@ -259,7 +259,7 @@ def test_endpoint_items_failure_degrades(monkeypatch):
             r = client.get("/api/v1/agent/insight/overview")
             assert r.status_code == 200
             data = r.json()["data"]
-            assert data["card"]["situation_id"] == "2"
+            assert data["card"]["situationId"] == "2"
             assert data["operator_log"] == {"items": []}
     finally:
         app.dependency_overrides.clear()
@@ -302,17 +302,17 @@ def test_endpoint_window_targets_latest_point(monkeypatch):
         "app.api.v1.insight.track_registry",
         _FakeRegistry({
             "T-17": [
-                {"name": "旧", "type": "missile_boat", "iff": "hostile",
-                 "domain": "vessel", "position": {"x": 1}, "motion": {"speed": 1},
-                 "timestamp": 100},
-                {"name": "不明导弹快艇", "type": "missile_boat", "iff": "hostile",
-                 "domain": "vessel", "position": {"x": 2, "y": 3},
-                 "motion": {"speed": 18.0, "heading": 270}, "timestamp": 101},
+                {"type": "boat", "iff": "hostile", "rcs": 0.8,
+                 "domain": "surface", "t": 100,
+                 "longitude": 121.6, "latitude": 31.2, "altitude": 0.0, "speed": 5.0},
+                {"type": "boat", "iff": "hostile", "rcs": 0.9,
+                 "domain": "surface", "t": 101,
+                 "longitude": 121.61, "latitude": 31.21, "altitude": 0.0, "speed": 18.0},
             ],
             "T-21": [
-                {"name": "侦察船", "type": "recon_ship", "iff": "unknown",
-                 "domain": "vessel", "position": {"x": 9}, "motion": {"speed": 3},
-                 "timestamp": 200},
+                {"type": "uav", "iff": "unknown", "rcs": 0.3,
+                 "domain": "air", "t": 200,
+                 "longitude": 121.69, "latitude": 31.29, "altitude": 80.0, "speed": 3.0},
             ],
         }),
     )
@@ -322,9 +322,11 @@ def test_endpoint_window_targets_latest_point(monkeypatch):
             r = client.get("/api/v1/agent/insight/overview")
             assert r.status_code == 200
             wt = r.json()["data"]["window_targets"]
-            assert [t["tid"] for t in wt] == ["T-17", "T-21"]
-            assert wt[0]["name"] == "不明导弹快艇" and wt[0]["timestamp"] == 101
-            assert wt[0]["position"] == {"x": 2, "y": 3}
+            assert [t["uuid"] for t in wt] == ["T-17", "T-21"]
+            # 每目标取最新点（t=101），旧点不外发；name/heading 已随 V1.0 契约删除
+            assert wt[0]["t"] == 101 and wt[0]["rcs"] == 0.9
+            assert wt[0]["longitude"] == 121.61
+            assert wt[1]["domain"] == "air"
     finally:
         app.dependency_overrides.clear()
 
@@ -333,14 +335,14 @@ def test_endpoint_pipeline_and_supervisor_pass_through(monkeypatch):
     """研判节/W1 摘要节：pipeline 与 supervisor 透传 + TTL 缓存命中（mock 只查一次）。"""
     pipeline = {
         "trace_id": "maritime-graph-t1", "round_ts": "2026-11-13T10:00:00",
-        "intents": {"T-17": {"tid": "T-17", "intent": {}}},
-        "threats": {"T-17": {"tid": "T-17", "threat": {}}},
+        "intents": {"T-17": {"uuid": "T-17", "intent": {}}},
+        "threats": {"T-17": {"uuid": "T-17", "threat": {}}},
         "agent_card": {"headline": "h", "synthesis_text": "s"},
         "spans": [{"interface": "maritime_round", "ok": True}],
     }
     broadcasts = [{"interface": "maritime_agent", "ts": "t", "ok": True,
                    "duration_ms": 2, "output_summary": "headline"}]
-    demand = [{"interface": "coa_agent", "ts": "t", "ok": True,
+    demand = [{"interface": "coa_round", "ts": "t", "ok": True,
                "duration_ms": 9, "output_summary": "方案已下发"}]
     monkeypatch.setattr(
         "app.trace.repository.a_interface_items", AsyncMock(return_value=[])
@@ -364,7 +366,7 @@ def test_endpoint_pipeline_and_supervisor_pass_through(monkeypatch):
             assert data["pipeline"]["trace_id"] == "maritime-graph-t1"
             assert data["pipeline"]["spans"][0]["interface"] == "maritime_round"
             assert data["supervisor"]["broadcasts"][0]["output_summary"] == "headline"
-            assert data["supervisor"]["demand_tasks"][0]["interface"] == "coa_agent"
+            assert data["supervisor"]["demand_tasks"][0]["interface"] == "coa_round"
             # TTL 5s 内第二次请求命中缓存——三查各只执行一次
             assert latest.await_count == 1
     finally:
@@ -380,7 +382,7 @@ def test_endpoint_pipeline_failure_degrades(monkeypatch):
         "app.trace.repository.alatest_round_outputs",
         AsyncMock(side_effect=RuntimeError("db boom")),
     )
-    simulation_state.latest_card = {"situation_id": "3", "priority": "P1",
+    simulation_state.latest_card = {"situationId": "3",
                                     "headline": "y", "targets": []}
 
     _auth_override()
@@ -391,7 +393,7 @@ def test_endpoint_pipeline_failure_degrades(monkeypatch):
             data = r.json()["data"]
             assert data["pipeline"] is None
             assert data["supervisor"] == {"broadcasts": [], "demand_tasks": []}
-            assert data["card"]["situation_id"] == "3"
+            assert data["card"]["situationId"] == "3"
     finally:
         app.dependency_overrides.clear()
 
@@ -459,7 +461,7 @@ def test_span_detail_endpoint(monkeypatch):
               "interface": "assess_intent", "name": "算子 assess_intent",
               "target_id": "T-17", "task_id": None, "ok": True, "duration_ms": 8,
               "input_summary": "target=T-17", "output_summary": None, "error": None,
-              "payload": {"request": {"target": {"id": "T-17"}},
+              "payload": {"request": {"target": {"uuid": "T-17"}},
                           "response": {"intent": {}}},
               "ts": "2026-11-11T10:00:00"}
     amock = AsyncMock(return_value=detail)
@@ -470,7 +472,7 @@ def test_span_detail_endpoint(monkeypatch):
             r = client.get("/api/v1/agent/insight/spans/3")
             assert r.status_code == 200
             data = r.json()["data"]
-            assert data["payload"]["request"]["target"]["id"] == "T-17"
+            assert data["payload"]["request"]["target"]["uuid"] == "T-17"
 
             amock.return_value = None
             assert client.get("/api/v1/agent/insight/spans/999").status_code == 404

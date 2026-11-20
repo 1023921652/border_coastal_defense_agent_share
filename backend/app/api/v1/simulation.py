@@ -3,10 +3,10 @@
 分两类消费方：
 - admin 仿真页（用户消费）：``GET /state`` 1s 轮询全量快照 + events 增量
   （单端点合并防双请求状态撕裂），剧本启停走 POST——以上 CurrentUser 鉴权；
-- 指控平台系统接口（系统间消费，免鉴权须部署层网络隔离）：``POST /card``
+- 指控平台系统接口（系统间消费，免鉴权须部署层网络隔离）：``POST /situation``
   态势卡推送 / ``POST /coa-result`` 方案结果推送（真实指控系统按同契约对接，
   agent 侧客户端在 ``app/c2/client.py``）/ ``POST /report-result`` 任务简报
-  推送 / ``GET /task-log`` 任务执行日志获取（任务终结闭环回调）/
+  推送 / ``GET /target-history`` 目标历史航迹拉取（任务终结简报取材）/
   ``GET /scenario|knowledge`` 想定与知识库分发（真相源 ``app/c2/knowledge.py``）。
 
 薄包装约定：业务与状态在 ``app/simulation/``，本文件只做路由 + 参数钳位。
@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import logging
+import time
 
 from fastapi import APIRouter, HTTPException, Query
 
@@ -74,12 +75,12 @@ async def stop_script(ctx: CurrentUser) -> dict:
     }
 
 
-@router.post("/card")
-async def push_situation_card(payload: SituationCardPush) -> dict:
+@router.post("/situation")
+async def push_situation(payload: SituationCardPush) -> dict:
     """态势卡推送入口（指控平台模拟接口：免鉴权，须部署层网络隔离）。
 
     归一化规则沿用历史 subscriber：裸 card 包装 ``{type:'card', data:…}``
-    后入 state（state 分流逻辑不变）；422 走 FastAPI 默认。
+    后入 state（state 分流逻辑不变）；422 走 FastAPI 默认（信封 40001）。
     """
     frame = {"type": "card", "data": payload.model_dump()}
     seq = await simulation_state.append_frame(frame)
@@ -91,7 +92,7 @@ async def push_coa_result(payload: CoaResultPush) -> dict:
     """方案结果推送入口（指控平台模拟接口：免鉴权，须部署层网络隔离）。
 
     归一化规则沿用历史 subscriber：``type='coa_result'`` 展平进帧后入
-    state（situation_id/md/error/card 摘要由模型透传）。
+    state（situationId/planText/error 等由模型透传）。
     """
     frame = {"type": "coa_result", **payload.model_dump()}
     seq = await simulation_state.append_frame(frame)
@@ -110,62 +111,78 @@ async def push_report_result(payload: ReportResultPush) -> dict:
     return {"ok": True, "seq": seq}
 
 
-@router.get("/task-log")
-async def get_task_log(
-    situation_id: str = Query(min_length=1, max_length=16),
+@router.get("/target-history")
+async def get_target_history(
+    uuid: str = Query(min_length=1, max_length=64),
+    lastMinutes: str = Query(default="5", max_length=8),
 ) -> dict:
-    """任务执行过程日志获取（指控平台模拟接口：免鉴权，须部署层网络隔离）。
+    """目标历史航迹拉取（指控平台模拟接口：免鉴权，须部署层网络隔离）。
 
-    任务终结闭环的回调查用：文书与报告生成智能体经 c2 客户端 GET 本端点
-    拉取该态势关联任务的执行日志（app/simulation/task_log.py 纯函数确定性
-    生成，富字段模拟数据）。卡片查找优先进程内存（state.latest_card），miss
-    回源 MySQL（admin 重启剧本/长周期态势场景）；无卡片 data=null 返 200
-    （GET 语义不抛，调用方 None 走 error 帧）。
+    任务终结简报的取材回调：文书与报告生成智能体经 c2 客户端 GET 本端点
+    拉取目标近 lastMinutes 分钟航迹（数据源=track_registry 航迹窗口，受
+    窗口 TTL 限制，超窗返回实际存量）。lastMinutes 容错解析 "5"/"5min"
+    均收（strip 去 min 后缀取正整数），非法 422（信封 40001）。
+    目标不在窗口 404（调用方 None 走降级）。
     """
-    sid = situation_id.strip()
-    card = None
-    if simulation_state.latest_card and str(
-        simulation_state.latest_card.get("situation_id")
-    ) == sid:
-        card = simulation_state.latest_card
-    else:
-        from app.situation.repository import get_card_by_uuid
+    raw = lastMinutes.strip().lower().removesuffix("min").strip()
+    if not raw.isdigit() or int(raw) < 1:
+        raise HTTPException(status_code=422, detail=f"lastMinutes 非法：{lastMinutes!r}")
+    minutes = int(raw)
 
-        try:
-            card = await get_card_by_uuid(sid)
-        except Exception:  # noqa: BLE001 —— 模拟接口：查询故障视同无日志
-            logger.warning("[simulation] task-log 卡片回源失败 sid=%s", sid, exc_info=True)
-            card = None
-    if card is None:
-        logger.info("[simulation] task-log 未知态势 sid=%s（data=null）", sid)
-        return {"data": None}
+    from app.agent.tracks.window import track_registry
 
-    from app.simulation.task_log import build_task_log
+    points = (await track_registry.snapshot([uuid])).get(uuid) or []
+    if not points:
+        raise HTTPException(status_code=404, detail=f"目标 {uuid} 不在航迹窗口内")
+    cutoff = time.time() - minutes * 60
+    tracks = [
+        {
+            "longitude": p["longitude"],
+            "latitude": p["latitude"],
+            "altitude": p["altitude"],
+            "speed": p["speed"],
+        }
+        for p in points
+        if p["t"] >= cutoff
+    ] or tracks_fallback(points)
+    last = points[-1]
+    return {
+        "uuid": uuid,
+        "type": last["type"],
+        "iff": last["iff"],
+        "rcs": last["rcs"],
+        "tracks": tracks,
+        "domain": last["domain"],
+    }
 
-    return {"data": build_task_log(sid, card)}
+
+def tracks_fallback(points: list[dict]) -> list[dict]:
+    """lastMinutes 全窗皆超时（时钟回拨等边界）：返回实际存量防空航迹。"""
+    return [
+        {
+            "longitude": p["longitude"],
+            "latitude": p["latitude"],
+            "altitude": p["altitude"],
+            "speed": p["speed"],
+        }
+        for p in points
+    ]
 
 
 @router.get("/scenario")
 async def get_scenario_endpoint() -> dict:
-    """海防想定分发（指控平台系统接口：免鉴权；真相源 app/simulation/knowledge.py）。
+    """海防想定分发（指控平台系统接口：免鉴权；真相源 app/c2/knowledge.py）。
 
     响应 dict 深拷贝组装：调用方污染不影响真相源；agent 侧消费经
-    ``tool/_shared/c2.py`` 回环 GET（失败回退本地直读）。
+    ``app/c2/client.py`` 回环 GET（失败回退本地直读）。直接返回业务体
+    （接口文档 V1.0 3.4.6：信封 data 下即 name/border/assets/zones…，
+    无 version 包装层）。
     """
-    return {"version": knowledge.SCENARIO_VERSION, "data": knowledge.get_scenario()}
+    return knowledge.get_scenario()
 
 
 @router.get("/knowledge")
 async def get_knowledge_endpoint() -> dict:
-    """防御知识库分发（指控平台系统接口：免鉴权），语义同 scenario 端点。"""
-    return {"version": knowledge.KNOWLEDGE_VERSION, "data": knowledge.get_knowledge()}
-
-
-@router.get("/tactics")
-async def get_tactics_endpoint() -> dict:
-    """战术库分发（指控平台系统接口：免鉴权）。
-
-    独立端点而非并入 knowledge：知识库字典随请求直传 operator
-    generate_defense_plan（extra=forbid），战术目录混入会被算子 422 拒绝。
-    """
-    return {"version": knowledge.TACTICS_VERSION, "data": knowledge.get_tactics()}
+    """防御知识库分发（指控平台系统接口：免鉴权），语义同 scenario 端点
+    （接口文档 V1.0 3.5.6：信封 data 下即 units/capabilities/…）。"""
+    return knowledge.get_knowledge()

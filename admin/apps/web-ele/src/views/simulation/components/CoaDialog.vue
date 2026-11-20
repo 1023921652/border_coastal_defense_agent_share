@@ -17,17 +17,19 @@ import {
 import { useKnowledge } from '../composables/useKnowledge';
 
 /**
- * 处置方案模态框：最新 coa_result 三态展示 + 指挥员结构化编辑。
+ * 处置方案模态框：最新 coa_result 帧三态展示 + 指挥员结构化编辑。
  *
- * - structured 存在：目标指令卡列表（targets-only 下发载荷渲染；每目标
- *   战术多选 + soft_kills + intercept_layers 下拉编辑，单目标最多 3 层
- *   拦截对齐 operator 层数预算；初值 = override ?? structured 深拷贝，
- *   与 structured 原值不等处黄色高亮 diff 标识；每目标 ≥1 战术行内校验）
- * - error 帧红字降级；generating 显示中间态提示（md 方案文本已废除，
- *   无 md-only 降级分支）
- * - 「任务生成」emit submit（回写 MySQL coa_override_json 同行覆盖）；
- *   「下发任务」emit dispatch（本期无人协同平台接口：若有未保存修改先
- *   PUT override 定稿，成功提示已下发）
+ * - 帧为 operator generate_defense_plan 六键原文（summary/targetPlans/
+ *   timeline/resourceUsage/planText + headline）：目标指令卡列表 + 全局
+ *   概览 + 时间线 + 资源消耗 + 方案原文（战术库 T01~T12 与 LLM 润色链
+ *   已随 V1.0 契约退役）
+ * - 编辑面：softKill 单条（null=无）+ interceptLayers 梯次行（单目标
+ *   最多 3 层对齐 operator 层数预算）；初值 = 帧深拷贝，与初值不等处
+ *   黄色高亮 diff 标识
+ * - error 帧红字降级；generating 显示中间态提示
+ * - 「任务生成」emit submit（PUT 五键整包回写 coa_override_json 同行
+ *   覆盖）；「下发任务」emit dispatch（父组件：dirty 先 PUT 定稿 → 本地
+ *   取号 taskId → POST /agent/task → 回显 taskId）
  */
 defineOptions({ name: 'CoaDialog' });
 
@@ -43,27 +45,19 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{
-  dispatch: [plan: SimulationApi.CoaStructuredPlan, dirty: boolean];
-  submit: [SimulationApi.CoaStructuredPlan];
+  dispatch: [plan: SimulationApi.CoaPlanPayload, dirty: boolean];
+  submit: [SimulationApi.CoaPlanPayload];
 }>();
 
 const open = defineModel<boolean>('open', { default: false });
 
-// ============ 知识库 + 战术库（下拉选项来源；module-level 缓存复用） ============
-const { knowledge, tactics } = useKnowledge();
+// ============ 知识库（装备/能力下拉选项来源；module-level 缓存复用） ============
+const { knowledge } = useKnowledge();
 
 const unitOptions = computed(() => knowledge.value?.units ?? []);
 const capabilityNames = computed(() =>
   Object.keys(knowledge.value?.capabilities ?? {}),
 );
-const tacticOptions = computed(() => tactics.value ?? []);
-
-/** 战术 id → 条目（详情展示与展示串回填） */
-const tacticById = computed(() => {
-  const m: Record<string, SimulationApi.Tactic> = {};
-  for (const t of tacticOptions.value) m[t.tactic_id] = t;
-  return m;
-});
 
 /** 指定装备的能力选项（units[].capabilities 按名引用；知识库缺载返回全量） */
 function capsForUnit(unitName: string): string[] {
@@ -92,40 +86,29 @@ const LAYER_OPTIONS: Array<{ label: string; value: number }> = [
 /** 单目标最大拦截层数（对齐 operator 层数预算封顶 3 层硬约束） */
 const MAX_LAYERS = 3;
 
-/** 单目标软杀伤条目上限（防呆非业务约束：operator 原方案单条，人工扩展允多条） */
-const MAX_SOFT_KILLS = 4;
+// ============ 编辑态数据（初值 = 帧深拷贝；backend 帧恒 override 优先落定） ============
 
-/** 战术多选上限（对齐 backend MAX_TACTICS_PER_TARGET） */
-const MAX_TACTICS = 3;
-
-/** 归一化软杀伤为数组（backend 归一层恒多条；防御历史帧残留） */
-function normalizeSoftKills(
-  tp: SimulationApi.TargetPlanItem,
-): SimulationApi.SoftKillAllocation[] {
-  return Array.isArray(tp.soft_kills) ? tp.soft_kills : [];
-}
-
-// ============ 编辑态数据（初值 = override ?? structured 深拷贝） ============
-
-const editablePlan = ref<null | SimulationApi.CoaStructuredPlan>(null);
+const editablePlan = ref<null | SimulationApi.CoaPlanPayload>(null);
 
 /** 打开时的初始快照 JSON（dirty 判定基准） */
 let initialJson = '';
 
-/** 深拷贝初值：override 优先（指挥员上次修改），否则 structured 原方案 */
 function resetEditable() {
-  const src = props.coa?.override ?? props.coa?.structured ?? null;
+  const src = props.coa;
   if (!src) {
     editablePlan.value = null;
     initialJson = '';
     return;
   }
-  editablePlan.value = JSON.parse(JSON.stringify(src)) as SimulationApi.CoaStructuredPlan;
-  for (const tp of editablePlan.value.targets ?? []) {
-    // 软杀伤统一多条模型（override 只存 soft_kills，防双字段并存漂移）
-    tp.soft_kills = normalizeSoftKills(tp);
-    tp.tactic_ids = tp.tactic_ids ?? [];
-  }
+  editablePlan.value = JSON.parse(
+    JSON.stringify({
+      planText: src.planText,
+      resourceUsage: src.resourceUsage,
+      summary: src.summary,
+      targetPlans: src.targetPlans,
+      timeline: src.timeline,
+    }),
+  ) as SimulationApi.CoaPlanPayload;
   initialJson = JSON.stringify(editablePlan.value);
 }
 
@@ -152,165 +135,132 @@ const dirty = computed(
     JSON.stringify(editablePlan.value) !== initialJson,
 );
 
-// ============ diff 标识（与 structured 原方案对比，按 tid 匹配目标） ============
+// ============ diff 标识（与初值帧对比，按 uuid 匹配目标） ============
 
-const structuredTargets = computed(() => props.coa?.structured?.targets ?? []);
+const initialTargets = computed(
+  () => props.coa?.targetPlans ?? [],
+);
 
-function origPlan(tid: string): SimulationApi.TargetPlanItem | undefined {
-  return structuredTargets.value.find((p) => p.tid === tid);
+function origPlan(uuid: string): SimulationApi.TargetPlanItem | undefined {
+  return initialTargets.value.find((p) => p.uuid === uuid);
 }
 
-function curPlan(tid: string): SimulationApi.TargetPlanItem | undefined {
-  return editablePlan.value?.targets.find((p) => p.tid === tid);
-}
-
-/** 软杀伤行字段是否被修改（orig 经归一化按索引比较；新增行整体标 modified） */
-function softKillsModified(tid: string, idx: number, key: string): boolean {
-  const orig = normalizeSoftKills(origPlan(tid) ?? ({ tid } as SimulationApi.TargetPlanItem));
-  const cur = curPlan(tid)?.soft_kills?.[idx];
-  if (!cur) return false;
-  const o = orig[idx];
-  if (!o) return true; // 新增行整体标 modified
-  return o[key as keyof typeof o] !== cur[key as keyof typeof cur];
+function curPlan(uuid: string): SimulationApi.TargetPlanItem | undefined {
+  return editablePlan.value?.targetPlans?.find((p) => p.uuid === uuid);
 }
 
 /** 拦截层行字段是否被修改（行数变化→新行整体标 modified；按索引比较） */
-function layerModified(tid: string, idx: number, key: string): boolean {
-  const origLayers = origPlan(tid)?.intercept_layers ?? [];
-  const cur = curPlan(tid)?.intercept_layers?.[idx];
+function layerModified(uuid: string, idx: number, key: string): boolean {
+  const origLayers = origPlan(uuid)?.interceptLayers ?? [];
+  const cur = curPlan(uuid)?.interceptLayers?.[idx];
   if (!cur) return false;
   const orig = origLayers[idx];
   if (!orig) return true; // 新行整体标 modified
   return orig[key as keyof typeof orig] !== cur[key as keyof typeof cur];
 }
 
+/** 软杀伤条目字段是否被修改（null↔条目切换整体标 modified） */
+function softKillModified(uuid: string, key: string): boolean {
+  const orig = origPlan(uuid)?.softKill ?? null;
+  const cur = curPlan(uuid)?.softKill ?? null;
+  if (!cur) return false;
+  if (!orig) return true;
+  return orig[key as keyof typeof orig] !== cur[key as keyof typeof cur];
+}
+
 /** 目标整体是否有任何修改（头部角标「已修改」） */
-function targetModified(tid: string): boolean {
-  const orig = origPlan(tid);
-  const cur = curPlan(tid);
+function targetModified(uuid: string): boolean {
+  const orig = origPlan(uuid);
+  const cur = curPlan(uuid);
   if (!orig || !cur) return Boolean(cur);
-  if ((orig.tactic_ids ?? []).join(',') !== (cur.tactic_ids ?? []).join(',')) {
-    return true;
-  }
-  const origSkLen = normalizeSoftKills(orig).length;
-  const curSkLen = (cur.soft_kills ?? []).length;
-  if (origSkLen !== curSkLen) return true;
-  for (let i = 0; i < curSkLen; i++) {
-    for (const key of ['unit_name', 'capability', 'launch_t_s']) {
-      if (softKillsModified(tid, i, key)) return true;
+  if (Boolean(orig.softKill) !== Boolean(cur.softKill)) return true;
+  if (orig.softKill && cur.softKill) {
+    for (const key of ['unitName', 'capability', 'launch']) {
+      if (softKillModified(uuid, key)) return true;
     }
   }
-  const origLen = (orig.intercept_layers ?? []).length;
-  const curLen = (cur.intercept_layers ?? []).length;
+  const origLen = (orig.interceptLayers ?? []).length;
+  const curLen = (cur.interceptLayers ?? []).length;
   if (origLen !== curLen) return true;
   for (let i = 0; i < curLen; i++) {
-    for (const key of ['layer', 'unit_name', 'capability', 'launch_t_s', 'intercept_t_s']) {
-      if (layerModified(tid, i, key)) return true;
+    for (const key of ['layer', 'unitName', 'capability', 'launch', 'intercept']) {
+      if (layerModified(uuid, i, key)) return true;
     }
   }
   return false;
 }
 
-// ============ 校验（列入处置目标 ≥1 战术，行内红字 + 提交按钮禁用） ============
-
-/** 与 backend 归一层同口径：仅监视/跳过目标（我方平台等）无处置行动，不强制战术 */
-function needsTactics(tp: SimulationApi.TargetPlanItem): boolean {
-  return !(tp.monitor_only || (tp.skip_reason ?? '').trim());
-}
-
-function tacticsMissing(tid: string): boolean {
-  const cur = curPlan(tid);
-  if (!cur) return false;
-  return needsTactics(cur) && (cur.tactic_ids?.length ?? 0) === 0;
-}
-
-const tacticsInvalid = computed(() =>
-  (editablePlan.value?.targets ?? []).some((tp) => needsTactics(tp) && (tp.tactic_ids?.length ?? 0) === 0),
-);
-
 // ============ 编辑操作 ============
 
-/** 战术多选变更：同步展示串（标题按 id 回填，与 backend 归一层同口径） */
-function onTacticsChange(tp: SimulationApi.TargetPlanItem) {
-  if (tp.tactic_ids && tp.tactic_ids.length > MAX_TACTICS) {
-    tp.tactic_ids = tp.tactic_ids.slice(0, MAX_TACTICS);
-  }
-  tp.tactics = (tp.tactic_ids ?? [])
-    .map((id) => tacticById.value[id]?.title ?? '')
-    .filter(Boolean)
-    .join('+');
-}
-
-function addLayer(tid: string) {
-  const tp = curPlan(tid);
-  if (!tp || (tp.intercept_layers ?? []).length >= MAX_LAYERS) return;
-  tp.intercept_layers = tp.intercept_layers ?? [];
-  tp.intercept_layers.push({
+function addLayer(uuid: string) {
+  const tp = curPlan(uuid);
+  if (!tp || (tp.interceptLayers ?? []).length >= MAX_LAYERS) return;
+  tp.interceptLayers = tp.interceptLayers ?? [];
+  tp.interceptLayers.push({
     capability: '',
-    distance_km: 0,
-    intercept_t_s: 0,
+    distance: 0,
+    intercept: 0,
     layer: 1,
-    layer_name: LAYER_NAMES[1],
-    launch_t_s: 0,
-    pk_effective: 0,
-    reason: '',
-    unit_name: '',
-    unit_uid: '',
+    layerName: LAYER_NAMES[1],
+    launch: 0,
+    pkEffective: 0,
+    unitName: '',
   });
 }
 
-function removeLayer(tid: string, idx: number) {
-  const tp = curPlan(tid);
+function removeLayer(uuid: string, idx: number) {
+  const tp = curPlan(uuid);
   if (!tp) return;
-  tp.intercept_layers?.splice(idx, 1);
+  tp.interceptLayers?.splice(idx, 1);
 }
 
-/** 添加软杀伤条目（多条模型；超上限静默不添，按钮已同步 disabled） */
-function addSoftKill(tid: string) {
-  const tp = curPlan(tid);
-  if (!tp) return;
-  tp.soft_kills = tp.soft_kills ?? [];
-  if (tp.soft_kills.length >= MAX_SOFT_KILLS) return;
-  tp.soft_kills.push({
+/** 添加软杀伤条目（单条模型：无→有） */
+function addSoftKill(uuid: string) {
+  const tp = curPlan(uuid);
+  if (!tp || tp.softKill) return;
+  tp.softKill = {
     capability: '',
-    distance_km: 0,
-    intercept_t_s: 0,
-    launch_t_s: 0,
-    pk_effective: 0,
-    unit_name: '',
-    unit_uid: '',
-  });
+    distance: 0,
+    intercept: 0,
+    layer: 0,
+    layerName: LAYER_NAMES[0],
+    launch: 0,
+    pkEffective: 0,
+    unitName: '',
+  };
 }
 
-/** 删除软杀伤条目 */
-function removeSoftKill(tid: string, idx: number) {
-  curPlan(tid)?.soft_kills?.splice(idx, 1);
+/** 移除软杀伤条目（有→无） */
+function removeSoftKill(uuid: string) {
+  const tp = curPlan(uuid);
+  if (!tp) return;
+  tp.softKill = null;
 }
 
-/** 提交前同步派生字段：layer→layer_name、unit_name→unit_uid（审计口径完整） */
+/** 提交前同步派生字段：layer→layerName、unitName→unitUid（审计口径完整） */
 function deriveFields() {
-  for (const tp of editablePlan.value?.targets ?? []) {
-    onTacticsChange(tp);
-    for (const item of [...(tp.intercept_layers ?? []), ...(tp.soft_kills ?? [])]) {
-      item.layer_name = LAYER_NAMES[item.layer ?? 0] ?? item.layer_name ?? '';
-      item.unit_uid =
-        unitOptions.value.find((u) => u.name === item.unit_name)?.uid ??
-        item.unit_uid ??
+  for (const tp of editablePlan.value?.targetPlans ?? []) {
+    const items = [...(tp.interceptLayers ?? [])];
+    if (tp.softKill) items.push(tp.softKill);
+    for (const item of items) {
+      item.layerName = LAYER_NAMES[item.layer ?? 0] ?? item.layerName ?? '';
+      item.unitUid =
+        unitOptions.value.find((u) => u.name === item.unitName)?.uid ??
+        item.unitUid ??
         '';
     }
   }
 }
 
 function onSubmit() {
-  if (!editablePlan.value || tacticsInvalid.value) return;
+  if (!editablePlan.value) return;
   deriveFields();
   emit('submit', editablePlan.value);
 }
 
-/** 下发任务（本期无人协同平台接口不实现：若有修改先 PUT 定稿，成功由
- * 父组件提示「已下发」；dirty=false 免 PUT 直接确认） */
+/** 下发任务（父组件：dirty 先 PUT 定稿 → 取号 taskId → POST /agent/task） */
 function onDispatch() {
-  if (!editablePlan.value || tacticsInvalid.value) return;
+  if (!editablePlan.value) return;
   if (dirty.value) deriveFields();
   emit('dispatch', editablePlan.value, dirty.value);
 }
@@ -321,16 +271,18 @@ const showStructured = computed(
   () =>
     !props.generating &&
     !props.coa?.error &&
-    (props.coa?.structured?.targets?.length ?? 0) > 0,
+    (props.coa?.targetPlans?.length ?? 0) > 0,
 );
 
 function fmtSec(v: null | number | undefined): string {
   return typeof v === 'number' && !Number.isNaN(v) ? `${Math.round(v)}s` : '-';
 }
 
-/** 拦截层只读 meta 行：距离/有效杀伤概率（小数→百分比） */
-function fmtKm(v: null | number | undefined): string {
-  return typeof v === 'number' && !Number.isNaN(v) ? `${v.toFixed(1)} km` : '-';
+/** 距离 m → km 展示（契约 distance 单位 m） */
+function fmtKm(m: null | number | undefined): string {
+  return typeof m === 'number' && !Number.isNaN(m)
+    ? `${(m / 1000).toFixed(1)} km`
+    : '-';
 }
 
 function fmtPk(v: null | number | undefined): string {
@@ -338,6 +290,27 @@ function fmtPk(v: null | number | undefined): string {
     ? `${(v * 100).toFixed(0)}%`
     : '-';
 }
+
+/** 概览行（summary 摘要键 → 中文标签） */
+const SUMMARY_ROWS: Array<{ key: string; label: string }> = [
+  { key: 'globalLevelLabel', label: '全局等级' },
+  { key: 'nTargets', label: '目标总数' },
+  { key: 'nIntercepted', label: '拦截处置' },
+  { key: 'nMonitored', label: '仅监视' },
+  { key: 'nConstrained', label: '受限处置' },
+  { key: 'nSkipped', label: '跳过' },
+  { key: 'graphNodes', label: '图节点' },
+  { key: 'graphEdges', label: '图边' },
+];
+
+const summaryRows = computed(() =>
+  SUMMARY_ROWS.map((r) => ({
+    ...r,
+    value: (editablePlan.value?.summary as Record<string, any> | undefined)?.[
+      r.key
+    ],
+  })).filter((r) => r.value !== undefined && r.value !== null),
+);
 </script>
 
 <template>
@@ -351,46 +324,62 @@ function fmtPk(v: null | number | undefined): string {
   >
     <div class="coa-body">
       <div v-if="generating" class="state generating">
-        方案生成中（规则底稿 + 智能体调整，约需十余秒）…
+        方案生成中（规则算子编排梯次与资源，约需数秒）…
       </div>
 
       <template v-else-if="coa">
         <div v-if="coa.error" class="state error">{{ coa.error }}</div>
         <template v-else>
-          <div v-if="coa.card" class="card-brief">
-            <span class="mono brief-sid">态势 {{ coa.situation_id }}</span>
-            <span class="mono">
-              {{ coa.card.generated_at?.replace('T', ' ').slice(0, 19) }}
-            </span>
-            <span class="brief-headline">{{ coa.card.headline }}</span>
+          <div class="card-brief">
+            <span class="mono brief-sid">态势 {{ coa.situationId }}</span>
+            <span class="brief-headline">{{ coa.headline }}</span>
             <span class="brief-targets mono">
-              {{ (coa.card.targets || []).map((t) => t.tid).join(' / ') }}
+              {{ (coa.targetPlans || []).map((t) => t.uuid).join(' / ') }}
             </span>
           </div>
 
-          <!-- 目标指令卡列表（targets-only 下发载荷；md 方案文本已废除） -->
+          <!-- 目标指令卡列表（operator 六键原文；战术库/LLM 润色已退役） -->
           <template v-if="showStructured && editablePlan">
+            <div v-if="summaryRows.length" class="summary-block">
+              <span
+                v-for="r in summaryRows"
+                :key="r.key"
+                class="summary-item"
+              >
+                {{ r.label }}
+                <b class="mono">{{ r.value }}</b>
+              </span>
+            </div>
+
             <div class="edit-hint">
               直接修改各目标处置参数（下拉选择）；黄色高亮 = 与原方案不同；
-              每目标须关联 1~{{ MAX_TACTICS }} 个战术，最多
-              {{ MAX_LAYERS }} 层拦截（对齐算子硬约束）
+              每目标最多 {{ MAX_LAYERS }} 层拦截（对齐算子硬约束）
             </div>
 
             <ElCollapse class="targets">
               <ElCollapseItem
-                v-for="tp in editablePlan.targets"
-                :key="tp.tid"
-                :name="tp.tid"
+                v-for="tp in editablePlan.targetPlans"
+                :key="tp.uuid"
+                :name="tp.uuid"
               >
                 <template #title>
                   <span class="tgt-title">
-                    <span class="mono tid">{{ tp.tid }}</span>
-                    <span v-if="tp.name" class="tgt-name">{{ tp.name }}</span>
-                    <ElTag v-if="tp.monitor_only" size="small" type="info">
+                    <span class="mono tid">{{ tp.uuid }}</span>
+                    <ElTag size="small" type="warning">
+                      {{ tp.intentLabel || '-' }}
+                    </ElTag>
+                    <ElTag size="small" type="danger">
+                      {{ tp.threatLevelLabel || '-' }}
+                      {{ tp.threatIndex?.toFixed(2) }}
+                    </ElTag>
+                    <ElTag v-if="tp.monitorOnly" size="small" type="info">
                       仅监视
                     </ElTag>
+                    <ElTag v-if="tp.assigned" size="small" type="success">
+                      累计概率 {{ fmtPk(tp.cumulativePk) }}
+                    </ElTag>
                     <ElTag
-                      v-if="targetModified(tp.tid)"
+                      v-if="targetModified(tp.uuid)"
                       size="small"
                       type="danger"
                       class="mod-tag"
@@ -400,91 +389,56 @@ function fmtPk(v: null | number | undefined): string {
                   </span>
                 </template>
 
-                <!-- 战术关联（多选下拉；≥1 行内校验） -->
-                <div class="tactics-block" :class="{ invalid: tacticsMissing(tp.tid) }">
-                  <span class="tactics-label">关联战术</span>
-                  <ElSelect
-                    v-model="tp.tactic_ids"
-                    multiple
-                    size="small"
-                    filterable
-                    placeholder="选择战术（1~3 个）"
-                    class="tactics-sel"
-                    @change="onTacticsChange(tp)"
-                  >
-                    <ElOption
-                      v-for="t in tacticOptions"
-                      :key="t.tactic_id"
-                      :label="`${t.tactic_id} ${t.title}`"
-                      :value="t.tactic_id"
-                    />
-                  </ElSelect>
-                  <span v-if="tacticsMissing(tp.tid)" class="tactics-err">
-                    须关联至少 1 个战术
-                  </span>
-                  <span
-                    v-else-if="!needsTactics(tp) && (tp.tactic_ids?.length ?? 0) === 0"
-                    class="tactics-optional"
-                  >
-                    不列入处置，无需关联战术
-                  </span>
+                <div v-if="tp.policyNote" class="policy-note">
+                  策略：{{ tp.policyNote }}
                 </div>
-                <div
-                  v-for="id in tp.tactic_ids ?? []"
-                  :key="id"
-                  class="tactic-detail"
-                >
-                  [{{ id }}] {{ tacticById[id]?.title }}：{{ tacticById[id]?.detail }}
+                <div v-if="tp.skipReason" class="skip-reason">
+                  {{ tp.skipReason }}
                 </div>
-
-                <div v-if="tp.policy_note" class="policy-note">
-                  策略：{{ tp.policy_note }}
-                </div>
-                <div v-if="tp.skip_reason" class="skip-reason">
-                  {{ tp.skip_reason }}
+                <div v-if="typeof tp.tcpa === 'number'" class="policy-note mono">
+                  TCPA {{ fmtSec(tp.tcpa) }}{{ (tp.tcpa ?? 0) <= 0 ? '（远离）' : '' }}
                 </div>
 
                 <!-- monitor_only 目标：算法建议仅监视，指挥员仍可人工调整 -->
-                <div v-if="tp.monitor_only" class="ro-hint">
+                <div v-if="tp.monitorOnly" class="ro-hint">
                   算法建议仅监视跟踪；指挥员可人工调整处置资源
                 </div>
 
-                <!-- 行动序列（只读展示；编辑走 actions 字段的后续迭代） -->
+                <!-- 行动序列（只读展示；tOffsetS 偏移秒） -->
                 <template v-if="tp.actions?.length">
                   <div class="sec-title">行动序列</div>
                   <div
                     v-for="(a, ai) in tp.actions"
-                    :key="a.action_id || ai"
+                    :key="ai"
                     class="action-line mono"
                   >
-                    {{ a.action_id || `A${ai + 1}` }}｜{{ a.actor || '-' }}｜T+{{
-                      fmtSec(a.time_offset)
-                    }}｜{{ a.instruction || '-' }}
+                    T+{{ fmtSec(a.tOffsetS) }}｜{{ a.actor || '-' }}｜{{
+                      a.action || '-'
+                    }}
                   </div>
                 </template>
 
-                <!-- 警告查证行动（多条模型；添加按钮在标题行右侧） -->
+                <!-- 警告查证行动（单条模型：softKill null=无） -->
                 <div class="sec-title">
                   警告查证行动
                   <ElButton
+                    v-if="!tp.softKill"
                     size="small"
                     plain
                     class="add-btn"
-                    :disabled="(tp.soft_kills?.length ?? 0) >= MAX_SOFT_KILLS"
-                    @click="addSoftKill(tp.tid)"
+                    @click="addSoftKill(tp.uuid)"
                   >
                     添加行动
                   </ElButton>
                 </div>
-                <div
-                  v-for="(sk, si) in tp.soft_kills"
-                  :key="si"
-                  class="row soft-row"
-                >
-                  <label class="fld" :class="{ modified: softKillsModified(tp.tid, si, 'unit_name') }">
+                <div v-if="tp.softKill" class="row soft-row">
+                  <label
+                    class="fld"
+                    :class="{ modified: softKillModified(tp.uuid, 'unitName') }"
+                  >
                     <span class="fld-label">装备</span>
                     <ElSelect
-                      v-model="sk.unit_name"
+                      v-model="tp.softKill.unitName"
                       size="small"
                       filterable
                       allow-create
@@ -494,15 +448,18 @@ function fmtPk(v: null | number | undefined): string {
                       <ElOption
                         v-for="u in unitOptions"
                         :key="u.uid"
-                        :label="u.name"
-                        :value="u.name"
+                        :label="u.name || u.uid"
+                        :value="u.name || u.uid"
                       />
                     </ElSelect>
                   </label>
-                  <label class="fld" :class="{ modified: softKillsModified(tp.tid, si, 'capability') }">
-                    <span class="fld-label">战术</span>
+                  <label
+                    class="fld"
+                    :class="{ modified: softKillModified(tp.uuid, 'capability') }"
+                  >
+                    <span class="fld-label">能力</span>
                     <ElSelect
-                      v-model="sk.capability"
+                      v-model="tp.softKill.capability"
                       size="small"
                       filterable
                       allow-create
@@ -510,17 +467,20 @@ function fmtPk(v: null | number | undefined): string {
                       class="sel"
                     >
                       <ElOption
-                        v-for="c in capsForUnit(sk.unit_name)"
+                        v-for="c in capsForUnit(tp.softKill.unitName ?? '')"
                         :key="c"
                         :label="c"
                         :value="c"
                       />
                     </ElSelect>
                   </label>
-                  <label class="fld" :class="{ modified: softKillsModified(tp.tid, si, 'launch_t_s') }">
+                  <label
+                    class="fld"
+                    :class="{ modified: softKillModified(tp.uuid, 'launch') }"
+                  >
                     <span class="fld-label">实施(s)</span>
                     <ElInputNumber
-                      v-model="sk.launch_t_s"
+                      v-model="tp.softKill.launch"
                       size="small"
                       :min="0"
                       :step="10"
@@ -535,12 +495,12 @@ function fmtPk(v: null | number | undefined): string {
                     circle
                     class="del-btn"
                     title="删除该警告查证条目"
-                    @click="removeSoftKill(tp.tid, si)"
+                    @click="removeSoftKill(tp.uuid)"
                   >
                     −
                   </ElButton>
                 </div>
-                <div v-if="!(tp.soft_kills?.length)" class="empty-layers">
+                <div v-if="!tp.softKill" class="empty-layers">
                   无警告查证条目（可「添加行动」分配装备）
                 </div>
 
@@ -551,18 +511,21 @@ function fmtPk(v: null | number | undefined): string {
                     size="small"
                     plain
                     class="add-btn"
-                    :disabled="(tp.intercept_layers?.length ?? 0) >= MAX_LAYERS"
-                    @click="addLayer(tp.tid)"
+                    :disabled="(tp.interceptLayers?.length ?? 0) >= MAX_LAYERS"
+                    @click="addLayer(tp.uuid)"
                   >
                     添加梯次
                   </ElButton>
                 </div>
                 <template
-                  v-for="(layer, li) in tp.intercept_layers"
+                  v-for="(layer, li) in tp.interceptLayers"
                   :key="li"
                 >
                   <div class="row layer-row">
-                    <label class="fld" :class="{ modified: layerModified(tp.tid, li, 'layer') }">
+                    <label
+                      class="fld"
+                      :class="{ modified: layerModified(tp.uuid, li, 'layer') }"
+                    >
                       <span class="fld-label">处置类型</span>
                       <ElSelect v-model="layer.layer" size="small" class="sel">
                         <ElOption
@@ -573,10 +536,13 @@ function fmtPk(v: null | number | undefined): string {
                         />
                       </ElSelect>
                     </label>
-                    <label class="fld" :class="{ modified: layerModified(tp.tid, li, 'unit_name') }">
-                      <span class="fld-label">装备类型</span>
+                    <label
+                      class="fld"
+                      :class="{ modified: layerModified(tp.uuid, li, 'unitName') }"
+                    >
+                      <span class="fld-label">装备</span>
                       <ElSelect
-                        v-model="layer.unit_name"
+                        v-model="layer.unitName"
                         size="small"
                         filterable
                         allow-create
@@ -586,13 +552,16 @@ function fmtPk(v: null | number | undefined): string {
                         <ElOption
                           v-for="u in unitOptions"
                           :key="u.uid"
-                          :label="u.name"
-                          :value="u.name"
+                          :label="u.name || u.uid"
+                          :value="u.name || u.uid"
                         />
                       </ElSelect>
                     </label>
-                    <label class="fld" :class="{ modified: layerModified(tp.tid, li, 'capability') }">
-                      <span class="fld-label">战术</span>
+                    <label
+                      class="fld"
+                      :class="{ modified: layerModified(tp.uuid, li, 'capability') }"
+                    >
+                      <span class="fld-label">能力</span>
                       <ElSelect
                         v-model="layer.capability"
                         size="small"
@@ -602,17 +571,20 @@ function fmtPk(v: null | number | undefined): string {
                         class="sel"
                       >
                         <ElOption
-                          v-for="c in capsForUnit(layer.unit_name)"
+                          v-for="c in capsForUnit(layer.unitName ?? '')"
                           :key="c"
                           :label="c"
                           :value="c"
                         />
                       </ElSelect>
                     </label>
-                    <label class="fld" :class="{ modified: layerModified(tp.tid, li, 'launch_t_s') }">
+                    <label
+                      class="fld"
+                      :class="{ modified: layerModified(tp.uuid, li, 'launch') }"
+                    >
                       <span class="fld-label">发射(s)</span>
                       <ElInputNumber
-                        v-model="layer.launch_t_s"
+                        v-model="layer.launch"
                         size="small"
                         :min="0"
                         :step="10"
@@ -620,10 +592,13 @@ function fmtPk(v: null | number | undefined): string {
                         class="num"
                       />
                     </label>
-                    <label class="fld" :class="{ modified: layerModified(tp.tid, li, 'intercept_t_s') }">
+                    <label
+                      class="fld"
+                      :class="{ modified: layerModified(tp.uuid, li, 'intercept') }"
+                    >
                       <span class="fld-label">交会(s)</span>
                       <ElInputNumber
-                        v-model="layer.intercept_t_s"
+                        v-model="layer.intercept"
                         size="small"
                         :min="0"
                         :step="10"
@@ -638,28 +613,62 @@ function fmtPk(v: null | number | undefined): string {
                       circle
                       class="del-btn"
                       title="删除该处置梯次"
-                      @click="removeLayer(tp.tid, li)"
+                      @click="removeLayer(tp.uuid, li)"
                     >
                       −
                     </ElButton>
                   </div>
                   <div class="layer-meta">
-                    距离 {{ fmtKm(layer.distance_km) }} · 有效杀伤
-                    {{ fmtPk(layer.pk_effective) }} · T+{{ fmtSec(layer.launch_t_s) }}
-                    发射 / T+{{ fmtSec(layer.intercept_t_s) }} 交会
+                    距离 {{ fmtKm(layer.distance) }} · 有效杀伤
+                    {{ fmtPk(layer.pkEffective) }} · T+{{ fmtSec(layer.launch) }}
+                    发射 / T+{{ fmtSec(layer.intercept) }} 交会
                     <template v-if="layer.feasible === false">
                       · ⚠ 不可行：{{ layer.reason || '未说明' }}
                     </template>
                   </div>
                 </template>
-                <div v-if="!(tp.intercept_layers?.length)" class="empty-layers">
+                <div v-if="!(tp.interceptLayers?.length)" class="empty-layers">
                   无拦截处置梯次（可「添加梯次」分配装备）
                 </div>
               </ElCollapseItem>
             </ElCollapse>
+
+            <!-- 全局时间线（timeline 行） -->
+            <template v-if="(editablePlan.timeline ?? []).length">
+              <div class="sec-title sec-title__block">全局时间线</div>
+              <div
+                v-for="(row, ri) in editablePlan.timeline"
+                :key="ri"
+                class="action-line mono"
+              >
+                T+{{ fmtSec(row.tOffsetS) }}｜{{ row.uuid || '-' }}｜{{
+                  row.actor || '-'
+                }}｜{{ row.action || '-' }}
+              </div>
+            </template>
+
+            <!-- 资源消耗（resourceUsage 行） -->
+            <template v-if="(editablePlan.resourceUsage ?? []).length">
+              <div class="sec-title sec-title__block">资源消耗</div>
+              <div
+                v-for="(ru, ri) in editablePlan.resourceUsage"
+                :key="ru.uid ?? ri"
+                class="action-line mono"
+              >
+                {{ ru.name || ru.uid }}（{{ ru.kind }}·{{ ru.asset }}）：已用
+                {{ ru.used ?? 0 }} /
+                {{ ru.magazine === -1 ? '不限' : ru.magazine ?? '-' }}
+              </div>
+            </template>
+
+            <!-- 方案原文（planText 纯文本） -->
+            <template v-if="editablePlan.planText">
+              <div class="sec-title sec-title__block">方案原文</div>
+              <pre class="plan-text">{{ editablePlan.planText }}</pre>
+            </template>
           </template>
 
-          <!-- structured 缺失且非 error 帧（异常防御，正常链路不可达） -->
+          <!-- targetPlans 缺失且非 error 帧（异常防御，正常链路不可达） -->
           <div v-else class="state empty">暂无结构化处置指令</div>
         </template>
       </template>
@@ -673,7 +682,7 @@ function fmtPk(v: null | number | undefined): string {
         size="small"
         type="primary"
         :loading="submitting"
-        :disabled="submitting || dispatching || tacticsInvalid"
+        :disabled="submitting || dispatching"
         @click="onSubmit"
       >
         任务生成
@@ -682,7 +691,7 @@ function fmtPk(v: null | number | undefined): string {
         size="small"
         type="success"
         :loading="dispatching"
-        :disabled="submitting || dispatched || tacticsInvalid"
+        :disabled="submitting || dispatched"
         @click="onDispatch"
       >
         {{ dispatched ? '已下发' : '下发任务' }}
@@ -736,7 +745,11 @@ function fmtPk(v: null | number | undefined): string {
   color: var(--el-color-primary);
 }
 
-.edit-hint {
+/* summary 概览块（八键摘要行） */
+.summary-block {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
   padding: 6px 10px;
   margin-bottom: 8px;
   font-size: 12px;
@@ -745,49 +758,18 @@ function fmtPk(v: null | number | undefined): string {
   border-radius: 4px;
 }
 
-/* 战术关联块（多选下拉 + 行内校验红字） */
-.tactics-block {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  align-items: center;
-  padding: 6px 8px;
-  margin-bottom: 4px;
-  background: color-mix(in srgb, var(--el-color-primary) 3%, transparent);
-  border-radius: 4px;
-}
-
-.tactics-block.invalid {
-  background: color-mix(in srgb, var(--el-color-danger) 8%, transparent);
-}
-
-.tactics-label {
-  flex-shrink: 0;
-  font-size: 12px;
-  font-weight: 700;
+.summary-item b {
+  margin-left: 4px;
   color: var(--el-color-primary);
 }
 
-.tactics-sel {
-  min-width: 360px;
-  flex: 1;
-}
-
-.tactics-err {
-  font-size: 12px;
-  color: var(--el-color-danger);
-}
-
-.tactics-optional {
+.edit-hint {
+  padding: 6px 10px;
+  margin-bottom: 8px;
   font-size: 12px;
   color: var(--el-text-color-secondary);
-}
-
-.tactic-detail {
-  margin: 0 8px 2px;
-  font-size: 11px;
-  line-height: 1.7;
-  color: var(--el-text-color-secondary);
+  background: var(--el-fill-color-light);
+  border-radius: 4px;
 }
 
 .targets :deep(.el-collapse-item__header) {
@@ -806,11 +788,6 @@ function fmtPk(v: null | number | undefined): string {
 .tid {
   font-weight: 700;
   color: var(--el-color-primary);
-}
-
-.tgt-name {
-  font-size: 13px;
-  color: var(--el-text-color-primary);
 }
 
 .mod-tag {
@@ -852,6 +829,12 @@ function fmtPk(v: null | number | undefined): string {
   font-weight: 700;
   color: var(--el-text-color-primary);
   letter-spacing: 1px;
+}
+
+/* 区块级标题（全局时间线/资源消耗/方案原文） */
+.sec-title__block {
+  padding-top: 6px;
+  border-top: 1px dashed var(--el-border-color);
 }
 
 .add-btn {
@@ -924,6 +907,21 @@ function fmtPk(v: null | number | undefined): string {
   padding: 6px 10px;
   font-size: 12px;
   color: var(--el-text-color-secondary);
+}
+
+/* 方案原文（planText 纯文本预览，保留换行） */
+.plan-text {
+  max-height: 220px;
+  padding: 8px 10px;
+  margin: 0;
+  overflow-y: auto;
+  font-family: 'Consolas', monospace;
+  font-size: 11.5px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  word-break: break-all;
+  background: var(--el-fill-color-lighter);
+  border-radius: 4px;
 }
 
 .mono {

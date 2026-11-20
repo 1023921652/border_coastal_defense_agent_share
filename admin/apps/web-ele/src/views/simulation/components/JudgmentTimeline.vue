@@ -6,9 +6,10 @@ import { ElTag } from 'element-plus';
 type TagType = 'danger' | 'info' | 'primary' | 'success' | 'warning';
 
 /**
- * 研判流水（最新在前）：P0/P1 上限 30 条、P2 单独 10 条（composable 侧裁剪）。
- * 每条支持「显示态势」回看（方案生成入口只在综合态势 footer）。
- * 优先级 tag：P0 danger 红 / P1 warning 黄 / P2 primary 蓝；未知优先级灰 fallback。
+ * 研判流水（最新在前）：统一上限 30 条（composable 侧裁剪；priority 三档
+ * 已随 V1.0 契约删除）。每条支持「显示态势」回看（方案生成入口只在综合
+ * 态势 footer）。等级 tag 取 synthesis.globalThreatLevel：severe 红 /
+ * high 黄 / moderate、low 绿；数据缺席灰 fallback。
  */
 defineOptions({ name: 'JudgmentTimeline' });
 
@@ -20,14 +21,15 @@ const emit = defineEmits<{
   viewCard: [entry: TimelineEntry];
 }>();
 
-const PRIORITY_TAG: Record<string, TagType> = {
-  P0: 'danger',
-  P1: 'warning',
-  P2: 'primary',
+const THREAT_TAG: Record<string, TagType> = {
+  high: 'warning',
+  low: 'success',
+  moderate: 'success',
+  severe: 'danger',
 };
 
-function priorityTag(p: string | undefined): TagType {
-  return (p && PRIORITY_TAG[p]) || 'info';
+function threatTag(p: string | undefined): TagType {
+  return (p && THREAT_TAG[p]) || 'info';
 }
 </script>
 
@@ -44,14 +46,14 @@ function priorityTag(p: string | undefined): TagType {
         <span class="time mono">{{ e.time }}</span>
         <ElTag
           size="small"
-          :type="priorityTag(e.card.priority)"
+          :type="threatTag(e.card.synthesis?.globalThreatLevel)"
           disable-transitions
           class="lv"
         >
-          {{ e.card.priority }}
+          {{ e.card.synthesis?.globalLevelLabel || e.card.synthesis?.globalThreatLevel || '--' }}
         </ElTag>
         <span class="headline">
-          态势 {{ e.card.situation_id }} · {{ e.card.headline }}
+          态势 {{ e.card.situationId }} · {{ e.card.headline }}
         </span>
         <span class="ops">
           <a class="link" @click="emit('viewCard', e)">显示态势</a>

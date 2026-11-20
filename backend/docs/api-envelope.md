@@ -27,7 +27,7 @@
 |---|---|---|---|
 | 0 | 2xx | success | 全部成功 |
 | 40001 | 422 | `参数校验失败：{loc 首条摘要}` | 全部（pydantic 校验 + 手动空串校验） |
-| 40002 | 400 | 端点自定义（如「该态势尚无处置方案，不能终结」） | task-complete 等业务拒绝 |
+| 40002 | 400 | 端点自定义（如「该态势尚无处置方案，不能终结」） | 业务拒绝（无方案 PUT coa 等） |
 | 40101 | 401 | Not authenticated（无 token，oauth2 auto_error） | 鉴权端点（c2 state/script + PUT coa；其余 agent 端点 2026-11 起免鉴权，认证预留） |
 | 40102 | 401 | `token invalid: ...`（签名错误/过期等解码失败，reason=invalid_token） | 同上 |
 | 40103 | 401 | `access token required`（token type 非 access，reason=wrong_token_type） | 同上 |
@@ -36,8 +36,8 @@
 | 40301 | 403 | 无访问权限 | 预留 |
 | 40302 | 403 | `scope '...' required`（require_scope，reason=insufficient_scope） | 挂 scope 校验的端点 |
 | 40303 | 403 | `token tenant does not match path enterprise`（assert_tenant，reason=cross_tenant） | 带 eid 路径校验端点 |
-| 40401 | 404 | 端点自定义（如「态势记录不存在或已过期」） | coa PUT / task-complete / report-review |
-| 41301 | 413 | 单批航迹目标超上限 | tracks/publish |
+| 40401 | 404 | 端点自定义（如「态势记录不存在或已过期」「任务 xx 不存在」） | coa PUT / task-complete / report-review / target-history（uuid 不在窗） |
+| 41301 | 413 | 单批航迹目标超上限（>200） | tracks |
 | 42901 | 429 | 请求过于频繁 | 预留（限流挂载时启用） |
 | 50001 | 500 | 服务器内部错误，请稍后重试 | 兜底 + 写库失败端点 |
 | 50000 | 其他 5xx | 服务异常 | 未登记状态码兜底 |
@@ -55,15 +55,16 @@
 |---|---|---|---|
 | /api/v1/c2/state | GET | ✅ | 仿真态势快照 + events 增量 |
 | /api/v1/c2/script/start \| /stop | POST | ✅ | 剧本启停 |
-| /api/v1/c2/card | POST | 免 | 态势卡推送（研判链每轮） |
-| /api/v1/c2/coa-result | POST | 免 | 处置方案结果推送 |
-| /api/v1/c2/report-result | POST | 免 | 任务简报推送 |
-| /api/v1/c2/task-log | GET | 免 | 任务执行日志 |
+| /api/v1/c2/situation | POST | 免 | 态势卡推送（研判链每轮） |
+| /api/v1/c2/coa-result | POST | 免 | 处置方案结果推送（算子六键原文 \| error 恰一） |
+| /api/v1/c2/report-result | POST | 免 | 任务简报推送（md \| error 恰一） |
+| /api/v1/c2/target-history | GET | 免 | 目标历史航迹（窗口 TTL 内存量） |
 | /api/v1/c2/scenario \| /knowledge | GET | 免 | 想定/知识库分发（data 内保留 {version, data} 结构） |
-| /api/v1/agent/tracks/publish | POST | 免 | 增量航迹发布（认证预留） |
-| /api/v1/agent/situation/coa-request | POST | 免 | 方案生成请求（认证预留） |
-| /api/v1/agent/situation/{sid}/coa | PUT | ✅ | 指挥员修改后方案回写 |
-| /api/v1/agent/situation/task-complete | GET | 免 | 任务终结通知（认证预留） |
+| /api/v1/agent/tracks | POST | 免 | 增量航迹发布（认证预留） |
+| /api/v1/agent/coa-request | POST | 免 | 方案生成请求（认证预留） |
+| /api/v1/agent/task | POST | 免 | 任务推送（taskId 指控侧携带，upsert 回显） |
+| /api/v1/agent/task-complete | GET | 免 | 任务终结通知（认证预留，?taskId=） |
+| /api/v1/agent/situation/{sid}/coa | PUT \| GET | PUT ✅ / GET 免 | 指挥员方案回写 / 方案与评审回读 |
 | /api/v1/agent/situation/report-review | POST | 免 | 专家评审回传（认证预留） |
 
 WS `/api/v3/voice/session` **不在信封范围**（WS 无 HTTP 响应体，close code
@@ -89,6 +90,6 @@ WS `/api/v3/voice/session` **不在信封范围**（WS 无 HTTP 响应体，clos
 | 路径 | 错误格式 | 说明 |
 |---|---|---|
 | /api/v1/c2、/api/v1/agent | 本信封 | 失败 4xx/5xx + {code,message,data} |
-| operator :8005 /api/v1/operators/* | `{"error":{code,message,operator}}` | 2026-11 算子规范 v2，独立服务不改 |
+| operator :8005 /api/v1/operators/* | `{"error":{code,message,operator}}` | 算子接口规范 V1.0，独立服务不改 |
 | /v1/chat、/v1/rag 等 | OpenAI `{"error":{message,type,code}}` | OpenAI 兼容契约 |
 | /v1/auth 及其余 | FastAPI `{"detail": ...}` | 保持默认 |

@@ -125,6 +125,7 @@ async def _maintain_worker_lock(active: bool) -> bool:
         logger.warning(
             "[activator] worker 锁维护失败（维持 active=%s）", active, exc_info=True
         )
+        # reids异常维持现状
         return active
     if active and not ok:
         logger.warning("[activator] worker 锁已易主，降级 passive（只入队不研判）")
@@ -150,9 +151,10 @@ async def _run_maritime_round() -> None:
     started = time.monotonic()
     try:
         result = await ainvoke_maritime()
+        syn = (result.get("card") or {}).get("synthesis") or {}
         logger.info(
-            "[activator] 海防研判完成 targets=%d priority=%s elapsed=%.1fs",
-            len(result.get("matrix") or {}), result.get("priority") or "N/A",
+            "[activator] 海防研判完成 targets=%d level=%s elapsed=%.1fs",
+            len(result.get("matrix") or {}), syn.get("globalThreatLevel") or "N/A",
             time.monotonic() - started,
         )
     except MaritimeError as e:
@@ -200,6 +202,7 @@ async def run_maritime_timer() -> None:
             active = await _maintain_worker_lock(active)
             if not active:
                 continue
+            # 指控近*秒内不推送数据也不研判
             if time.monotonic() - _last_push_ts > settings.tracks_push_fresh_sec:
                 continue
             if _activate_lock.locked():

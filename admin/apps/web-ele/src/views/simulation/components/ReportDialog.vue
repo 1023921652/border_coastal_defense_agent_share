@@ -9,17 +9,13 @@ import {
   ElDialog,
   ElInput,
   ElMessage,
-  ElOption,
   ElRadioButton,
   ElRadioGroup,
   ElRate,
-  ElSelect,
 } from 'element-plus';
 import { marked } from 'marked';
 
 import { getSituationCoaApi } from '#/api/core/simulation';
-
-import { useKnowledge } from '../composables/useKnowledge';
 
 /**
  * 任务简报模态框（任务终结闭环）：report_result 三态展示 + 专家方案合理性评审。
@@ -27,19 +23,21 @@ import { useKnowledge } from '../composables/useKnowledge';
  * - md 渲染（marked 解析 + DOMPurify 消毒防 prompt 注入 XSS，异常降级转义）
  * - error 帧红字降级
  * - 评审核心是**处置方案合理性**：逐目标判定 合理/不合理，不合理时展开
- *   结构化调整意见（建议战术多选 ≤3（战术库）/战术说明/装备执行建议）；
- *   方案数据优先取父组件内存态（props.plan，override ?? structured 实际
- *   下发版），miss 时 GET /agent/situation/{sid}/coa 兜底回读（刷新回看）
+ *   结构化调整意见（战术说明/装备执行建议；战术库建议多选已随 V1.0 契约
+ *   退役）；方案数据优先取父组件内存态（props.plan，override 优先的实际
+ *   下发版），miss 时按 props.sid GET /agent/situation/{sid}/coa 兜底回读
  * - 校验与后端 model_validator 同口径：判不合理必须至少一条意见，否则
  *   禁提交 + 行内红字；全量提交（reasonable 判定也落库）
  */
 defineOptions({ name: 'ReportDialog' });
 
 const props = defineProps<{
-  /** 实际下发方案（override ?? structured；null=内存 miss，弹框内 GET 兜底） */
-  plan: null | SimulationApi.CoaStructuredPlan;
-  /** 当前展示的简报帧（null=暂无） */
+  /** 实际下发方案（override 优先；null=内存 miss，弹框内 GET 兜底） */
+  plan: null | SimulationApi.CoaPlanPayload;
+  /** 当前展示的简报帧（null=暂无；按 taskId 索引） */
   report: null | SimulationApi.ReportResult;
+  /** 评审关联态势号（内存 miss 时 GET 兜底回读用） */
+  sid?: null | string;
   /** 评审提交中（按钮 loading 双锁） */
   submitting?: boolean;
 }>();
@@ -50,14 +48,9 @@ const emit = defineEmits<{
 
 const open = defineModel<boolean>('open', { default: false });
 
-// ============ 战术库（建议战术多选数据源，模块级单例缓存） ============
-
-const { tactics } = useKnowledge();
-const tacticOptions = computed(() => tactics.value ?? []);
-
 // ============ 方案数据（内存优先，GET 兜底） ============
 
-const planResolved = ref<null | SimulationApi.CoaStructuredPlan>(null);
+const planResolved = ref<null | SimulationApi.CoaPlanPayload>(null);
 const planLoading = ref(false);
 const planError = ref('');
 
@@ -67,7 +60,7 @@ async function ensurePlan() {
     planError.value = '';
     return;
   }
-  const sid = props.report?.situation_id;
+  const sid = props.sid;
   if (!sid) return;
   planLoading.value = true;
   planError.value = '';
@@ -89,12 +82,10 @@ async function ensurePlan() {
 
 interface TargetReviewForm {
   equipment_note: string;
-  name: string;
-  skip_reason: string;
+  intentLabel: string;
+  skipReason: string;
   tactic_note: string;
-  tactic_suggestion_ids: string[];
-  tactics: string;
-  tid: string;
+  uuid: string;
   verdict: 'reasonable' | 'unreasonable';
 }
 
@@ -102,17 +93,15 @@ const score = ref(5);
 const comment = ref('');
 const targetReviews = reactive<TargetReviewForm[]>([]);
 
-function initReviews(plan: null | SimulationApi.CoaStructuredPlan) {
+function initReviews(plan: null | SimulationApi.CoaPlanPayload) {
   targetReviews.splice(0);
-  for (const tp of plan?.targets ?? []) {
+  for (const tp of plan?.targetPlans ?? []) {
     targetReviews.push({
       equipment_note: '',
-      name: tp.name ?? '',
-      skip_reason: tp.skip_reason ?? '',
+      intentLabel: tp.intentLabel ?? '',
+      skipReason: tp.skipReason ?? '',
       tactic_note: '',
-      tactic_suggestion_ids: [],
-      tactics: tp.tactics ?? '',
-      tid: tp.tid,
+      uuid: tp.uuid,
       verdict: 'reasonable',
     });
   }
@@ -134,23 +123,13 @@ watch(open, (isOpen, wasOpen) => {
 function opinionMissing(tr: TargetReviewForm): boolean {
   return (
     tr.verdict === 'unreasonable' &&
-    !(
-      (tr.tactic_suggestion_ids?.length ?? 0) > 0 ||
-      tr.tactic_note.trim() ||
-      tr.equipment_note.trim()
-    )
+    !(tr.tactic_note.trim() || tr.equipment_note.trim())
   );
 }
 
 const reviewInvalid = computed(() =>
   targetReviews.some((tr) => opinionMissing(tr)),
 );
-
-function onSuggestChange(tr: TargetReviewForm) {
-  if ((tr.tactic_suggestion_ids?.length ?? 0) > 3) {
-    tr.tactic_suggestion_ids = tr.tactic_suggestion_ids.slice(0, 3);
-  }
-}
 
 function onSubmit() {
   if (score.value < 1) {
@@ -167,8 +146,7 @@ function onSubmit() {
     target_reviews: targetReviews.map((tr) => ({
       equipment_note: tr.equipment_note.trim(),
       tactic_note: tr.tactic_note.trim(),
-      tactic_suggestion_ids: tr.tactic_suggestion_ids ?? [],
-      tid: tr.tid,
+      uuid: tr.uuid,
       verdict: tr.verdict,
     })),
   });
@@ -203,12 +181,8 @@ const renderedHtml = computed(() => {
       <template v-if="report">
         <div v-if="report.error" class="state error">{{ report.error }}</div>
         <template v-else>
-          <div v-if="report.card" class="card-brief">
-            <span class="mono brief-sid">态势 {{ report.situation_id }}</span>
-            <span class="mono">
-              {{ report.card.generated_at?.replace('T', ' ').slice(0, 19) }}
-            </span>
-            <span class="brief-headline">{{ report.card.headline }}</span>
+          <div class="card-brief">
+            <span class="mono brief-sid">任务 {{ report.taskId }}</span>
           </div>
           <!-- 内容已经 DOMPurify 消毒（见 renderedHtml），v-html 安全 -->
           <!-- eslint-disable-next-line vue/no-v-html -->
@@ -233,19 +207,18 @@ const renderedHtml = computed(() => {
 
               <div
                 v-for="tr in targetReviews"
-                :key="tr.tid"
+                :key="tr.uuid"
                 class="tr-card"
                 :class="{ bad: tr.verdict === 'unreasonable' }"
               >
                 <div class="tr-head">
-                  <span class="mono tr-tid">{{ tr.tid }}</span>
-                  <span class="tr-name">{{ tr.name }}</span>
+                  <span class="mono tr-tid">{{ tr.uuid }}</span>
                   <span
                     class="tr-tactics"
-                    :class="{ dim: !tr.tactics }"
-                    :title="tr.tactics || tr.skip_reason"
+                    :class="{ dim: !tr.intentLabel }"
+                    :title="tr.intentLabel || tr.skipReason"
                   >
-                    {{ tr.tactics || '不列入处置' }}
+                    {{ tr.intentLabel || '不列入处置' }}
                   </span>
                   <ElRadioGroup v-model="tr.verdict" size="small" class="tr-verdict">
                     <ElRadioButton value="reasonable">合理</ElRadioButton>
@@ -254,25 +227,6 @@ const renderedHtml = computed(() => {
                 </div>
 
                 <div v-if="tr.verdict === 'unreasonable'" class="tr-opinions">
-                  <div class="op-row">
-                    <span class="op-label">建议战术</span>
-                    <ElSelect
-                      v-model="tr.tactic_suggestion_ids"
-                      multiple
-                      size="small"
-                      filterable
-                      placeholder="选择建议改用的战术（最多 3 个）"
-                      class="op-select"
-                      @change="onSuggestChange(tr)"
-                    >
-                      <ElOption
-                        v-for="t in tacticOptions"
-                        :key="t.tactic_id"
-                        :label="`${t.tactic_id} ${t.title}`"
-                        :value="t.tactic_id"
-                      />
-                    </ElSelect>
-                  </div>
                   <ElInput
                     v-model="tr.tactic_note"
                     size="small"
@@ -286,7 +240,7 @@ const renderedHtml = computed(() => {
                     placeholder="装备执行建议（例：无人机提前 60s 前出侦察）"
                   />
                   <div v-if="opinionMissing(tr)" class="op-err">
-                    判「不合理」须至少填写一条调整意见（建议战术 / 战术说明 / 装备建议）
+                    判「不合理」须至少填写一条调整意见（战术说明 / 装备建议）
                   </div>
                 </div>
               </div>
