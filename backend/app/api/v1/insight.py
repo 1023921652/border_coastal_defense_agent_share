@@ -17,6 +17,8 @@ admin「智能体透视」大屏（views/home/）的**唯一数据入口**：
   （agent IN operator/c2 的接口调用类流水）+ alatest_round_outputs /
   arecent_summaries（研判轮全景与 W1 调度摘要，TTL 缓存防轮询放大），
   L1 三端点消费链路聚合查询
+- ``app/situation``：situation_cards 历轮卡 → arecent_target_history
+  （W2 历史意图 / W3 历史威胁，TTL 缓存——历史变化节拍=卡片落库 30~120s）
 
 各节独立 try/except——任一数据源故障只置该节空态（流水故障不拖垮态势
 数据，反之亦然），日志 WARN 不抛。
@@ -36,29 +38,35 @@ from app.agent.tracks.window import track_registry
 from app.auth.deps import CurrentUser
 from app.core.time import now_bj_naive
 from app.simulation.state import simulation_state
+from app.situation import repository as situation_repository
 from app.trace import repository as trace_repository
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/agent/insight", tags=["insight"])
 
-# 研判轮全景 + W1 调度摘要共用 TTL 缓存（防 1s 轮询 ×payload 放大）：
+# 研判轮全景 + W1 按需任务摘要共用 TTL 缓存（防 1s 轮询 ×payload 放大）：
 # 单事件循环内 overview 串行调用，缓存读写无锁安全。
-# 3s：W1 矩阵阶段推进可见延迟 ≈ flush 3s + TTL 3s + 轮询 1s（一轮 30s 内可观察逐阶段变绿）
-_PIPELINE_TTL_SEC = 3.0
+# 1s：span 落库已事件驱动实时化（去抖 ~0.2s）——W1 逐任务点亮可见延迟
+# ≈ 去抖 + TTL ~1s + 轮询 ~1s（最坏 ~2.2s）；查询频率与同端点 W7 流水
+# （a_interface_items 每秒直查无缓存）同级，局域网可接受
+_PIPELINE_TTL_SEC = 1.0
 _pipeline_cache: tuple[float, dict[str, Any]] | None = None
+
+# W2 历史意图 / W3 历史威胁共用 TTL 缓存：卡片 30~120s 落库一张，历史变化
+# 慢于研判轮——10s 足够新鲜且把 DB 查询压缩到 1/10 轮询频次
+_HISTORY_CARD_LIMIT = 20
+_HISTORY_TTL_SEC = 10.0
+_history_cache: tuple[float, dict[str, Any]] | None = None
 
 
 async def _pipeline_and_supervisor() -> dict[str, Any]:
-    """三查组装 pipeline + supervisor 两节（TTL 内直返缓存值）。"""
+    """两查组装 pipeline + supervisor 两节（TTL 内直返缓存值）。"""
     global _pipeline_cache
     now = time.monotonic()
     if _pipeline_cache is not None and now < _pipeline_cache[0]:
         return _pipeline_cache[1]
     pipeline = await trace_repository.alatest_round_outputs()
-    broadcasts = await trace_repository.arecent_summaries(
-        ["research"], ["maritime_agent"], 8
-    )
     # interface 名对齐生产打点（coa_round/report_round）——原 coa_agent/
     # report_agent 名恒空（W1「按需」任务流水缺陷）
     demand_tasks = await trace_repository.arecent_summaries(
@@ -67,12 +75,22 @@ async def _pipeline_and_supervisor() -> dict[str, Any]:
     payload = {
         "pipeline": pipeline,
         "supervisor": {
-            "broadcasts": broadcasts,
             "demand_tasks": demand_tasks,
         },
     }
     _pipeline_cache = (now + _PIPELINE_TTL_SEC, payload)
     return payload
+
+
+async def _target_history() -> dict[str, Any]:
+    """目标研判历史节（W2 意图 + W3 威胁；TTL 内直返缓存值；查询失败抛原异常由端点降级）。"""
+    global _history_cache
+    now = time.monotonic()
+    if _history_cache is not None and now < _history_cache[0]:
+        return _history_cache[1]
+    history = await situation_repository.arecent_target_history(_HISTORY_CARD_LIMIT)
+    _history_cache = (now + _HISTORY_TTL_SEC, history)
+    return history
 
 
 @router.get("/overview")
@@ -87,7 +105,8 @@ async def get_insight_overview(ctx: CurrentUser) -> dict:
         "operator_log": {"items": []},
         "window_targets": [],
         "pipeline": None,
-        "supervisor": {"broadcasts": [], "demand_tasks": []},
+        "supervisor": {"demand_tasks": []},
+        "target_history": {},
     }
 
     try:
@@ -132,6 +151,11 @@ async def get_insight_overview(ctx: CurrentUser) -> dict:
         data.update(await _pipeline_and_supervisor())
     except Exception:  # noqa: BLE001 —— 研判节/W1 摘要节故障不拖垮其余节
         logger.warning("[insight] 研判轮/调度摘要聚合失败", exc_info=True)
+
+    try:
+        data["target_history"] = await _target_history()
+    except Exception:  # noqa: BLE001 —— 历史节故障不拖垮其余节（空态降级）
+        logger.warning("[insight] 目标研判历史聚合失败", exc_info=True)
 
     return data
 

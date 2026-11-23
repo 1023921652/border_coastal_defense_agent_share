@@ -241,26 +241,31 @@ async def aspans_by_trace(trace_id: str) -> list[dict]:
 async def alatest_round_outputs() -> Optional[dict]:
     """最新一轮研判全景（HUD W2/W3/威胁矩阵/W1 调度矩阵共用数据源）。
 
-    step1 最新 trace_id：根 span（agent='research' AND interface='maritime_round'
-          显式带 trace_id 必非空）——idx_agent_id(agent,id) 反序扫数行命中
-          （research agent 每 ~4 条含 1 条根 span），免 interface 索引；
+    step1 最新 trace_id：锚点=轮首叙事 span（agent='supervisor' AND
+          interface='supervisor_dispatch'，图执行前落库且显式带 trace_id
+          必非空）——idx_agent_id(agent,id) 反序扫数行命中；轮首锚点让 W1
+          在轮开始 ~4s（flush 3s + 缓存/轮询）即切新轮、后续 span 逐个
+          到达逐个点亮（旧锚 maritime_round 轮尾落库，整轮 span 一次性
+          到达无法逐任务实时渲染）；
     step2 同轮全 span：idx_trace(trace_id,id) 命中。含 payload_json——
           一轮 ~2N+5 条中仅 intent/threat span payload 大（~10KB/条），
           ≈200KB/查询局域网可接受，保持查询简单不拆 SQL JSON_EXTRACT。
     Python 拆装（按 trace_id 整体取 = 同轮原子，轮切换瞬间不出现半新半旧）：
       intents/threats：{tid: response}——ok 且 payload.response 有值的 span；
       失败目标 span 无 response 键 → 跳过该 tid（前端空态语义自然保留）；
-      agent_card：maritime_agent span response（headline+synthesis_text）；
+      agent_card：situation_agent span response（headline+synthesis_text）；
       spans：全轮流水摘要（W1 任务列表/矩阵/统计条数据源，无 payload）。
-    无数据返 None（端点转空态）；SQL 错误抛原异常由 caller try/except。
+    空窗轮（M_NO_DATA 提前抛、dispatch 不打）锚点不切，维持上一轮——
+    空轮无任务叙事，预期行为。无数据返 None（端点转空态）；SQL 错误抛
+    原异常由 caller try/except。
     """
     eid = settings.tracks_system_tenant_id
     async with async_session_factory() as s:
         trace_id = await s.scalar(
             select(TraceSpan.trace_id)
             .where(
-                TraceSpan.agent == "research",
-                TraceSpan.interface == "maritime_round",
+                TraceSpan.agent == "supervisor",
+                TraceSpan.interface == "supervisor_dispatch",
                 TraceSpan.enterprise_id == eid,
             )
             .order_by(TraceSpan.id.desc())
@@ -290,7 +295,7 @@ async def alatest_round_outputs() -> Optional[dict]:
                 intents[r.target_id] = response
             elif r.interface == "evaluate_threat" and r.target_id:
                 threats[r.target_id] = response
-            elif r.interface == "maritime_agent":
+            elif r.interface == "situation_agent":
                 agent_card = response
         spans.append(
             {
@@ -320,12 +325,11 @@ async def alatest_round_outputs() -> Optional[dict]:
 async def arecent_summaries(
     agents: Sequence[str], interfaces: Sequence[str], limit: int
 ) -> list[dict]:
-    """按 agent+interface 取最近 span 摘要（不含 payload；W1 播报流/按需任务）。
+    """按 agent+interface 取最近 span 摘要（不含 payload；W1 按需任务流水）。
 
     idx_agent_id(agent,id) 反序扫即命中（谓词带 agent 走索引）；返回倒序
-    [{interface,ts,ok,duration_ms,output_summary}]——W1 两处消费：
-    (['research'],['maritime_agent'],8) 研判播报流（output_summary=headline）/
-    (['plan','report'],['coa_agent','report_agent'],6) 按需任务流水。
+    [{interface,ts,ok,duration_ms,output_summary}]——现消费方：
+    (['plan','report'],['coa_round','report_round'],6) 按需任务流水。
     """
     async with async_session_factory() as s:
         rows = await s.execute(

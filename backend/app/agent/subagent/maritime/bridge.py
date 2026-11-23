@@ -20,7 +20,7 @@ import logging
 
 from langchain_core.messages import AIMessage, HumanMessage
 
-from app.agent.subagent.maritime.agent import _model_node_name
+from app.agent.subagent._shared import model_node_name
 from app.core.time import now_bj_aware
 
 logger = logging.getLogger(__name__)
@@ -81,7 +81,7 @@ async def writeback_to_supervisor(card: dict, analysis_md: str) -> bool:
                     HumanMessage(content=question),
                     AIMessage(content=answer),
                 ]},
-                as_node=_model_node_name(agent),
+                as_node=model_node_name(agent),
             ),
             timeout=_WRITEBACK_TIMEOUT_SEC,
         )

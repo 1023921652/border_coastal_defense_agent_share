@@ -430,13 +430,19 @@ class Settings(BaseSettings):
     # 近端推送活跃闸（秒）：近 N 秒 subscriber 有收包才跑海防 graph（窗口 300s TTL
     # 太粗，剧本停推后最长 5 分钟仍白跑 LLM；本闸停推即秒级静默）。须 ≤ 定时周期
     tracks_push_fresh_sec: float = 5.0
+    # 单拍主控激活墙钟（秒）：变体决策 ~1.5s + 工具内研判（图墙钟 180s）+ 收尾
+    tracks_supervisor_activation_timeout_sec: float = 240.0
+    # supervisor-auto 主控记忆滑窗上限（每拍激活 3~5 条 + bridge 每轮 2 条，
+    # 无界累积拖慢全量加载；≈8 拍记忆）
+    tracks_supervisor_memory_max_messages: int = 60
     # 系统 AuthContext 身份（后台自动激活不走 JWT 链；token 用量记到该用户名下）
     tracks_system_tenant_id: int = 1
     tracks_system_user_id: int = 1
 
     # ============ 全链路 Trace（app/trace/，span 持久化 MySQL）============
     trace_enabled: bool = True                # 总开关（关=埋点零开销直返）
-    trace_flush_interval_sec: float = 3.0     # 后台批量写库周期（秒）
+    trace_flush_interval_sec: float = 3.0     # flusher 兜底节拍（秒；span 到达事件唤醒即时 flush，本值为防事件丢失的兜底周期）
+    trace_flush_debounce_sec: float = 0.2     # span 到达唤醒后的去抖合并窗（秒；实时性 vs INSERT 批数平衡——透视屏逐任务点亮可见延迟 ≈ 此值+缓存+轮询）
     trace_retention_days: int = 3             # span 保留天数（0=禁用 GC）；日增 3-5 万行
     trace_gc_interval_sec: float = 600.0      # GC 检查周期（秒，内嵌 flusher）
     trace_span_json_max_bytes: int = 1048576  # 单 span payload 上限（1MB，超限逐级降载；tracks_window 全量快照 2 目标≈200KB，10 目标内不触发降载）

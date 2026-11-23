@@ -155,6 +155,14 @@ async def _acall(endpoint: str, payload: Optional[dict[str, Any]] = None) -> dic
             else:
                 resp = await client.post(endpoint, json=payload)
         except httpx.HTTPError as e:
+            # 第一段：传输层——网络异常（请求未完成）
+            #
+            #   except httpx.HTTPError as e:
+            #       if not _should_retry(e, None):   # ← 过滤点 1：异常类型
+            #
+            #   走的条件（_should_retry 第一分支）：ConnectError（连不上）/ ReadTimeout（读超时）/ PoolTimeout（连接池耗尽）——都是瞬态故障，下一秒可能就好了，值得重试。
+            #
+            #   不在这个白名单里的 httpx 异常（如 WriteTimeout 等其它传输错误）→ break 立即放弃。
             if not _should_retry(e, None):
                 last_exc = e
                 break
@@ -176,6 +184,15 @@ async def _acall(endpoint: str, payload: Optional[dict[str, Any]] = None) -> dic
                 endpoint, elapsed, settings.operator_request_timeout_sec,
             )
 
+        # 第二段：应用层——HTTP 状态码（响应到手了）
+        #
+        #   if resp.status_code >= 400:
+        #       ...status_code=resp.status_code,
+        #       if ... and _should_retry(None, resp.status_code):  # ← 过滤点 2：状态码
+        #
+        #   重走的条件（_should_retry 第二分支）：status >= 500（算子服务端故障，可能自愈）或 status == 429（限流，退避后再来）。
+        #
+        #   4xx 直接放弃（400/422 这类）——语义是我方 payload 契约错误，同样的请求原样再发 N 次还是 4xx，重试纯浪费——这正是模块 docstring 里那句“4xx 语义错误立即失败，重试无意义”。
         if resp.status_code >= 400:
             last_exc = OperatorHTTPError(
                 f"http {resp.status_code} {endpoint}: {_error_detail(resp)}",
@@ -199,13 +216,26 @@ async def _acall(endpoint: str, payload: Optional[dict[str, Any]] = None) -> dic
         _audit(True, response=data)
         return data
 
-    # 重试耗尽 / 不可重试错误 → 异常映射
+    #   路径一：HTTPError（拿到响应了）— 按状态码再分流
+    #
+    #   if isinstance(last_exc, OperatorHTTPError):
+    #       if last_exc.status_code >= 500 or last_exc.status_code == 429:
+    #           await areport_service_error(...)   # ← 上报运维
+    #       raise last_exc                          # 原样抛
+    #
+    #   - 5xx / 429：算子服务侧的故障（500 内部错误 / 502 上游 LLM 失败 / 429 限流）→ 上报运维（这些运维要么修要么知情）+ 审计 span + 原样抛 OperatorHTTPError
+    #   - 4xx（含 400/404/422 等）：我方 payload 契约错误——故意不上报。上报就是误报：运维看到告警冲过去一查，结果是代码里把字段名拼错了，运维帮不上忙、白白打扰。审计 span 仍记（trace
+    #   里留痕），原样抛
     if isinstance(last_exc, OperatorHTTPError):
         # 仅 5xx/429（算子侧故障）上报运维；4xx 是我方 payload 契约错误，上报即误报
         if last_exc.status_code >= 500 or last_exc.status_code == 429:
+            # 上报运维
             await areport_service_error("operator", endpoint, last_exc)
         _audit(False, error=last_exc)
         raise last_exc
+    # httpx.ConnectError / ReadTimeout / PoolTimeout 之一（或重试耗尽时的最后一次网络异常），统一翻译成 OperatorTimeoutError 抛出。
+    #   - 永远上报运维：算子服务连不上/读超时——这是可用性问题，运维必须知道（和 5xx 同性质，但走另一条上报因为异常类型不同）
+    #   - _final = last_exc or OperatorTimeoutError() 的 or 兜底：理论上 break 时 last_exc 必有值，防御性写法防 None
     _final = last_exc or OperatorTimeoutError()
     await areport_service_error("operator", endpoint, _final)
     _audit(False, error=_final)

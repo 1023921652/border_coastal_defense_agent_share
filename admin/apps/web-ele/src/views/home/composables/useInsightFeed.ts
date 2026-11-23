@@ -13,10 +13,11 @@ import { TARGET_COLORS } from '../constants/insight';
  * 智能体透视大屏数据入口：单接口单请求轮询 + 焦点派生。
  *
  * 数据渠道严格划分（与渲染区块一一对应）：
- * - 目标队列/威胁矩阵/W1 行身份基座 ← window_targets（track_registry 实时，
+ * - 目标队列/W1 行身份基座 ← window_targets（track_registry 实时，
  *   与研判链 graph 同源；friendly 已滤）；
  * - 意图/威胁叠加列 ← pipeline.intents/threats（最新研判轮算子 span 输出）；
- * - W2 ← focusIntent、W3 ← focusThreat + focusFeatures（特征提取属意图算子）；
+ * - W2 ← focusIntent、W3 ← focusThreat + target_history（历轮态势卡抽取的
+ *   意图+威胁双键历史，两窗口共用）；
  * - 综合态势/告警 ticker ← card（态势综合算子）；
  * - 海图 tracks ← 仿真推送原文（与研判窗口正交）。
  *
@@ -51,6 +52,7 @@ export function useInsightFeed() {
   const windowTargets = ref<InsightApi.WindowTarget[]>([]);
   const pipeline = ref<InsightApi.PipelineRound | null>(null);
   const supervisor = ref<InsightApi.SupervisorDigest>({});
+  const targetHistory = ref<Record<string, InsightApi.TargetHistoryItem[]>>({});
 
   // --- 焦点目标 ---
   /** 用户点选（null=未点选走自动回退；点选目标消失也自动回退） */
@@ -86,6 +88,7 @@ export function useInsightFeed() {
       windowTargets.value = resp.window_targets ?? [];
       pipeline.value = resp.pipeline ?? null;
       supervisor.value = resp.supervisor ?? {};
+      targetHistory.value = resp.target_history ?? {};
       failCount = 0;
       status.value = 'running';
     } catch (error) {
@@ -180,8 +183,6 @@ export function useInsightFeed() {
       (effectiveFocusTid.value && threatByTid.value.get(effectiveFocusTid.value)) ||
       null,
   );
-  /** 特征摘要取意图算子输出（特征提取属意图算子，威胁算子契约无此键） */
-  const focusFeatures = computed(() => focusIntent.value?.featuresSummary ?? null);
 
   function setFocus(tid: string) {
     focusTid.value = tid;
@@ -203,6 +204,7 @@ export function useInsightFeed() {
     operatorLog,
     pipeline,
     supervisor,
+    targetHistory,
     targets,
     targetColorMap,
     scenario,
@@ -215,7 +217,6 @@ export function useInsightFeed() {
     focusTarget,
     focusIntent,
     focusThreat,
-    focusFeatures,
     setFocus,
   };
 }

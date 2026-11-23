@@ -1,7 +1,7 @@
 """海防研判 StateGraph——确定性编排图（LLM 智能都在算子与海防智能体里，流程固定）。
 
 ```
-START → prepare → [Send×N] intent → join → [Send×N] threat → assemble → analyze_node → END
+START → prepare → scenario（想定上下文预取）→ [Send×N] intent → join → [Send×N] threat → assemble → analyze_node → END
 ```
 
 - Send API（map-reduce）+ **显式 join 节点**：Send 节点的条件出边按实例求值
@@ -38,7 +38,7 @@ from langgraph.types import Send
 
 from app.agent.checkpointer import get_subagent_checkpointer
 from app.trace import recorder
-from app.agent.subagent.maritime.agent import ainvoke_maritime_agent
+from app.agent.subagent.situation_agent.agent import ainvoke_situation_agent
 from app.agent.subagent.maritime.assembly import (
     assemble_and_publish,
     build_card_targets,
@@ -93,6 +93,39 @@ async def prepare_node(state: MaritimeState) -> dict:
 
 def _fanout_intent(state: MaritimeState) -> list[Send]:
     return [Send("intent", {"target": t}) for t in state["targets"]]
+
+
+async def scenario_node(state: MaritimeState) -> dict:
+    """想定上下文预取（海防研判智能体第（1）子任务，意图研判的前提）。
+
+    aget_scenario 是进程级永久缓存——命中零成本，但每轮恒打一条叙事
+    span：轮 2+ 无真实 HTTP 也要保证 W1「想定上下文拉取」子任务与 L1
+    树对应行有数据（结构稳定）。client 设计永不抛（失败回退本地兜底），
+    try/except 仅防御性兜底，不打断研判图。
+    """
+    t0 = time.perf_counter()
+    try:
+        scenario = await aget_scenario() or {}
+        recorder.record_span(
+            interface="scenario_context", name="想定上下文拉取",
+            agent="research", stage_no=2, ok=True,
+            duration_ms=(time.perf_counter() - t0) * 1000,
+            input_summary="预取海防想定（c2 / 本地兜底）",
+            output_summary=str(scenario.get("name") or "海防想定"),
+            request={"scenario_name": scenario.get("name"),
+                     "enemy_side": scenario.get("enemySide"),
+                     "zone_count": len(scenario.get("zones") or []),
+                     "asset_count": len(scenario.get("assets") or [])},
+        )
+    except Exception as e:  # pragma: no cover - client 永不抛的防御分支
+        logger.warning("[maritime] 想定上下文预取异常：%s", e)
+        recorder.record_span(
+            interface="scenario_context", name="想定上下文拉取",
+            agent="research", stage_no=2, ok=False,
+            duration_ms=(time.perf_counter() - t0) * 1000,
+            output_summary="预取异常", error=str(e),
+        )
+    return {}
 
 
 # ============ intent / threat 算子节点（Send 私有输入） ============
@@ -150,6 +183,26 @@ async def join_intent_node(state: MaritimeState) -> dict:
 # ============ assemble：态势生成（矩阵 + 态势算子 + 卡片 targets） ============
 
 
+def _record_activate(matrix: dict) -> None:
+    """激活态势分析智能体叙事 span（海防研判智能体第（4）子任务；W1 三层
+    任务层级与 L1 树「激活态势分析智能体」行的数据源）。
+
+    参数=移交态势装配的目标清单与研判成败概要（单目标降级路径 degraded
+    非空，如实入档）。瞬时叙事动作 duration_ms=0.0（W1 行尾真实耗时）；
+    record_span 纯内存永不抛，研判链零影响。
+    """
+    ok_tids = [t for t, s in matrix.items() if s.get("status") == "ok"]
+    fail_tids = [t for t in matrix if t not in ok_tids]
+    recorder.record_span(
+        interface="activate_situation_agent", name="激活态势分析智能体",
+        agent="research", stage_no=2, duration_ms=0.0,
+        input_summary=f"移交 {len(ok_tids)}/{len(matrix)} 目标",
+        output_summary="激活态势分析智能体",
+        request={"assessed_targets": sorted(ok_tids),
+                 "degraded_targets": sorted(fail_tids)},
+    )
+
+
 async def assemble_node(state: MaritimeState) -> dict:
     """构建研判矩阵 + 态势算子（确定性规则，失败规则降级）+ 卡片 targets 数组。
 
@@ -157,6 +210,8 @@ async def assemble_node(state: MaritimeState) -> dict:
     重算——毫秒级，换取 synthesis 与 matrix 的等级口径一致）。
     """
     matrix = build_matrix(state["targets"], state["intent_results"], state["threat_results"])
+    # 威胁全部收敛、态势装配开始前——叙事上正是海防研判智能体激活态势分析智能体的时刻
+    _record_activate(matrix)
     targets_meta = {t["uuid"]: t for t in state["targets"]}
     summaries: list[dict] = []
     try:
@@ -182,7 +237,7 @@ async def assemble_node(state: MaritimeState) -> dict:
     return {"matrix": matrix, "synthesis": synthesis, "card_targets": card_targets}
 
 
-# ============ analyze_node：海防智能体（AI 文案 + 最终卡片 + 推送 + 回写主控） ============
+# ============ analyze_node：态势分析智能体（AI 文案 + 最终卡片 + 推送 + 回写主控） ============
 
 
 # ============ 威胁跃变自动推方案（接口文档 3.3.1「威胁上升自动推送」） ============
@@ -248,13 +303,14 @@ async def _maybe_auto_coa(matrix: dict, synthesis: dict) -> None:
 
 
 async def analyze_node(state: MaritimeState) -> dict:
-    """海防智能体文案 → 装配卡片 → publish → 回写主控记忆 + 威胁跃变探测。
+    """态势分析智能体文案 → 装配卡片 → publish → 回写主控记忆 + 威胁跃变探测。
 
     全局威胁等级由态势综合算子 globalThreatLevel 确定性承载（P0/P1/P2
-    映射已随 V1.0 契约退役）。智能体凭 checkpoint 对话记忆（maritime-auto
+    映射已随 V1.0 契约退役）。智能体凭自身 checkpoint 对话记忆（situation-auto
     thread 历轮矩阵与研判结论）与当轮态势对比产出四段研判文案
     （【全局态势】恒出，【轮间变化】【前兆预警】【预警抖动】有记忆依据
-    才写；记忆中无历史时只出【全局态势】段自然降级）。
+    才写；记忆中无历史时只出【全局态势】段自然降级）；成功轮把结论注入
+    consult 记忆（maritime-auto）。
     失败 → agent_result=None → headline 模板降级 + ai_assess=None（前端
     不打 AI 标签），card 必推；回写失败仅 WARN；自动推方案 fire-and-forget
     不阻塞本轮返回。
@@ -263,7 +319,7 @@ async def analyze_node(state: MaritimeState) -> dict:
     synthesis = state.get("synthesis") or {}
     t0 = time.perf_counter()
 
-    agent_result = await ainvoke_maritime_agent(matrix, synthesis)
+    agent_result = await ainvoke_situation_agent(matrix, synthesis)
 
     card, analysis_md = await assemble_and_publish(
         matrix=matrix,
@@ -297,6 +353,7 @@ async def analyze_node(state: MaritimeState) -> dict:
 def build_maritime_graph(checkpointer=None):
     g = StateGraph(MaritimeState)
     g.add_node("prepare", prepare_node)
+    g.add_node("scenario", scenario_node)
     g.add_node("intent", intent_node)
     g.add_node("join", join_intent_node)
     g.add_node("threat", threat_node)
@@ -304,7 +361,8 @@ def build_maritime_graph(checkpointer=None):
     g.add_node("analyze_node", analyze_node)
 
     g.add_edge(START, "prepare")
-    g.add_conditional_edges("prepare", _fanout_intent, ["intent"])
+    g.add_edge("prepare", "scenario")
+    g.add_conditional_edges("scenario", _fanout_intent, ["intent"])
     g.add_edge("intent", "join")
     g.add_conditional_edges("join", _fanout_threat, ["threat"])
     g.add_edge("threat", "assemble")

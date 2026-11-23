@@ -71,3 +71,9 @@ MARITIME_TOOLS = [
     op_threat,
     op_situation_synthesis,
 ]
+
+# 海防研判轮（定时节拍专用）：仅主控调度变体装配（build_scheduled_agent
+# 显式挂载），用户对话实例不挂——前端不可触发完整研判轮（结构性隔离）
+from app.agent.tool.maritime_round import run_maritime_round  # noqa: E402
+
+MARITIME_ROUND_TOOLS = [run_maritime_round]

@@ -79,14 +79,16 @@ _SCENARIO = {"name": "s", "enemySide": "north", "borderLabel": "L",
 
 @pytest.fixture(autouse=True)
 def _reset_state():
-    """trace buffer / 仿真状态 / overview 研判轮 TTL 缓存整态归零，防跨用例串味。"""
+    """trace buffer / 仿真状态 / overview TTL 缓存整态归零，防跨用例串味。"""
     recorder.reset_for_test()
     simulation_state.reset_for_test()
     insight_api._pipeline_cache = None
+    insight_api._history_cache = None
     yield
     recorder.reset_for_test()
     simulation_state.reset_for_test()
     insight_api._pipeline_cache = None
+    insight_api._history_cache = None
 
 
 def _spans() -> list[dict]:
@@ -202,11 +204,13 @@ def test_endpoint_envelope_and_empty_shape(monkeypatch):
             assert body["code"] == 0
             data = body["data"]
             assert set(data) >= {"ts", "running", "tick", "tracks", "card",
-                                 "operator_log", "window_targets", "pipeline", "supervisor"}
+                                 "operator_log", "window_targets", "pipeline",
+                                 "supervisor", "target_history"}
             assert data["card"] is None and data["tracks"] == []
             assert data["operator_log"] == {"items": []}
             assert data["window_targets"] == [] and data["pipeline"] is None
-            assert data["supervisor"] == {"broadcasts": [], "demand_tasks": []}
+            assert data["supervisor"] == {"demand_tasks": []}
+            assert data["target_history"] == {}
     finally:
         app.dependency_overrides.clear()
 
@@ -265,20 +269,22 @@ def test_endpoint_items_failure_degrades(monkeypatch):
         app.dependency_overrides.clear()
 
 
-# ---------- overview 新三节：窗口目标 / 研判轮全景 / W1 调度摘要 ----------
+# ---------- overview 新三节：窗口目标 / 研判轮全景 / W1 按需任务摘要 ----------
 
 
-def _mock_round_reads(monkeypatch, *, pipeline=None, broadcasts=None, demand=None):
-    """打桩研判轮两读函数（默认空态），防 no_db_reset 用例触真 DB。"""
+def _mock_round_reads(monkeypatch, *, pipeline=None, demand=None, history=None):
+    """打桩研判轮两读 + 目标研判历史读函数（默认空态），防 no_db_reset 用例触真 DB。"""
     monkeypatch.setattr(
         "app.trace.repository.alatest_round_outputs",
         AsyncMock(return_value=pipeline),
     )
     monkeypatch.setattr(
         "app.trace.repository.arecent_summaries",
-        AsyncMock(side_effect=lambda a, i, l: (
-            (broadcasts or []) if "maritime_agent" in i else (demand or [])
-        )),
+        AsyncMock(side_effect=lambda a, i, l: (demand or [])),
+    )
+    monkeypatch.setattr(
+        "app.situation.repository.arecent_target_history",
+        AsyncMock(side_effect=lambda l: (history or {})),
     )
 
 
@@ -340,20 +346,17 @@ def test_endpoint_pipeline_and_supervisor_pass_through(monkeypatch):
         "agent_card": {"headline": "h", "synthesis_text": "s"},
         "spans": [{"interface": "maritime_round", "ok": True}],
     }
-    broadcasts = [{"interface": "maritime_agent", "ts": "t", "ok": True,
-                   "duration_ms": 2, "output_summary": "headline"}]
     demand = [{"interface": "coa_round", "ts": "t", "ok": True,
                "duration_ms": 9, "output_summary": "方案已下发"}]
     monkeypatch.setattr(
         "app.trace.repository.a_interface_items", AsyncMock(return_value=[])
     )
+    _mock_round_reads(monkeypatch)
     latest = AsyncMock(return_value=pipeline)
     monkeypatch.setattr("app.trace.repository.alatest_round_outputs", latest)
     monkeypatch.setattr(
         "app.trace.repository.arecent_summaries",
-        AsyncMock(side_effect=lambda a, i, l: (
-            broadcasts if "maritime_agent" in i else demand
-        )),
+        AsyncMock(side_effect=lambda a, i, l: demand),
     )
 
     _auth_override()
@@ -365,10 +368,55 @@ def test_endpoint_pipeline_and_supervisor_pass_through(monkeypatch):
             data = r2.json()["data"]
             assert data["pipeline"]["trace_id"] == "maritime-graph-t1"
             assert data["pipeline"]["spans"][0]["interface"] == "maritime_round"
-            assert data["supervisor"]["broadcasts"][0]["output_summary"] == "headline"
             assert data["supervisor"]["demand_tasks"][0]["interface"] == "coa_round"
-            # TTL 5s 内第二次请求命中缓存——三查各只执行一次
+            # TTL 5s 内第二次请求命中缓存——两查各只执行一次
             assert latest.await_count == 1
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_endpoint_target_history_pass_through(monkeypatch):
+    """历史节：target_history（意图+威胁键）透传 + TTL 缓存命中；查询故障降级空 dict 不 5xx。"""
+    history = {
+        "T-17": [
+            {"ts": "2026-11-23T10:01:00", "intentLabel": "观察侦察",
+             "intentConfidence": 0.71, "threatIndex": 0.62,
+             "threatLevel": "high", "threatLevelLabel": "重要"},
+            {"ts": "2026-11-23T10:00:30", "intentLabel": "接近进入",
+             "intentConfidence": 0.64, "threatIndex": 0.35,
+             "threatLevel": "moderate", "threatLevelLabel": "一般"},
+        ],
+    }
+    monkeypatch.setattr(
+        "app.trace.repository.a_interface_items", AsyncMock(return_value=[])
+    )
+    _mock_round_reads(monkeypatch, history=history)
+    mock_hist = AsyncMock(return_value=history)
+    monkeypatch.setattr("app.situation.repository.arecent_target_history", mock_hist)
+
+    _auth_override()
+    try:
+        with TestClient(app) as client:
+            r1 = client.get("/api/v1/agent/insight/overview")
+            r2 = client.get("/api/v1/agent/insight/overview")
+            assert r1.status_code == 200 and r2.status_code == 200
+            data = r2.json()["data"]
+            # 原样透传（最新在前由 repository 保证）；威胁三键随意图键同行
+            assert data["target_history"] == history
+            assert data["target_history"]["T-17"][0]["intentLabel"] == "观察侦察"
+            assert data["target_history"]["T-17"][0]["threatLevelLabel"] == "重要"
+            # TTL 10s 内第二次请求命中缓存——历史只查一次
+            assert mock_hist.await_count == 1
+
+            # 查询故障：降级空 dict，端点仍 200（其余节不受影响）
+            monkeypatch.setattr(
+                "app.situation.repository.arecent_target_history",
+                AsyncMock(side_effect=RuntimeError("db boom")),
+            )
+            insight_api._history_cache = None
+            r3 = client.get("/api/v1/agent/insight/overview")
+            assert r3.status_code == 200
+            assert r3.json()["data"]["target_history"] == {}
     finally:
         app.dependency_overrides.clear()
 
@@ -378,6 +426,7 @@ def test_endpoint_pipeline_failure_degrades(monkeypatch):
     monkeypatch.setattr(
         "app.trace.repository.a_interface_items", AsyncMock(return_value=[])
     )
+    _mock_round_reads(monkeypatch)
     monkeypatch.setattr(
         "app.trace.repository.alatest_round_outputs",
         AsyncMock(side_effect=RuntimeError("db boom")),
@@ -392,7 +441,7 @@ def test_endpoint_pipeline_failure_degrades(monkeypatch):
             assert r.status_code == 200
             data = r.json()["data"]
             assert data["pipeline"] is None
-            assert data["supervisor"] == {"broadcasts": [], "demand_tasks": []}
+            assert data["supervisor"] == {"demand_tasks": []}
             assert data["card"]["situationId"] == "3"
     finally:
         app.dependency_overrides.clear()

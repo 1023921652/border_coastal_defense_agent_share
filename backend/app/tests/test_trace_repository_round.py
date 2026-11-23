@@ -55,7 +55,7 @@ async def _insert_round(trace_id: str, *, with_failure: bool = False) -> None:
         _row(trace_id=trace_id, interface="assess_situation", agent="operator", stage_no=3),
         _row(trace_id=trace_id, interface="maritime_analyze", stage_no=3),
         _row(
-            trace_id=trace_id, interface="maritime_agent", stage_no=3,
+            trace_id=trace_id, interface="situation_agent", stage_no=3,
             payload_json={"response": {"headline": "h", "synthesis_text": "s"}},
         ),
         _row(trace_id=trace_id, interface="c2_push_situation", agent="c2", stage_no=3),
@@ -85,7 +85,7 @@ async def test_alatest_round_outputs_assembly():
     assert r["intents"]["T-17"]["intent"] == {"betp": {}}
     assert set(r["threats"]) == {"T-17"}
     assert r["threats"]["T-17"]["threat"]["threat_index"] == 0.8
-    # agent_card = maritime_agent response 两键
+    # agent_card = situation_agent response 两键
     assert r["agent_card"] == {"headline": "h", "synthesis_text": "s"}
     # spans：全轮流水（含失败行）按 id 升序，摘要字段无 payload；
     # 轮首是主控调度叙事 span（supervisor_dispatch），轮末是失败补插意图 span
@@ -100,10 +100,10 @@ async def test_alatest_round_outputs_assembly():
     stage_of = {s["interface"]: s["stage_no"] for s in r["spans"]
                 if s["interface"] in ("supervisor_dispatch", "tracks_window",
                                       "assess_situation", "maritime_analyze",
-                                      "maritime_agent", "c2_push_situation")}
+                                      "situation_agent", "c2_push_situation")}
     assert stage_of == {
         "supervisor_dispatch": 1, "tracks_window": 1, "assess_situation": 3,
-        "maritime_analyze": 3, "maritime_agent": 3, "c2_push_situation": 3,
+        "maritime_analyze": 3, "situation_agent": 3, "c2_push_situation": 3,
     }
     assert all(set(s) == {"interface", "name", "stage_no", "agent",
                           "target_id", "ok", "duration_ms",
@@ -141,24 +141,24 @@ async def test_alatest_round_outputs_empty():
 async def test_arecent_summaries_filters_order_limit():
     """agent+interface 过滤 / id 反序 / limit 截断。"""
     rows = [
-        _row(agent="research", interface="maritime_round"),        # 非 maritime_agent 排除
-        _row(agent="research", interface="maritime_agent",
+        _row(agent="research", interface="maritime_round"),        # 非聚合目标排除
+        _row(agent="research", interface="situation_agent",
              output_summary="headline-1"),
         _row(agent="plan", interface="coa_round", stage_no=4,
              output_summary="方案已下发"),
         _row(agent="report", interface="report_round", stage_no=6,
              output_summary="简报完成"),
         _row(agent="research", interface="tracks_window", stage_no=1),  # 排除
-        _row(agent="research", interface="maritime_agent",
+        _row(agent="research", interface="situation_agent",
              output_summary="headline-2"),
         _row(agent="c2", interface="c2_push_situation", stage_no=3),    # agent 不符排除
     ]
     await trace_repository.abatch_insert(rows)
 
     broadcasts = await trace_repository.arecent_summaries(
-        ["research"], ["maritime_agent"], 8
+        ["research"], ["situation_agent"], 8
     )
-    # 反序（后插的 headline-2 在前）且只含 maritime_agent
+    # 反序（后插的 headline-2 在前）且只含 situation_agent
     assert [b["output_summary"] for b in broadcasts] == ["headline-2", "headline-1"]
     assert all(set(b) == {"interface", "ts", "ok", "duration_ms", "output_summary"}
                for b in broadcasts)
@@ -170,6 +170,6 @@ async def test_arecent_summaries_filters_order_limit():
 
     # limit 截断
     limited = await trace_repository.arecent_summaries(
-        ["research"], ["maritime_agent"], 1
+        ["research"], ["situation_agent"], 1
     )
     assert len(limited) == 1 and limited[0]["output_summary"] == "headline-2"

@@ -8,6 +8,7 @@
 - save_card：推卡落库（upsert——槽位循环复用，新态势顶替旧行）
 - get_card_by_uuid：按态势 id 取全量卡片
 - get_latest_card：取最近一张态势卡（coa-request 关联 situationId 用）
+- arecent_target_history：最近 N 张卡 → 每目标意图+威胁研判历史（insight W2/W3）
 - get_coa_record：按态势 id 取整行方案相关字段（含 structured / override）
 - update_coa：处置指令回填（targets-only 结构化载荷，同 situation_id 后写赢；
   coa_md 列已停用——md 方案文本废除，列保留免迁移不读写）
@@ -148,6 +149,62 @@ async def get_latest_card() -> dict | None:
             .limit(1)
         )
     return dict(row.card_json) if row else None
+
+
+async def arecent_target_history(limit: int = 20) -> dict[str, list[dict]]:
+    """最近 N 张态势卡 → 每目标研判历史（insight W2「历史意图」/ W3「历史威胁」数据源）。
+
+    created_at 倒序取 N 行（只选 generated_at/card_json 两列减负载），抽取
+    card_json.targets 的 intentLabel/intentConfidence 与威胁三键
+    （threatIndex/threatLevel/threatLevelLabel——装配链每轮必写，算子失败轮
+    取降级默认 0/low/低）按目标聚合，**最新在前**（与 operator_log/spans
+    流水序一致）。ts 取 generated_at（卡片 createTime=研判轮时刻，语义正确于
+    落库时间）。行级防御不抛：card_json 畸形 / targets 非列表 / uuid 非空
+    字符串均跳过该行；各键缺席透传 None（前端 '--' 兜底）。
+    """
+    async with async_session_factory() as s:
+        rows = (
+            (
+                await s.execute(
+                    select(
+                        SituationCardRecord.generated_at,
+                        SituationCardRecord.card_json,
+                    )
+                    .where(
+                        SituationCardRecord.enterprise_id
+                        == settings.tracks_system_tenant_id
+                    )
+                    .order_by(SituationCardRecord.created_at.desc())
+                    .limit(limit)
+                )
+            )
+            .all()
+        )
+    history: dict[str, list[dict]] = {}
+    for generated_at, card in rows:  # 倒序遍历：最新在前
+        if not isinstance(card, dict):
+            continue
+        targets = card.get("targets")
+        if not isinstance(targets, list):
+            continue
+        ts = (generated_at if generated_at else now_bj_naive()).isoformat()
+        for t in targets:
+            if not isinstance(t, dict):
+                continue
+            tid = t.get("uuid")
+            if not isinstance(tid, str) or not tid:
+                continue
+            history.setdefault(tid, []).append(
+                {
+                    "ts": ts,
+                    "intentLabel": t.get("intentLabel"),
+                    "intentConfidence": t.get("intentConfidence"),
+                    "threatIndex": t.get("threatIndex"),
+                    "threatLevel": t.get("threatLevel"),
+                    "threatLevelLabel": t.get("threatLevelLabel"),
+                }
+            )
+    return history
 
 
 async def get_coa_record(situation_id: str) -> dict | None:

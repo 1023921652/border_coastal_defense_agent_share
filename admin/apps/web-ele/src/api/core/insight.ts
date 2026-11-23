@@ -179,15 +179,6 @@ export namespace InsightApi {
     trace_id?: string;
   }
 
-  /** 研判播报流行（maritime_agent span 摘要；output_summary=headline） */
-  export interface BroadcastItem {
-    duration_ms?: null | number;
-    interface?: string;
-    ok?: boolean;
-    output_summary?: null | string;
-    ts?: string;
-  }
-
   /** 按需任务行（coa_agent/report_agent 散 span 摘要） */
   export interface DemandTask {
     duration_ms?: null | number;
@@ -199,20 +190,35 @@ export namespace InsightApi {
 
   /** W1 主控调度摘要节（GET /overview supervisor 节） */
   export interface SupervisorDigest {
-    broadcasts?: BroadcastItem[];
     demand_tasks?: DemandTask[];
+  }
+
+  /** 目标研判历史行（situation_cards 历轮卡 targets 抽取；最新在前；意图+威胁双语义） */
+  export interface TargetHistoryItem {
+    intentConfidence?: null | number;
+    intentLabel?: null | string;
+    /** 研判轮时刻（卡片 createTime，北京 ISO） */
+    ts?: null | string;
+    /** 威胁指数 0-1（算子失败轮卡片取降级默认 0） */
+    threatIndex?: null | number;
+    /** 威胁定级枚举 low/moderate/high/severe */
+    threatLevel?: null | string;
+    /** 威胁定级中文（低/一般/重要/严重） */
+    threatLevelLabel?: null | string;
   }
 
   /** GET /overview 聚合响应（admin 大屏唯一数据入口） */
   export interface InsightOverviewResp {
     /** 最新态势卡（综合态势数据源；null=尚未推送） */
     card: null | SimulationApi.SituationCard;
+    /** W2 历史意图 / W3 历史威胁（键=目标 uuid；每目标最近 ~20 轮；缺席即空态） */
+    target_history?: Record<string, TargetHistoryItem[]>;
     operator_log?: OperatorLog;
     /** 最新一轮研判全景（W2/W3/矩阵/W1 数据源；null=等待研判数据） */
     pipeline?: null | PipelineRound;
     /** 剧本心跳 */
     running?: boolean;
-    /** W1 主控调度摘要（播报流 + 按需任务） */
+    /** W1 主控调度摘要（按需任务） */
     supervisor?: SupervisorDigest;
     /** 聚合时刻（北京 ISO） */
     ts?: string;

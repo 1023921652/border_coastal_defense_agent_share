@@ -1,30 +1,39 @@
 <script lang="ts" setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
-import { THREAT_LEVELS } from '../constants/insight';
+import {
+  IFF_COLORS,
+  IFF_LABELS,
+  THREAT_LEVELS,
+  typeLabelOf,
+} from '../constants/insight';
 import HudShellPanel from './HudShellPanel.vue';
 
 /**
- * V3 W3 威胁评估分析（数据源=威胁评估算子 evaluate_threat span 输出）：
- * 定级大字（threatIndex×100 橙发光）+ 威胁指数环（conic 62px）+ 因子
- * 雷达（criteria 四边形 canvas，原型参数复刻）+ 特征卡片网格（特征摘要
- * 取意图算子输出——特征提取属意图算子，威胁算子契约无此键）+ 评分口径
- * （真实 AHP 权重可审计）；头部显示研判轮次时刻。
+ * V3 W3 威胁评估（数据源=威胁评估算子 evaluate_threat span 输出 + 历轮态势卡）：
+ * 焦点目标身份行（敌我色点 + uuid + 类型，与 W2 同款）+ 定级大字
+ * （threatIndex×100 橙发光）+ 威胁指数环（conic 62px）+ 因子雷达（criteria
+ * 四边形 canvas，原型参数复刻）+ 历史威胁时间线（situation_cards 历轮卡
+ * 抽取，最新在前，定级跃变行高亮；默认折叠收起，summary 展示条数）。
+ * 头部显示研判轮次时刻。
  */
 defineOptions({ name: 'ThreatWindow' });
 
 const props = defineProps<{
-  /** 特征摘要（焦点目标的意图算子输出——「威胁评估输入特征」面板语义） */
-  features: InsightApi_FeaturesSummary | null;
+  /** 历史威胁（键=目标 uuid；overview target_history 节） */
+  historyMap?: Record<string, InsightApi_TargetHistoryItem[]>;
   /** 是否已有研判轮（pipeline 节非空） */
   hasRound?: boolean;
   /** 威胁评估算子输出（焦点目标；null=该目标本轮无威胁算子输出） */
   result: InsightApi_ThreatSpanOut | null;
   /** 研判轮完成时刻（北京 ISO；算子轮标识） */
   roundTs?: null | string;
+  /** 焦点目标（身份行：uuid/类型/敌我；null=窗口无目标） */
+  target?: InsightApi_WindowTarget | null;
 }>();
 type InsightApi_ThreatSpanOut = import('#/api').InsightApi.ThreatSpanOut;
-type InsightApi_FeaturesSummary = import('#/api').InsightApi.FeaturesSummary;
+type InsightApi_WindowTarget = import('#/api').InsightApi.WindowTarget;
+type InsightApi_TargetHistoryItem = import('#/api').InsightApi.TargetHistoryItem;
 
 const threat = computed(() => props.result?.threat ?? null);
 const roundTime = computed(() => (props.roundTs ?? '').slice(11, 19) || '');
@@ -171,156 +180,112 @@ onBeforeUnmount(() => {
   radarRO = null;
 });
 
-/** 米 → km 展示（V1.0 契约距离单位 m；大屏习惯 km 读数） */
-function fmtKm(m: number | undefined | null): string {
-  return typeof m === 'number' && Number.isFinite(m)
-    ? `${(m / 1000).toFixed(1)} km`
-    : '--';
+/** 焦点目标威胁历史（最新在前；与明细空态正交——历史独立于本轮算子输出） */
+const history = computed(
+  () => props.historyMap?.[props.target?.uuid ?? ''] ?? [],
+);
+
+/** 与更早一轮相比定级跃变（列表最新在前——行 i 与行 i+1 比较；null 行不判） */
+function isChange(i: number): boolean {
+  if (i >= history.value.length - 1) return false;
+  const cur = history.value[i]?.threatLevel;
+  const prev = history.value[i + 1]?.threatLevel;
+  return cur !== prev && cur != null && prev != null;
 }
 
-/** 特征摘要卡片（缺省 '--'；主责要地接近中绿显） */
-const featureRows = computed(() => {
-  const f = props.features ?? {};
-  const pa = f.primaryAsset ?? {};
-  const rows: Array<{ accent?: 'green'; label: string; text: string }> = [
-    {
-      label: '主责要地',
-      text: pa.name
-        ? (pa.closing
-          ? `${pa.name} · 接近中`
-          : pa.name)
-        : '--',
-      accent: pa.closing ? 'green' : undefined,
-    },
-    { label: '要地距离', text: fmtKm(pa.range) },
-    { label: 'CPA', text: fmtKm(pa.cpa) },
-    {
-      label: 'TCPA',
-      text:
-        typeof pa.tcpa === 'number' && Number.isFinite(pa.tcpa)
-          ? (pa.tcpa > 0
-            ? `${Math.round(pa.tcpa)} s`
-            : '已过最近点')
-          : '--',
-    },
-    {
-      label: '速度',
-      text:
-        typeof f.speed === 'number' && Number.isFinite(f.speed)
-          ? `${f.speed.toFixed(1)} m/s`
-          : '--',
-    },
-    {
-      label: '航向',
-      text:
-        typeof f.headingDeg === 'number' && Number.isFinite(f.headingDeg)
-          ? `${Math.round(f.headingDeg)}°`
-          : '--',
-    },
-    { label: '边境均距', text: fmtKm(f.borderDistMean) },
-    {
-      label: '边境平行',
-      text:
-        typeof f.borderParallel === 'boolean'
-          ? (f.borderParallel
-            ? '是'
-            : '否')
-          : '--',
-    },
-    { label: '域', text: f.domain || '--' },
-    { label: '所在区', text: f.zone || '--' },
-  ];
-  if (f.maneuverLabel) {
-    rows.push({ label: '机动', text: f.maneuverLabel });
-  }
-  return rows;
-});
+/** 历史行定级色（枚举缺失灰点兜底） */
+function levelColorOf(h: InsightApi_TargetHistoryItem): string {
+  return THREAT_LEVELS[h.threatLevel ?? '']?.color ?? '#7C93B0';
+}
 
-/** 评分口径（可审计）：真实 AHP 权重 + 因子实时分 + 四级阈值 + CR */
-const formulaText = computed(() => {
-  if (!threat.value) return '';
-  const crit = radarEntries.value
-    .map((e) => `${e.label} ${e.value.toFixed(2)}`)
-    .join('  ');
-  const lines = [
-    '评分口径（AHP 层次分析法 · 模糊综合评判）',
-    '威胁得分 = Σ(因子实时分 × AHP 权重)，百分制显示',
-    'AHP 权重  目标能力 0.16  意图威胁 0.47  时空紧迫 0.28  要地价值 0.10',
-    `因子实时分  ${crit || '--'}`,
-    `综合得分 ${indexScore.value} / 100`,
-    '定级阈值  ≥0.75 严重 · ≥0.55 重要 · ≥0.32 一般 · <0.32 低',
-    '一致性比率 CR = 0.012 < 0.10（判断矩阵通过一致性检验）',
-    '口径核对 ✓（威胁评估算子 · evaluate_threat 响应原值）',
-  ];
-  return lines.join('\n');
-});
+/** 历史行指数：对齐主区百分制口径；缺席 '--' */
+function fmtIdx(v: null | number | undefined): string {
+  return typeof v === 'number' && Number.isFinite(v)
+    ? String(Math.round(Math.min(1, Math.max(0, v)) * 100))
+    : '--';
+}
 </script>
 
 <template>
-  <HudShellPanel agent="威胁评估算子" id="W3" title="威胁评估分析">
+  <HudShellPanel id="W3" title="威胁评估">
     <template v-if="roundTime" #header-extra>
       <span class="round-ts num" title="研判轮完成时刻">研判 {{ roundTime }}</span>
     </template>
     <!-- 结果 -->
     <div class="pane">
       <div v-if="!hasRound" class="state-note">等待研判数据</div>
-      <div v-else-if="!threat" class="state-note">
-        该目标暂无威胁研判明细（新目标待下轮研判）
-      </div>
+
       <template v-else>
-        <!-- 定级块：大字 + 定级/得分 + 指数环 -->
-        <section class="grade">
-          <div class="grade__num num">{{ indexScore }}</div>
-          <div class="grade__side">
-            <span class="grade__lv" :style="{ color: levelMeta.color }">
-              威胁定级 · {{ threat.levelLabel ?? levelMeta.label }}
-            </span>
-            <span class="grade__score num">
-              综合得分 {{ indexScore }} / 100
-            </span>
-            <span v-if="threat.primaryAsset" class="grade__asset">
-              首要受威胁要地 · {{ threat.primaryAsset }}
-            </span>
-          </div>
-          <div class="ring" :style="ringStyle">
-            <span class="ring__in">
-              <b class="num">{{ indexScore }}%</b>
-              <i>威胁指数</i>
-            </span>
-          </div>
-        </section>
+        <!-- 焦点目标身份行（与 W2 同款：敌我色点 + mono uuid + 类型 + 敌我） -->
+        <div v-if="target" class="ident" :title="target.uuid">
+          <i
+            class="ident__dot"
+            :style="{
+              background: IFF_COLORS[target.iff ?? ''] ?? IFF_COLORS.unknown,
+            }"
+          ></i>
+          <span class="ident__uuid num">{{ target.uuid }}</span>
+          <span class="ident__type">{{ typeLabelOf(target) }}</span>
+          <span class="ident__iff">
+            {{ IFF_LABELS[target.iff ?? ''] ?? '未知' }}
+          </span>
+        </div>
 
-        <!-- 因子雷达 -->
-        <section class="sec">
-          <h4 class="sec__title">威胁因子雷达</h4>
-          <div ref="radarBoxRef" class="radar-box">
-            <canvas ref="radarRef"></canvas>
-            <p v-if="!hasRadarData" class="radar-empty">无因子数据</p>
-          </div>
-        </section>
+        <div v-if="!threat" class="state-note--inline">
+          该目标暂无威胁研判明细（新目标待下轮研判）
+        </div>
 
-        <!-- 特征摘要卡片 -->
-        <section class="sec">
-          <h4 class="sec__title">特征摘要</h4>
-          <div class="feat-grid">
-            <div v-for="row in featureRows" :key="row.label" class="feat">
-              <span class="feat__k">{{ row.label }}</span>
-              <span
-                class="feat__v"
-                :class="{ 'is-green': row.accent === 'green' }"
-                :title="row.text"
-              >
-                {{ row.text }}
+        <template v-else>
+          <!-- 定级块：大字 + 定级/得分 + 指数环 -->
+          <section class="grade">
+            <div class="grade__side">
+              <span class="grade__lv" :style="{ color: levelMeta.color }">
+                威胁定级 · {{ threat.levelLabel ?? levelMeta.label }}
+              </span>
+              <span class="grade__score num">
+                综合得分 {{ indexScore }} / 100
+              </span>
+              <span v-if="threat.primaryAsset" class="grade__asset">
+                首要受威胁要地 · {{ threat.primaryAsset }}
               </span>
             </div>
-          </div>
-        </section>
+            <div class="ring" :style="ringStyle">
+              <span class="ring__in">
+                <b class="num">{{ indexScore }}%</b>
+                <i>威胁指数</i>
+              </span>
+            </div>
+          </section>
 
-        <!-- 评分口径（可审计） -->
-        <details class="sec formula">
-          <summary class="formula__btn">▸ 评分口径（可审计）</summary>
-          <pre class="formula__body">{{ formulaText }}</pre>
+          <!-- 因子雷达 -->
+          <section class="sec">
+            <h4 class="sec__title">威胁因子雷达</h4>
+            <div ref="radarBoxRef" class="radar-box">
+              <canvas ref="radarRef"></canvas>
+              <p v-if="!hasRadarData" class="radar-empty">无因子数据</p>
+            </div>
+          </section>
+        </template>
+
+        <!-- 历史威胁（历轮态势卡抽取，最新在前；默认折叠，定级跃变行高亮） -->
+        <details v-if="history.length > 0" class="hist-box">
+          <summary>历史威胁（{{ history.length }} 条）</summary>
+          <div
+            v-for="(h, i) in history"
+            :key="i"
+            class="hist"
+            :class="{ 'is-change': isChange(i) }"
+            :title="isChange(i) ? '威胁定级跃变' : ''"
+          >
+            <span class="hist__ts num">{{ (h.ts ?? '').slice(11, 19) || '--:--:--' }}</span>
+            <i class="hist__dot" :style="{ background: levelColorOf(h) }"></i>
+            <span class="hist__label">
+              {{ h.threatLevelLabel ?? THREAT_LEVELS[h.threatLevel ?? '']?.label ?? '--' }}
+            </span>
+            <span class="hist__idx num">{{ fmtIdx(h.threatIndex) }}</span>
+          </div>
         </details>
+        <p v-else class="mini-empty">暂无历史威胁记录</p>
       </template>
     </div>
   </HudShellPanel>
@@ -341,14 +306,55 @@ const formulaText = computed(() => {
   color: var(--txt-faint);
 }
 
-.state-note--degraded {
-  color: var(--purple);
+/* 明细空态内联变体：身份行与历史区仍需渲染（非整高居中） */
+.state-note--inline {
+  padding: 10px 0;
+  font-size: 11px;
+  letter-spacing: 2px;
+  color: var(--txt-faint);
+  text-align: center;
 }
 
 .round-ts {
   flex-shrink: 0;
   font-size: 10px;
   color: var(--txt-faint);
+}
+
+/* 焦点目标身份行：敌我色点 + mono uuid + 类型 + 敌我（与 W2 同款） */
+.ident {
+  display: flex;
+  flex-shrink: 0;
+  gap: 8px;
+  align-items: baseline;
+  padding: 2px 0 6px;
+  border-bottom: 1px solid rgba(0, 229, 255, 0.1);
+}
+
+.ident__dot {
+  flex-shrink: 0;
+  width: 8px;
+  height: 8px;
+  align-self: center;
+  border-radius: 50%;
+  box-shadow: 0 0 6px currentColor;
+}
+
+.ident__uuid {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--cyan);
+}
+
+.ident__type {
+  font-size: 11px;
+  color: var(--txt-dim);
+}
+
+.ident__iff {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--txt-dim);
 }
 
 .sec {
@@ -460,57 +466,69 @@ const formulaText = computed(() => {
   pointer-events: none;
 }
 
-/* 特征摘要卡片 */
-.feat-grid {
+/* 历史威胁折叠盒（默认收起；summary 即区块标题，条数随行） */
+.hist-box {
+  margin-top: 8px;
+  font-size: 10.5px;
+}
+
+.hist-box summary {
+  padding: 2px 0;
+  letter-spacing: 1px;
+  color: rgba(0, 229, 255, 0.7);
+  cursor: pointer;
+  user-select: none;
+}
+
+/* 历史威胁时间线：时刻 / 定级色点 / label / 指数 四列；跃变行红色高亮 */
+.hist {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
-  gap: 4px;
-}
-
-.feat {
-  padding: 4px 7px;
+  grid-template-columns: 64px 10px minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: baseline;
+  padding: 2.5px 6px;
+  margin: 1.5px 0;
+  font-size: 11px;
   background: var(--bg3);
-  border-left: 2px solid rgba(0, 229, 255, 0.25);
+  border-left: 2px solid var(--txt-faint);
 }
 
-.feat__k {
-  display: block;
-  margin-bottom: 1px;
-  font-size: 9.5px;
+.hist__ts {
   color: var(--txt-faint);
 }
 
-.feat__v {
-  display: block;
+.hist__dot {
+  width: 8px;
+  height: 8px;
+  align-self: center;
+  border-radius: 50%;
+  box-shadow: 0 0 6px currentColor;
+}
+
+.hist__label {
   overflow: hidden;
-  font-size: 11px;
   color: var(--txt-dim);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.feat__v.is-green {
-  color: var(--green);
+.hist__idx {
+  color: var(--txt-faint);
 }
 
-/* 口径公式 */
-.formula__btn {
-  font-size: 10px;
-  color: var(--cyan);
-  cursor: pointer;
-  user-select: none;
+.hist.is-change {
+  border-left-color: var(--red);
+  background: linear-gradient(90deg, rgba(255, 71, 87, 0.12), var(--bg3));
 }
 
-.formula__body {
-  margin: 4px 0 0;
-  padding: 6px 8px;
-  font-family: var(--mono);
-  font-size: 9.5px;
-  line-height: 1.8;
-  color: #9fd8e8;
-  white-space: pre-wrap;
-  word-break: break-all;
-  background: rgba(7, 11, 20, 0.6);
-  border: 1px solid var(--cyan-faint);
+.hist.is-change .hist__label {
+  font-weight: 700;
+  color: var(--red);
+}
+
+.mini-empty {
+  padding: 8px 0;
+  font-size: 11px;
+  color: var(--txt-faint);
 }
 </style>

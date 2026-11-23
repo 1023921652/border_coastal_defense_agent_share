@@ -22,10 +22,14 @@ import JsonTreeView from './JsonTreeView.vue';
  *
  * 数据三端点轻量轮询（5s）：traces 列表 + 选中链路 spans（span 数变化才
  * 重拉）；span 详情按需单查（payload_json 含 request/response/attributes
- * 原文）。左列为**研判管线树**（航迹窗口 → 意图研判 → 威胁评估 → 态势
- * 分析 → 处置方案，按 span.interface 映射；未匹配的轮次/拉取类 span 入
- * 尾部「链路支撑」节点不丢失），节点可展开收起，叶行点击右列看完整
- * request/response 全参数。Esc 关闭。
+ * 原文）。左列为**两级嵌套管线树**（镜像 W1 任务层级）：根「主控智能体
+ * 调度」直属 activation/调度叶 + 嵌套海防研判、态势分析两个第二层节点
+ * （缩进表达层级），Ⅳ~Ⅵ 方案/监控/复盘独立链路平铺其后；未匹配的
+ * 轮次/收尾/拉取类 span 入尾部「链路支撑」节点不丢失。节点带状态徽章
+ * （父=全部子孙叶聚合：任一失败=fail、轮完成且无失败=done、有 span 轮
+ * 未完=run、无 span=idle）与区间耗时（并行不重复计费）；叶行甘特条按
+ * trace 时间轴绝对定位（并行算子左对齐同起点）。两级节点均可折叠，叶行
+ * 点击右列看完整 request/response 全参数。Esc 关闭。
  */
 defineOptions({ name: 'TraceOverlay' });
 
@@ -146,34 +150,81 @@ const filteredSpans = computed(() => {
   return spans.value;
 });
 
-/** 管线节点（六阶段叙事，阶段名即智能体角色名；顺序即叙事顺序；
- *  Ⅴ 任务监控智能体暂无数据源恒空置灰，未来接入执行链路打点后自动
- *  点亮——节点恒渲染保结构稳定） */
+/** 轮完成判定：trace 含收尾 span 即完（supervisor_activation 是 activator
+ *  在整轮外围打的、finally 最晚落库；旧轮数据回退 maritime_round 存在性）。
+ *  判定基于全量 spans——不受过滤器影响，父节点不会因过滤提前「完成」 */
+const roundDone = computed(() =>
+  spans.value.some(
+    (s) => s.interface === 'supervisor_activation' || s.interface === 'maritime_round',
+  ),
+);
+
+/** 区间耗时（并行不重复计费）：max(完成时刻) - min(开始时刻=ts-duration)；
+ *  ts/duration 非法跳过该项，全无效返 null */
+function wallMs(list: InsightApi.TraceSpan[]): null | number {
+  let minStart = Number.POSITIVE_INFINITY;
+  let maxEnd = Number.NEGATIVE_INFINITY;
+  for (const s of list) {
+    const end = Date.parse(s.ts ?? '');
+    if (!Number.isFinite(end)) continue;
+    const dur =
+      typeof s.duration_ms === 'number' && Number.isFinite(s.duration_ms)
+        ? Math.max(0, s.duration_ms)
+        : 0;
+    const start = end - dur;
+    if (start < minStart) minStart = start;
+    if (end > maxEnd) maxEnd = end;
+  }
+  return minStart === Number.POSITIVE_INFINITY || maxEnd < minStart
+    ? null
+    : maxEnd - minStart;
+}
+
+type NodeBadge = 'done' | 'fail' | 'idle' | 'run';
+
+const NODE_BADGE_TEXT: Record<NodeBadge, string> = {
+  done: '完成',
+  run: '执行中',
+  fail: '失败',
+  idle: '空闲',
+};
+
+/** 节点状态（父=全部子孙叶聚合铁律）：无 span=idle；任一失败=fail；
+ *  轮完成且无失败=done；有 span 轮未完=run */
+function nodeBadge(list: InsightApi.TraceSpan[]): NodeBadge {
+  if (list.length === 0) return 'idle';
+  if (list.some((s) => !s.ok)) return 'fail';
+  return roundDone.value ? 'done' : 'run';
+}
+
+/** 管线树结构（两级嵌套，镜像 W1 三层任务层级）：根「主控智能体调度」
+ *  直属 activation/dispatch 叶 + 嵌套海防研判、态势分析两个第二层节点；
+ *  Ⅳ~Ⅵ 方案/监控/复盘独立链路平铺。Ⅴ 任务监控智能体暂无数据源恒
+ *  idle 置灰，未来接入执行链路打点后自动点亮——节点恒渲染保结构稳定；
+ *  轮次根/研判收尾/想定拉取/激活叙事类 span 归尾部「链路支撑」other
+ *  桶不丢失 */
 const PIPELINE_NODES = [
   {
-    key: 'perceive',
-    label: 'Ⅰ 主控智能体',
-    interfaces: ['supervisor_dispatch', 'tracks_window'],
-  },
-  {
-    key: 'assess',
-    label: 'Ⅱ 海防研判智能体',
-    interfaces: ['assess_intent', 'evaluate_threat'],
-  },
-  {
-    key: 'synthesis',
-    label: 'Ⅲ 态势分析智能体',
-    interfaces: [
-      'assess_situation',
-      'maritime_analyze',
-      'maritime_agent',
-      'c2_push_situation',
+    key: 'supervisor',
+    label: '主控智能体调度',
+    leaves: ['supervisor_activation', 'supervisor_dispatch'],
+    children: [
+      {
+        key: 'maritime',
+        label: '海防研判智能体',
+        leaves: ['tracks_window', 'assess_intent', 'evaluate_threat'],
+      },
+      {
+        key: 'situation',
+        label: '态势分析智能体',
+        leaves: ['assess_situation', 'situation_agent', 'c2_push_situation'],
+      },
     ],
   },
   {
     key: 'plan',
     label: 'Ⅳ 方案生成智能体',
-    interfaces: [
+    leaves: [
       'generate_defense_plan',
       'coa_round',
       'c2_push_coa',
@@ -181,63 +232,124 @@ const PIPELINE_NODES = [
       'c2_get_knowledge',
     ],
   },
-  { key: 'monitor', label: 'Ⅴ 任务监控智能体', interfaces: [] },
+  { key: 'monitor', label: 'Ⅴ 任务监控智能体', leaves: [] },
   {
     key: 'review',
     label: 'Ⅵ 任务复盘智能体',
-    interfaces: ['report_round', 'c2_get_target_history', 'c2_push_report'],
+    leaves: ['report_round', 'c2_get_target_history', 'c2_push_report'],
   },
 ] as const;
 
+interface NodeSpec {
+  children?: readonly {
+    key: string;
+    label: string;
+    leaves: readonly string[];
+  }[];
+  key: string;
+  label: string;
+  leaves: readonly string[];
+}
+
 interface TreeNode {
+  badge: NodeBadge;
+  children: TreeNode[];
   failCount: number;
   key: string;
   label: string;
+  /** 直属叶行（已按 leaves 声明序排序）；第二层节点无 children */
   spans: InsightApi.TraceSpan[];
-  totalMs: number;
+  /** 全部子孙叶数（第一层聚合口径） */
+  spanCount: number;
+  wallMs: null | number;
 }
 
-/** 管线树：6 阶段节点恒渲染（空态置灰保结构稳定）+ 尾部「链路支撑」收未匹配 span */
+/** 管线树：第一层节点（直属叶行 + 第二层节点）+ 平铺节点 + 尾部
+ *  「链路支撑」桶。第一层状态/耗时聚合含直属叶+全部子孙叶（父完成=
+ *  全部完成铁律）；节点 meta = span 数 · 区间耗时（并行不重复计费） */
 const tree = computed<TreeNode[]>(() => {
-  const nodeOfInterface = new Map<string, string>();
-  for (const n of PIPELINE_NODES) {
-    for (const i of n.interfaces) nodeOfInterface.set(i, n.key);
+  // 统一断言到 NodeSpec（as const 字面量联合里平铺节点无 children 键）
+  const specs: readonly NodeSpec[] = PIPELINE_NODES;
+  const owner = new Map<string, { childKey?: string; nodeKey: string }>();
+  for (const n of specs) {
+    for (const i of n.leaves) owner.set(i, { nodeKey: n.key });
+    for (const c of n.children ?? []) {
+      for (const i of c.leaves) owner.set(i, { childKey: c.key, nodeKey: n.key });
+    }
   }
-  const buckets = new Map<string, InsightApi.TraceSpan[]>(
-    PIPELINE_NODES.map((n) => [n.key, [] as InsightApi.TraceSpan[]]),
+  const own = new Map<string, InsightApi.TraceSpan[]>(
+    specs.map((n) => [n.key, [] as InsightApi.TraceSpan[]]),
+  );
+  const kids = new Map<string, InsightApi.TraceSpan[]>(
+    specs.flatMap((n) =>
+      (n.children ?? []).map((c) => [
+        `${n.key}.${c.key}`,
+        [] as InsightApi.TraceSpan[],
+      ]),
+    ),
   );
   const other: InsightApi.TraceSpan[] = [];
   for (const s of filteredSpans.value) {
-    const key = nodeOfInterface.get(s.interface ?? '');
-    if (key) buckets.get(key)?.push(s);
-    else other.push(s);
+    const o = owner.get(s.interface ?? '');
+    if (!o) other.push(s);
+    else if (o.childKey) kids.get(`${o.nodeKey}.${o.childKey}`)?.push(s);
+    else own.get(o.nodeKey)?.push(s);
   }
-  // 节点内排序：目标 id 升序（链路级置底）+ span id 升序（执行序）
-  const byTargetThenId = (
-    a: InsightApi.TraceSpan,
-    b: InsightApi.TraceSpan,
-  ) => {
-    const ta = a.target_id ?? '\uffff';
-    const tb = b.target_id ?? '\uffff';
-    if (ta !== tb) return ta < tb ? -1 : 1;
-    return a.id - b.id;
+  // 叶行排序：子任务序（leaves 声明序，如 意图×N → 威胁×N）→ 目标 id
+  // 升序（链路级置底）→ span id 升序（执行序）
+  const makeSorter = (ifaceOrder: readonly string[]) => {
+    const orderOf = (iface?: string) => {
+      const i = ifaceOrder.indexOf(iface ?? '');
+      return i === -1 ? Number.MAX_SAFE_INTEGER : i;
+    };
+    return (a: InsightApi.TraceSpan, b: InsightApi.TraceSpan) => {
+      const oa = orderOf(a.interface);
+      const ob = orderOf(b.interface);
+      if (oa !== ob) return oa - ob;
+      const ta = a.target_id ?? '\uffff';
+      const tb = b.target_id ?? '\uffff';
+      if (ta !== tb) return ta < tb ? -1 : 1;
+      return a.id - b.id;
+    };
   };
   const build = (
     key: string,
     label: string,
     list: InsightApi.TraceSpan[],
-  ): TreeNode => ({
-    key,
-    label,
-    spans: [...list].sort(byTargetThenId),
-    failCount: list.filter((s) => !s.ok).length,
-    totalMs: list.reduce((acc, s) => acc + (s.duration_ms ?? 0), 0),
-  });
-  const nodes = PIPELINE_NODES.map((n) =>
-    build(n.key, n.label, buckets.get(n.key) ?? []),
+    ifaceOrder: readonly string[],
+    childNodes: TreeNode[] = [],
+  ): TreeNode => {
+    // 聚合口径：直属叶 + 全部子孙叶（父状态/耗时铁律）
+    const all = [...list, ...childNodes.flatMap((c) => c.spans)];
+    return {
+      badge: nodeBadge(all),
+      children: childNodes,
+      failCount: all.filter((s) => !s.ok).length,
+      key,
+      label,
+      spans: [...list].sort(makeSorter(ifaceOrder)),
+      spanCount: all.length,
+      wallMs: wallMs(all),
+    };
+  };
+  const nodes = specs.map((n) =>
+    build(
+      n.key,
+      n.label,
+      own.get(n.key) ?? [],
+      n.leaves,
+      (n.children ?? []).map((c) =>
+        build(
+          `${n.key}.${c.key}`,
+          c.label,
+          kids.get(`${n.key}.${c.key}`) ?? [],
+          c.leaves,
+        ),
+      ),
+    ),
   );
-  // 链路支撑（轮次根 span / 想定知识库拉取 / 简报推送等）仅在有数据时追加
-  if (other.length > 0) nodes.push(build('other', '链路支撑', other));
+  // 链路支撑（轮次根 span / 研判收尾 / 想定知识库拉取等）仅在有数据时追加
+  if (other.length > 0) nodes.push(build('other', '链路支撑', other, []));
   return nodes;
 });
 
@@ -253,11 +365,6 @@ function toggleNode(key: string): void {
 function isCollapsed(key: string): boolean {
   return collapsedKeys.value.includes(key);
 }
-
-/** trace 内 duration 总和（时间轴色条比例基准） */
-const totalDurMs = computed(() =>
-  spans.value.reduce((acc, s) => acc + (s.duration_ms ?? 0), 0),
-);
 
 const selectedTrace = computed(
   () => traces.value.find((t) => t.trace_id === selectedTraceId.value) ?? null,
@@ -278,14 +385,11 @@ function agentColor(agent?: string): string {
   return TRACE_AGENT_COLORS[agent ?? ''] ?? 'rgba(122, 147, 176, 0.9)';
 }
 
-function spanName(s: InsightApi.TraceSpan): string {
-  return s.name || OPERATOR_LABELS[s.interface ?? ''] || s.interface || '--';
-}
-
-/** 叶行名：目标前缀（意图/威胁节点每目标一行时「T-17 · 算子名」一目了然） */
+/** 叶行名：OPERATOR_LABELS 用户措辞优先（「意图研判」而非算子内部名），
+ *  逐目标行「{tid}意图研判」格式（贴 W1 任务树子任务措辞） */
 function rowName(s: InsightApi.TraceSpan): string {
-  const base = spanName(s);
-  return s.target_id ? `${s.target_id} · ${base}` : base;
+  const label = OPERATOR_LABELS[s.interface ?? ''] ?? s.name ?? s.interface ?? '--';
+  return s.target_id ? `${s.target_id}${label}` : label;
 }
 
 function fmtDur(ms?: null | number): string {
@@ -300,10 +404,41 @@ function fmtTime(ts?: string): string {
   return (ts ?? '').slice(11, 19) || '--:--:--';
 }
 
-function barWidth(ms?: null | number): string {
-  const total = totalDurMs.value;
-  if (total <= 0 || typeof ms !== 'number' || ms <= 0) return '0%';
-  return `${Math.min(100, (ms / total) * 100).toFixed(1)}%`;
+/** trace 甘特时间轴：[t0,t1] = [min(ts-duration), max(ts)]（叶行 bar 绝对
+ *  定位基准——并行算子左对齐同起点一目了然）；无有效 ts 返 null */
+const traceAxis = computed<{ t0: number; t1: number } | null>(() => {
+  let t0 = Number.POSITIVE_INFINITY;
+  let t1 = Number.NEGATIVE_INFINITY;
+  for (const s of spans.value) {
+    const end = Date.parse(s.ts ?? '');
+    if (!Number.isFinite(end)) continue;
+    const dur =
+      typeof s.duration_ms === 'number' && Number.isFinite(s.duration_ms)
+        ? Math.max(0, s.duration_ms)
+        : 0;
+    const start = end - dur;
+    if (start < t0) t0 = start;
+    if (end > t1) t1 = end;
+  }
+  return t0 === Number.POSITIVE_INFINITY || t1 <= t0 ? null : { t0, t1 };
+});
+
+/** 叶行甘特条：left/width 按时间轴绝对定位（最小宽 0.8% 保毫秒 span
+ *  可见）；ts/duration 非法整条隐藏（width 0） */
+function barPos(s: InsightApi.TraceSpan): { left: string; width: string } {
+  const ax = traceAxis.value;
+  const end = Date.parse(s.ts ?? '');
+  const dur =
+    typeof s.duration_ms === 'number' && Number.isFinite(s.duration_ms)
+      ? Math.max(0, s.duration_ms)
+      : null;
+  if (!ax || !Number.isFinite(end) || dur === null) {
+    return { left: '0%', width: '0%' };
+  }
+  const span = ax.t1 - ax.t0;
+  const left = Math.min(100, Math.max(0, ((end - dur - ax.t0) / span) * 100));
+  const width = Math.min(100 - left, Math.max((dur / span) * 100, 0.8));
+  return { left: `${left.toFixed(1)}%`, width: `${width.toFixed(1)}%` };
 }
 </script>
 
@@ -312,7 +447,7 @@ function barWidth(ms?: null | number): string {
     <header class="tr-head">
       <div class="tr-head__title">
         <b>L1 TRACE</b>
-        <span>全链路透视 · 主控智能体 → 海防研判智能体 → 态势分析智能体 → 方案生成智能体 → 任务监控智能体 → 任务复盘智能体</span>
+        <span>全链路透视 · 主控智能体调度 → 海防研判智能体 → 态势分析智能体 → 方案生成智能体 → 任务监控智能体 → 任务复盘智能体</span>
       </div>
 
       <select
@@ -370,7 +505,7 @@ function barWidth(ms?: null | number): string {
               v-for="node in tree"
               :key="node.key"
               class="tr-node"
-              :class="{ 'is-empty': node.spans.length === 0 }"
+              :class="{ 'is-empty': node.badge === 'idle' }"
             >
               <button
                 class="tr-node__head"
@@ -383,11 +518,14 @@ function barWidth(ms?: null | number): string {
                   :class="{ 'is-closed': isCollapsed(node.key) }"
                 ></i>
                 <span class="tr-node__label">{{ node.label }}</span>
+                <span class="tr-node__bdg" :class="`is-${node.badge}`">
+                  {{ NODE_BADGE_TEXT[node.badge] }}
+                </span>
                 <span v-if="node.failCount > 0" class="tr-node__fail num">
                   {{ node.failCount }} 失败
                 </span>
                 <span class="tr-node__meta num">
-                  {{ node.spans.length }} · {{ fmtDur(node.totalMs) }}
+                  {{ node.spanCount }} · {{ fmtDur(node.wallMs) }}
                 </span>
               </button>
               <div v-show="!isCollapsed(node.key)" class="tr-node__kids">
@@ -419,13 +557,82 @@ function barWidth(ms?: null | number): string {
                   <span class="tr-row__bar">
                     <i
                       :style="{
-                        width: barWidth(s.duration_ms),
+                        left: barPos(s).left,
+                        width: barPos(s).width,
                         background: agentColor(s.agent),
                       }"
                     ></i>
                   </span>
                 </button>
-                <p v-if="node.spans.length === 0" class="tr-node__empty">
+                <section
+                  v-for="c in node.children"
+                  :key="c.key"
+                  class="tr-node tr-node--sub"
+                  :class="{ 'is-empty': c.badge === 'idle' }"
+                >
+                  <button
+                    class="tr-node__head tr-node__head--sub"
+                    type="button"
+                    :title="c.label"
+                    @click="toggleNode(c.key)"
+                  >
+                    <i
+                      class="tr-node__caret"
+                      :class="{ 'is-closed': isCollapsed(c.key) }"
+                    ></i>
+                    <span class="tr-node__label">{{ c.label }}</span>
+                    <span class="tr-node__bdg" :class="`is-${c.badge}`">
+                      {{ NODE_BADGE_TEXT[c.badge] }}
+                    </span>
+                    <span v-if="c.failCount > 0" class="tr-node__fail num">
+                      {{ c.failCount }} 失败
+                    </span>
+                    <span class="tr-node__meta num">
+                      {{ c.spanCount }} · {{ fmtDur(c.wallMs) }}
+                    </span>
+                  </button>
+                  <div v-show="!isCollapsed(c.key)" class="tr-node__kids">
+                    <button
+                      v-for="s in c.spans"
+                      :key="s.id"
+                      class="tr-row"
+                      :class="{
+                        'is-active': s.id === selectedSpanId,
+                        'is-fail': !s.ok,
+                      }"
+                      type="button"
+                      @click="loadDetail(s)"
+                    >
+                      <span
+                        class="tr-row__agent"
+                        :style="{
+                          color: agentColor(s.agent),
+                          borderColor: agentColor(s.agent),
+                        }"
+                      >
+                        {{ AGENT_LABELS[s.agent ?? ''] ?? s.agent }}
+                      </span>
+                      <span class="tr-row__name" :title="s.error ?? s.input_summary ?? ''">
+                        {{ rowName(s) }}
+                      </span>
+                      <span class="tr-row__time num">{{ fmtTime(s.ts) }}</span>
+                      <span class="tr-row__dur num">{{ fmtDur(s.duration_ms) }}</span>
+                      <span class="tr-row__bar">
+                        <i
+                          :style="{
+                            left: barPos(s).left,
+                            width: barPos(s).width,
+                            background: agentColor(s.agent),
+                          }"
+                        ></i>
+                      </span>
+                    </button>
+                    <p v-if="c.spans.length === 0" class="tr-node__empty">
+                      暂无数据
+                    </p>
+                  </div>
+                </section>
+                <p v-if="node.spanCount === 0" class="tr-node__empty">
                   暂无数据
                 </p>
               </div>
@@ -714,11 +921,56 @@ function barWidth(ms?: null | number): string {
   border-radius: 2px;
 }
 
+/* 节点状态徽章（配色同 W1 任务徽章：done 绿 / run 青 / fail 红 / idle 灰） */
+.tr-node__bdg {
+  flex-shrink: 0;
+  padding: 0 5px;
+  font-size: 9px;
+  line-height: 14px;
+  border: 1px solid;
+  border-radius: 2px;
+}
+
+.tr-node__bdg.is-done {
+  color: var(--green);
+  border-color: rgba(46, 204, 113, 0.4);
+}
+
+.tr-node__bdg.is-run {
+  color: var(--cyan);
+  border-color: rgba(0, 229, 255, 0.4);
+}
+
+.tr-node__bdg.is-fail {
+  color: var(--red);
+  border-color: rgba(255, 71, 87, 0.5);
+}
+
+.tr-node__bdg.is-idle {
+  color: var(--txt-faint);
+  border-color: rgba(122, 147, 176, 0.3);
+}
+
 .tr-node__meta {
   flex-shrink: 0;
   margin-left: auto;
   font-size: 9.5px;
   color: var(--txt-dim);
+}
+
+/* 第二层节点（海防研判/态势分析智能体）：轻量化头部，嵌在父 kids 连线内 */
+.tr-node--sub {
+  margin: 2px 0;
+}
+
+.tr-node__head--sub {
+  font-size: 11px;
+  background: rgba(13, 21, 38, 0.45);
+  border-left-color: rgba(0, 229, 255, 0.45);
+}
+
+.tr-node__head--sub .tr-node__label {
+  font-weight: 600;
 }
 
 /* 叶行容器：左引导连线（树形缩进范式） */
@@ -785,16 +1037,22 @@ function barWidth(ms?: null | number): string {
   text-align: right;
 }
 
+/* 甘特条：按 trace 时间轴绝对定位（left=开始时刻偏移，并行算子左对齐
+ * 同起点一目了然；最小宽由 barPos 保 0.8%） */
 .tr-row__bar {
+  position: relative;
   height: 5px;
   background: rgba(122, 147, 176, 0.15);
 }
 
 .tr-row__bar i {
-  display: block;
+  position: absolute;
+  top: 0;
   height: 100%;
   border-radius: 1px;
-  transition: width 0.4s ease;
+  transition:
+    left 0.4s ease,
+    width 0.4s ease;
 }
 
 .tr-list__empty {

@@ -57,15 +57,6 @@ E. 文档检索（"查找预案""搜索法规""技术文档""/rag"）
    → route_to_rag_search(question, doc_filter)
    - 用户 /rag 开头或要求 RAG 检索时也走此路由
 
-G. 天气查询（用户**显式**问天气）
-   → route_to_weather(request, kind)
-   - kind="current"：实时天气（"X 防区当前天气""经度 X 纬度 Y 天气"）
-   - kind="forecast"：范围预报（"未来 24 小时""7 天预报""分钟级降水"）
-   - kind="alerts"：气象灾害预警（"台风""暴雨""大风""雷电"）
-   - kind=None：不确定时让 inner agent 自判
-   注：城市名（"北京天气"）无法直接查，反问用户要防区编码或经纬度
-
-
 I. 海防态势研判与咨询（单工具）
    系统已按 1Hz 航迹**自动**研判推卡（不经你调度），结论以 [海防研判 HH:MM:SS]
    开头的问答记录自动出现在你的对话历史——可直接引用，无需主动轮询。
@@ -95,6 +86,12 @@ J. 处置方案生成（凭目标，交方案生成智能体）
      消耗），结果同时推送指控大屏弹出方案卡
    - 值班员未指明目标且对话历史无近期研判记录 → 反问要目标，不要瞎猜
    - 单目标梯次防御建议另有 op_coa，两者不冲突
+
+K. 海防研判轮（定时节拍专用）
+   run_maritime_round()：执行一轮完整海防研判（意图/威胁算子 + 态势综合 +
+   态势卡推送指控 + 记忆回写）。仅在收到【定时研判节拍】系统消息时调用；
+   工具返回后不输出任何内容、不调用其他工具，直接结束本轮（研判结果已
+   自动推送）。值班员对话中禁止调用本工具；态势咨询走 route_to_maritime_consult。
 
 [兜底对话]（主 agent 自处理，不调工具）
 以下场景直接回答，**不调任何 route_to_* 工具**：
@@ -169,3 +166,41 @@ async def set_agent(mcp_tools: list = None):
         system_prompt=SYSTEM_PROMPT,
     )
     return agent
+
+
+async def build_scheduled_agent():
+    """主控的定时调度形态变体（共用用户实例 checkpointer，thread=supervisor-auto）。
+
+    差异（用户裁定）：
+    ① model=get_llm_no_thinking()——业务链路禁 thinking 惯例，节拍时延敏感
+      （13.7s→1.5s 量级）；
+    ② 工具集仅 MARITIME_ROUND_TOOLS——变体结构性只能调研判轮，其余工具
+      （time/ui_*/route_to_*/op_coa/MCP）零挂载，决策上下文最短、幻觉调用面
+      最小；值班员对话实例（app.state.agent 全工具集）不受影响，前端结构性
+      隔离；
+    ③ 无偏好三件套——系统节拍消息不得污染用户偏好学习；
+    ④ name=supervisor_scheduled。ContextEditingMiddleware 保留——
+      supervisor-auto 长记忆的模型输入裁剪，与存储层滑窗双保险。
+    SYSTEM_PROMPT 与用户实例同款共享（K 段对无该工具的实例无害）。
+    构建失败直接抛（lifespan 捕获后注入 None，激活跳拍）。
+    """
+    # 函数内 import：main.py 顶层依赖面最小（get_llm_no_thinking 仅变体用）
+    from app.agent.llm import get_llm_no_thinking
+    from app.agent.tool import MARITIME_ROUND_TOOLS
+
+    memory = await get_main_checkpointer()
+    return create_agent(
+        model=get_llm_no_thinking(),
+        tools=list(MARITIME_ROUND_TOOLS),
+        state_schema=CustomAgentState,
+        middleware=[
+            ToolErrorMiddleware(),
+            ModelCallLimitMiddleware(),
+            OrphanToolCallSanitizerMiddleware(),
+            ContextEditingMiddleware(),
+            ModelRetryMiddleware(),
+        ],
+        checkpointer=memory,
+        name="supervisor_scheduled",
+        system_prompt=SYSTEM_PROMPT,
+    )

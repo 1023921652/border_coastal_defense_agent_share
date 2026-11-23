@@ -1,4 +1,4 @@
-"""子代理共享：tenant 上下文兜底重建。
+"""子代理共享：tenant 上下文兜底重建 + 记忆维护三件套。
 
 业务背景：
 - 主 agent 在 with_tenant_context 包裹下运行，contextvar 在同 asyncio task 内自动透传
@@ -9,6 +9,12 @@
 - propagate_tenant_context_from_config(config): async ctx mgr
 - 进入时检查 contextvar；若已 set → 沿用（不污染）；若未 set → 从 config 重建
 - 退出时仅在「本层 set」的情况下 reset（用 token 标记）
+
+记忆维护三件套（maritime consult / situation_agent / bridge / activator 多方
+共用，同源防漂移——多条研判记忆 thread 的轮边界与滑窗语义必须一致）：
+- model_node_name(agent)：探测 create_agent 编译图的模型节点名（as_node 用）
+- last_ai_text(final)：末条 AI 消息文本归一化
+- prune_thread_memory(agent, thread_id)：thread 记忆滑窗（按完整轮删）
 
 注意：
 - 仅作兜底；主路径仍是主 agent 入口的 with_tenant_context
@@ -21,6 +27,9 @@ import contextlib
 import logging
 from typing import Any, AsyncIterator
 
+from langchain_core.messages import HumanMessage, RemoveMessage
+
+from app.core.config import settings
 from app.core.context import (
     scopes_ctx_var,
     tenant_id_ctx_var,
@@ -110,3 +119,77 @@ def get_trigger_user_id() -> str | None:
     except (TypeError, ValueError):
         return None
     return str(uid) if uid > 0 else None
+
+
+def model_node_name(agent: Any) -> str:
+    """探测 create_agent 编译图的模型节点名（langchain v1 主线 "model"，
+    旧 prebuilt "agent"，版本漂移不写死——as_node 写错抛 InvalidUpdateError）。
+    探测失败回退 "model"。bridge 回写主控 / 研判记忆注入均复用本函数。"""
+    try:
+        names = set(agent.get_graph(xray=True).nodes.keys())
+    except Exception:
+        return "model"
+    for cand in ("model", "agent"):
+        if cand in names:
+            return cand
+    return "model"
+
+
+def last_ai_text(final: dict) -> str:
+    """末条 AI 消息文本（非 str content——多模态 list 等——归空串）。"""
+    msgs = final.get("messages") or []
+    content = msgs[-1].content if msgs else ""
+    return content if isinstance(content, str) else ""
+
+
+async def prune_thread_memory(agent: Any, thread_id: str,
+                              limit: int | None = None) -> None:
+    """thread 记忆滑窗：消息数超上限时按完整轮删最老消息。
+
+    轮边界 = HumanMessage 起、下一 HumanMessage 前的全部 AI/Tool 消息
+    （研判轮含 respond 工具对 AIMessage(tool_calls)+ToolMessage，必须整轮删
+    防孤儿 tool_call 炸后续模型调用）。上限默认 settings.maritime_agent_memory_max_messages
+    （研判记忆 thread 共用语义：situation-auto / maritime-auto）；limit 显式
+    覆盖（supervisor-auto 等异上限 thread）。失败仅 WARN（记忆多留几条无害）。
+    config 自构：后台 task 无 HTTP 入口，tenant 三元组显式进 configurable
+    由 propagate 兜底。
+    """
+    try:
+        config = {
+            "configurable": {
+                "thread_id": thread_id,
+                "tenant_id": settings.tracks_system_tenant_id,
+                "user_id": settings.tracks_system_user_id,
+                "scopes": [],
+            },
+            "recursion_limit": 8,
+        }
+        snap = await agent.aget_state(config)
+        msgs = list(snap.values.get("messages") or [])
+        max_messages = limit if limit is not None else settings.maritime_agent_memory_max_messages
+        if len(msgs) <= max_messages:
+            return
+        removes: list[RemoveMessage] = []
+        budget = len(msgs) - max_messages
+        i = 0
+        while i < len(msgs) and budget > 0:
+            if isinstance(msgs[i], HumanMessage):
+                j = i + 1
+                while j < len(msgs) and not isinstance(msgs[j], HumanMessage):
+                    j += 1
+                turn = msgs[i:j]
+                removes.extend(RemoveMessage(id=m.id) for m in turn if m.id)
+                budget -= len(turn)
+                i = j
+            else:
+                # 首条非 Human（历史残留）跳过不删
+                i += 1
+        if removes:
+            await agent.aupdate_state(
+                config, {"messages": removes}, as_node=model_node_name(agent)
+            )
+            logger.info("[subagent] 记忆滑窗：thread=%s 删除 %d 条旧消息",
+                        thread_id, len(removes))
+    except Exception:
+        logger.warning("[subagent] 记忆滑窗裁剪失败（忽略）thread=%s", thread_id,
+                       exc_info=True)

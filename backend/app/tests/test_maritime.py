@@ -170,7 +170,7 @@ class TestMaritimeGraph:
                 ],
             }
 
-        async def fake_ainvoke_maritime_agent(matrix, synthesis):
+        async def fake_ainvoke_situation_agent(matrix, synthesis):
             obs["agent_calls"] += 1
             return agent_result
 
@@ -196,7 +196,7 @@ class TestMaritimeGraph:
         monkeypatch.setattr(graph_mod, "af_assess_intent", fake_af_intent)
         monkeypatch.setattr(graph_mod, "af_evaluate_threat", fake_af_threat)
         monkeypatch.setattr(graph_mod, "af_assess_situation", fake_af_situation)
-        monkeypatch.setattr(graph_mod, "ainvoke_maritime_agent", fake_ainvoke_maritime_agent)
+        monkeypatch.setattr(graph_mod, "ainvoke_situation_agent", fake_ainvoke_situation_agent)
         monkeypatch.setattr(graph_mod, "writeback_to_supervisor", fake_writeback)
         monkeypatch.setattr(c2_mod, "push_situation", fake_push_situation)
         monkeypatch.setattr(asm_mod, "save_card", fake_save_card)
@@ -241,6 +241,84 @@ class TestMaritimeGraph:
             assert {p["longitude"] for p in snap["T-0"]} == {121.63, 121.631}
             assert snap["T-0"][0]["t"] > 0 and snap["T-0"][0]["latitude"] == 31.21
         finally:
+            recorder.reset_for_test()
+        await reg.clear()
+
+    async def test_dispatch_and_activate_span_params(self, monkeypatch):
+        """调度/激活/想定叙事 span 参数入档（W1 三层任务层级与 L1 详情数据源）：
+        supervisor_dispatch 带窗口目标清单；全 ok 轮 activate 的 assessed
+        全量 / degraded 空；单目标失败轮 degraded 如实入档；scenario_context
+        每轮恒打一条（缓存命中零 HTTP 也不缺数据）。"""
+        reg = await self._seed_registry(n=3)
+        self._install_operator_mocks(monkeypatch, delay=0.01)
+        from app.agent.subagent.maritime.service import ainvoke_maritime
+        from app.trace import recorder
+
+        def _pick(interface):
+            spans = [s for s in recorder._BUFFER if s["interface"] == interface]
+            assert spans, f"{interface} span 应已记录"
+            return spans[-1]  # 最近一轮（两轮各打一次）
+
+        def _count(interface):
+            return len([s for s in recorder._BUFFER if s["interface"] == interface])
+
+        recorder.reset_for_test()
+        try:
+            await ainvoke_maritime()
+            dispatch = _pick("supervisor_dispatch")
+            assert dispatch["name"] == "调度海防研判智能体"
+            assert dispatch["agent"] == "supervisor" and dispatch["stage_no"] == 1
+            assert sorted(dispatch["request"]["window_targets"]) == ["T-0", "T-1", "T-2"]
+            assert dispatch["request"]["trigger"] == "timer"
+            activate = _pick("activate_situation_agent")
+            assert activate["name"] == "激活态势分析智能体"
+            assert activate["agent"] == "research" and activate["stage_no"] == 2
+            assert activate["request"]["assessed_targets"] == ["T-0", "T-1", "T-2"]
+            assert activate["request"]["degraded_targets"] == []
+            scenario = _pick("scenario_context")
+            assert scenario["name"] == "想定上下文拉取"
+            assert scenario["agent"] == "research" and scenario["stage_no"] == 2
+            assert scenario["ok"] and set(scenario["request"]) == {
+                "scenario_name", "enemy_side", "zone_count", "asset_count"}
+
+            # 第二轮：T-1 算子降级 → degraded 如实入档；scenario 恒每轮一条
+            self._install_operator_mocks(monkeypatch, fail_targets=("T-1",), delay=0.01)
+            await ainvoke_maritime()
+            activate2 = _pick("activate_situation_agent")
+            assert activate2["request"]["assessed_targets"] == ["T-0", "T-2"]
+            assert activate2["request"]["degraded_targets"] == ["T-1"]
+            assert _count("scenario_context") == 2
+        finally:
+            recorder.reset_for_test()
+        await reg.clear()
+
+    async def test_trace_inherits_outer_context(self, monkeypatch):
+        """trace 合一（定时链路）：外层已有 trace（activator 已 set）→
+        本轮全部 span 落外层 trace（L1 单链路层级视图前提），且
+        maritime_round/supervisor_dispatch 的 attributes.thread_id 仍为
+        graph thread_id（checkpointer 互查锚点不丢）；无外层时行为不变
+        由其余直调用例隐式覆盖（span 照打、trace_id=thread_id）。"""
+        from app.agent.subagent.maritime.service import ainvoke_maritime
+        from app.trace import context as trace_context
+        from app.trace import recorder
+
+        reg = await self._seed_registry(n=2)
+        self._install_operator_mocks(monkeypatch, delay=0.01)
+        recorder.reset_for_test()
+        token = trace_context.set_trace("supervisor-activation-x")
+        try:
+            await ainvoke_maritime()
+            spans = list(recorder._BUFFER)
+            assert spans, "本轮 span 应已入档"
+            assert all(s["trace_id"] == "supervisor-activation-x" for s in spans)
+            round_span = next(
+                s for s in spans if s["interface"] == "maritime_round")
+            dispatch_span = next(
+                s for s in spans if s["interface"] == "supervisor_dispatch")
+            for s in (round_span, dispatch_span):
+                assert s["attributes"]["thread_id"].startswith("maritime-graph-")
+        finally:
+            trace_context.reset_trace(token)
             recorder.reset_for_test()
         await reg.clear()
 

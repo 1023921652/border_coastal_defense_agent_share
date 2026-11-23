@@ -18,9 +18,6 @@ export const INTENT_LABELS: Record<string, string> = {
   confrontation: '对抗活动',
 };
 
-/** 意图待定（ambiguous=true 时 operator 恒输出该 label） */
-export const INTENT_AMBIGUOUS_LABEL = '意图待定';
-
 /** 目标类型两值枚举 → 中文（V1.0 契约 uav/boat；typeLabel 缺席时兜底） */
 export const TYPE_LABELS: Record<string, string> = {
   boat: '船',
@@ -54,20 +51,33 @@ export const IFF_COLORS: Record<string, string> = {
   unknown: '#FF9F43',
 };
 
-/** 算子/c2 接口短名 → 中文（W7 流水 + L1 span 名兜底 + W1 任务流水环节名） */
+/** 敌我识别 → 中文（W2 身份行等文案） */
+export const IFF_LABELS: Record<string, string> = {
+  friendly: '友方',
+  hostile: '敌方',
+  unknown: '未知',
+};
+
+/** 算子/c2 接口短名 → 中文（W7 流水 + L1 叶行名优先源 + W1 任务树子任务名
+ *  ——tracks_window/assess_intent/evaluate_threat/assess_situation/
+ *  c2_push_situation 五键与 W1 任务树/用户层级措辞对应（意图/威胁逐目标行
+ *  显示「{tid}意图研判」格式），改名须两侧同步） */
 export const OPERATOR_LABELS: Record<string, string> = {
-  supervisor_dispatch: '主控智能体调度',
+  supervisor_activation: '定时激活主控智能体',
+  supervisor_dispatch: '调度海防研判智能体',
+  scenario_context: '想定上下文拉取',
   assess_intent: '意图研判',
   evaluate_threat: '威胁评估',
-  assess_situation: '态势综合',
+  activate_situation_agent: '激活态势分析智能体',
+  assess_situation: '多目标态势分析',
+  c2_push_situation: '综合态势推送',
   generate_defense_plan: '方案生成',
   maritime_round: '研判轮次',
-  tracks_window: '航迹窗口',
+  tracks_window: '航迹窗口获取',
   maritime_analyze: '态势综合·研判收尾',
-  maritime_agent: '态势综合智能体',
+  situation_agent: '态势分析智能体',
   coa_round: '方案生成轮次',
   report_round: '任务简报生成',
-  c2_push_situation: '态势卡推送',
   c2_push_coa: '方案结果推送',
   c2_push_report: '任务简报推送',
   c2_get_scenario: '想定拉取',
@@ -85,7 +95,7 @@ export const EVIDENCE_KEYS = [
   'E6边境平行',
 ] as const;
 
-/** 目标身份色（V3 原型三色循环：队列边框/海图尾迹/矩阵色点/W7 色点同源） */
+/** 目标身份色（V3 原型三色循环：队列边框/海图尾迹/W7 色点同源） */
 export const TARGET_COLORS = ['#FF9F43', '#00E5FF', '#2ECC71'] as const;
 
 /** 算子/c2 接口短名 → W7 徽章分类色（算子沿旧色 / c2 类紫） */

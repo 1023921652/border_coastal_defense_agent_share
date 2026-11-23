@@ -24,10 +24,12 @@ logger = logging.getLogger(__name__)
 
 
 def _record_round(
-    *, trace_id: str, ok: bool, elapsed_sec: float, tid_count: int,
-    final: Optional[dict] = None, error: Optional[Exception] = None,
+    *, trace_id: str, thread_id: str, ok: bool, elapsed_sec: float,
+    tid_count: int, final: Optional[dict] = None,
+    error: Optional[Exception] = None,
 ) -> None:
-    """研判轮次 root span（阶段Ⅱ；trace_id=thread_id 与 checkpointer 互查）。"""
+    """研判轮次 root span（阶段Ⅱ；trace_id=实际生效链路 id（定时链路沿用
+    外层 activation trace），thread_id=graph checkpointer 互查锚点）。"""
     card = (final or {}).get("card") or {}
     recorder.record_span(
         interface="maritime_round", name="研判轮次", agent="research", stage_no=2,
@@ -38,20 +40,23 @@ def _record_round(
             if final else None
         ),
         task_id=card.get("situationId"),
-        attributes={"thread_id": trace_id},
+        attributes={"thread_id": thread_id},
         error=str(error) if error else None,
     )
 
 
-def _record_dispatch(tid_count: int, trace_id: str) -> None:
-    """主控智能体调度叙事 span（阶段Ⅰ 感知接入；周期激活与调度海防研判
-    智能体是同一动作，单条 span 承载；record_span 纯内存永不抛）。"""
+def _record_dispatch(tids: list[str], trace_id: str, thread_id: str) -> None:
+    """调度海防研判智能体叙事 span（主控智能体第（2）子任务；周期激活与
+    调度是同一动作，单条 span 承载。request 带窗口目标清单供 L1 详情
+    渲染参数；瞬时叙事动作 duration_ms=0.0（W1 行尾真实耗时）；
+    record_span 纯内存永不抛，payload 超限逐级丢防线兜底）。"""
     recorder.record_span(
-        interface="supervisor_dispatch", name="主控智能体调度",
-        agent="supervisor", stage_no=1, trace_id=trace_id,
-        input_summary=f"时间窗 {tid_count} 目标",
+        interface="supervisor_dispatch", name="调度海防研判智能体",
+        agent="supervisor", stage_no=1, trace_id=trace_id, duration_ms=0.0,
+        input_summary=f"时间窗 {len(tids)} 目标",
         output_summary="周期激活 · 调度海防研判智能体",
-        attributes={"thread_id": trace_id, "trigger": "timer"},
+        request={"window_targets": list(tids), "trigger": "timer"},
+        attributes={"thread_id": thread_id, "trigger": "timer"},
     )
 
 
@@ -80,10 +85,18 @@ async def ainvoke_maritime() -> dict:
     # trace 上下文以 thread_id 为 trace_id（L1 全链路视图锚点）——图内
     # Send fanout 子 task 按 PEP 567 复制 context，算子 span 自动挂本轮。
     thread_id = "maritime-graph-" + now_bj_aware().strftime("%Y%m%d-%H%M%S-%f")[:-3]
-    token = trace_context.set_trace(thread_id)
-    # 主控调度叙事 span（阶段Ⅰ 感知接入）打在图执行前——这正是「定时器激活
-    # → 一轮研判开工」的时刻；窗口无目标时上方已提前抛出，不会打到。
-    _record_dispatch(len(tids), thread_id)
+    # trace 合一：定时链路外层已是 supervisor-activation trace（activator
+    # set）→ 沿用不覆盖，图内全部 span（Send fanout 子 task 按 PEP 567 复制
+    # context）落同一 trace——L1 单链路层级视图（主控调度→海防研判→态势
+    # 分析）、W1 pipeline 含第一层 activation span；手动/散 span 路径（无
+    # 外层，如单测直调）仍以 thread_id 自建 trace（现状保留）。
+    outer_trace = trace_context.current_trace()
+    trace_id = outer_trace or thread_id
+    token = None if outer_trace else trace_context.set_trace(thread_id)
+    # 主控调度叙事 span（主控智能体第（2）子任务）打在图执行前——这正是
+    # 「定时器激活 → 调度海防研判智能体开工」的时刻；窗口无目标时上方
+    # 已提前抛出，不会打到。
+    _record_dispatch(tids, trace_id, thread_id)
     try:
         try:
             final = await asyncio.wait_for(
@@ -106,7 +119,7 @@ async def ainvoke_maritime() -> dict:
         except asyncio.TimeoutError as e:
             logger.warning("[maritime] 整图超时 %.0fs", settings.maritime_graph_timeout_sec)
             _record_round(
-                trace_id=thread_id, ok=False,
+                trace_id=trace_id, thread_id=thread_id, ok=False,
                 elapsed_sec=time.monotonic() - started,
                 tid_count=len(tids), error=e,
             )
@@ -115,7 +128,7 @@ async def ainvoke_maritime() -> dict:
             ) from e
         except MaritimeError as e:
             _record_round(
-                trace_id=thread_id, ok=False,
+                trace_id=trace_id, thread_id=thread_id, ok=False,
                 elapsed_sec=time.monotonic() - started,
                 tid_count=len(tids), error=e,
             )
@@ -123,13 +136,14 @@ async def ainvoke_maritime() -> dict:
         except Exception as e:
             logger.exception("[maritime] 图执行失败")
             _record_round(
-                trace_id=thread_id, ok=False,
+                trace_id=trace_id, thread_id=thread_id, ok=False,
                 elapsed_sec=time.monotonic() - started,
                 tid_count=len(tids), error=e,
             )
             raise wrap_unknown(e) from e
     finally:
-        trace_context.reset_trace(token)
+        if token is not None:
+            trace_context.reset_trace(token)
 
     elapsed = time.monotonic() - started
     logger.info(
@@ -137,7 +151,7 @@ async def ainvoke_maritime() -> dict:
         len(final.get("targets") or []), elapsed,
     )
     _record_round(
-        trace_id=thread_id, ok=True, elapsed_sec=elapsed,
+        trace_id=trace_id, thread_id=thread_id, ok=True, elapsed_sec=elapsed,
         tid_count=len(tids), final=final,
     )
     return {

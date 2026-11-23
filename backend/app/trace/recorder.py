@@ -1,15 +1,17 @@
-"""span 记录器：热路径纯内存 append + 后台批量 flush（唯一写入口）。
+"""span 记录器：热路径纯内存 append + 后台事件驱动实时 flush（唯一写入口）。
 
 设计（工业级约束：绝不阻塞研判/方案/简报主链路）：
 - ``record_span`` 在热路径（每轮研判 2N+1 次算子调用 + c2 推拉）同步执行
-  ——纯内存 ``deque.append`` 零 IO 零 await，单事件循环线程内原子；
-  整体 try/except 兜底**永不抛**（trace 故障不能影响业务语义）；
+  ——纯内存 ``deque.append`` + ``Event.set`` 零 IO 零 await，单事件循环
+  线程内原子；整体 try/except 兜底**永不抛**（trace 故障不能影响业务语义）；
 - request/response 存 dict 引用不深拷（调用方对返回值只读，范式同旧
   operator_audit）；JSON 序列化与截断防护推迟到 flush 时（后台不占热路径）；
-- flusher 批量 INSERT（30s 一轮突产 10-20 span，一次多行 VALUES 比逐条
-  fire-and-forget 少 10x 连接往返；失败整批回 buffer 头重试，上限后丢弃
-  WARN）；关闭期 ``trace_shutdown_flush`` 保证尾部数据（flusher 已 cancel
-  无并发竞争，范式同 token_usage）；
+- flusher 事件驱动实时化：span 到达即唤醒（去抖窗 ``trace_flush_debounce_sec``
+  合并同窗并行 span 为一批），兜底周期 ``trace_flush_interval_sec`` 防事件
+  丢失——W1 透视屏逐任务点亮的可见延迟 ≈ 去抖 0.2s + 缓存 1s + 轮询 1s；
+  批量 INSERT 一次多行 VALUES 比逐条 fire-and-forget 少连接往返；失败整批
+  回 buffer 头重试，上限后丢弃 WARN；关闭期 ``trace_shutdown_flush`` 保证
+  尾部数据（flusher 已 cancel 无并发竞争，范式同 token_usage）；
 - GC 按 ts 滚动清理（DELETE LIMIT 分批防长事务锁表）内嵌 flusher 周期
   执行，省一个后台任务；
 - buffer 满（deque maxlen=2000）挤掉最旧并计数 WARN（防刷屏：每 100 次
@@ -33,6 +35,10 @@ logger = logging.getLogger(__name__)
 _BUFFER: deque[dict] = deque(maxlen=2000)
 _DROP_COUNT = 0          # buffer 挤旧累计（每 100 次汇总 WARN 一条）
 _DROP_WARNED = 0
+
+# span 到达唤醒 flusher（去抖后落库）。Python 3.10+ Event 不绑构造时 loop，
+# set() 纯标志位——record_span 同步热路径调用安全（无 running loop 语境亦可）。
+_WAKE = asyncio.Event()
 
 _SUMMARY_MAX = 384
 _ERROR_MAX = 600
@@ -93,6 +99,7 @@ def record_span(
         }
         was_full = len(_BUFFER) == _BUFFER.maxlen
         _BUFFER.append(span)  # 满时 deque 自动挤掉最旧
+        _WAKE.set()  # 唤醒 flusher 去抖落库（实时化：span 完成 → ≤去抖窗+缓存+轮询 可见）
         if was_full:
             _DROP_COUNT += 1
             if _DROP_COUNT - _DROP_WARNED >= 100:
@@ -206,11 +213,27 @@ _last_gc_ts = 0.0
 
 
 async def trace_flush_loop() -> None:
-    """lifespan 后台任务：周期 flush + GC；永不抛（异常 sleep 续跑）。"""
+    """lifespan 后台任务：span 到达事件唤醒即时 flush（去抖合并）+ 周期
+    兜底 + GC；永不抛（异常续跑）。
+
+    竞态说明（单事件循环顺序化，唤醒不丢失）：``set()`` 先于 wait_for
+    超时判定 → 正常返回走 flush；wait_for 超时返回到 ``_WAKE.clear()``
+    之间无 await（同步执行无插入点）→ set 只能在 clear 后发生 → 下轮
+    立即唤醒。``except TimeoutError`` 只吞兜底超时，CancelledError 由
+    wait_for 穿透（lifespan 关闭取消不受影响）。
+    """
     global _last_gc_ts
     _last_gc_ts = time.monotonic()
     while True:
-        await asyncio.sleep(settings.trace_flush_interval_sec)
+        try:
+            await asyncio.wait_for(
+                _WAKE.wait(), timeout=settings.trace_flush_interval_sec
+            )
+        except asyncio.TimeoutError:
+            pass  # 兜底节拍到（无新 span 也走一轮 flush+GC，防事件丢失双保险）
+        _WAKE.clear()
+        # 去抖：短窗内并行完成的 span 合并一批（防逐条 INSERT 写放大）
+        await asyncio.sleep(settings.trace_flush_debounce_sec)
         try:
             await _flush_once()
         except asyncio.CancelledError:
@@ -243,8 +266,9 @@ async def trace_shutdown_flush() -> None:
 
 
 def reset_for_test() -> None:
-    """测试专用：buffer 整态归零（生产路径不调用）。"""
+    """测试专用：buffer/唤醒态整态归零（生产路径不调用）。"""
     global _DROP_COUNT, _DROP_WARNED
     _BUFFER.clear()
+    _WAKE.clear()
     _DROP_COUNT = 0
     _DROP_WARNED = 0

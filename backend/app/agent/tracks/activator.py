@@ -1,16 +1,18 @@
-"""海防图定时激活：可配置定时器节拍 + busy-lock（跑不完就跳拍，取最新快照不追旧账）。
+"""主控调度定时激活：可配置定时器节拍 + busy-lock（跑不完就跳拍，取最新快照不追旧账）。
 
-为什么定时器 + busy-lock：一轮研判（N 目标 × 2 算子 + 海防智能体 LLM）
-耗时可达十余秒，与定时周期同量级；「至多一轮在跑，拿不到锁即跳拍」
-——跳拍直接丢积压取最新快照（drop-stale），永远处理当前态势而非追旧账。
+为什么定时器 + busy-lock：一轮激活（变体 LLM 决策 + N 目标 × 2 算子 +
+态势分析智能体 LLM）耗时可达十余秒，与定时周期同量级；「至多一轮在跑，
+拿不到锁即跳拍」——跳拍直接丢积压取最新快照（drop-stale），永远处理当前
+态势而非追旧账。
 
-激活链路（直调，不经主控 LLM）：定时到点且近端有推送 → 本模块 →
-ainvoke_maritime() → maritime StateGraph（算子 → assemble → analyze_node
-[海防智能体判定 P0/P1/P2 分级] → 每轮必推卡）→ bridge 把研判结论回写
-主控 supervisor-auto thread（零 LLM 成本的记忆增强，值班员随后问
-「刚才 T-17 什么情况」主控凭记忆作答；graph.py 内 writeback 调用当前
-注释禁用）。主控侧 route_to_maritime_consult 只服务值班员主动询问，
-与本自动链路互不影响。
+激活链路（经主控调度变体 LLM → 工具）：定时到点且近端有推送 → 本模块 →
+_activate_supervisor() → scheduled_agent.ainvoke(【定时研判节拍】) →
+run_maritime_round 工具 → ainvoke_maritime()（maritime StateGraph：算子 →
+assemble → analyze_node[态势分析智能体 AI 文案] → 每轮必推卡）→ bridge
+把研判结论回写主控 supervisor-auto thread。变体 = no-thinking + 共享主控
+checkpointer + 仅挂研判轮工具（结构性只能调研判轮）；研判唯一入口=工具
+（旧 _run_maritime_round 直调路径已退役，防双路径）。主控侧
+route_to_maritime_consult 只服务值班员主动询问，与本自动链路互不影响。
 
 多 worker 防重复（锁自 subscriber.py 迁入）：Redis SET NX
 tracks:subscriber_lock，拿不到锁的进程降级 passive（只入队不研判）。
@@ -19,7 +21,8 @@ tracks:subscriber_lock，拿不到锁的进程降级 passive（只入队不研�
 worker 接管窗口），故 max(90, interval*3)。
 
 主控 agent 实例：后台 task 无 Request 拿不到 app.state——lifespan 装配完经
-set_auto_agent() 注入模块级引用（bridge 回写用；构建失败注入 None，回写跳过）。
+set_auto_agent() 注入模块级引用（bridge 回写用）；set_scheduled_agent()
+注入调度变体引用（本模块激活用；构建失败注入 None，激活跳拍）。
 
 异常铁律：except Exception 全捕 WARN——后台 task 里 HTTPException 无意义，
 绝不阻塞下一拍。
@@ -37,7 +40,8 @@ from app.db.redis.clients import str_redis_client
 
 logger = logging.getLogger(__name__)
 
-# busy-lock：非阻塞判定，拿不到 = 上一轮未完成 → 跳拍
+# busy-lock：保护对象 = 单拍激活全程（变体决策 + 工具内研判 + 记忆滑窗），
+# 同步 await 天然防重入；拿不到 = 上一拍未完成 → 跳拍 drop-stale
 _activate_lock = asyncio.Lock()
 
 # 近端推送活跃闸：subscriber 最近一次成功入队的时间戳（time.monotonic()）。
@@ -84,6 +88,10 @@ _RELEASE_LOCK_LUA = (
 # lifespan 注入的主控 agent 引用（maritime bridge 回写研判结论用）
 _agent_ref = None
 
+# lifespan 注入的主控调度变体引用（本模块定时激活用；no-thinking + 仅挂
+# 研判轮工具 + 共享主控 checkpointer——见模块 docstring）
+_scheduled_agent_ref = None
+
 
 def set_auto_agent(agent) -> None:
     """lifespan 装配完主控 agent 后注入；构建失败传 None（回写跳过）。"""
@@ -94,6 +102,17 @@ def set_auto_agent(agent) -> None:
 def get_auto_agent():
     """取 lifespan 注入的主控 agent 引用（未装配为 None）。"""
     return _agent_ref
+
+
+def set_scheduled_agent(agent) -> None:
+    """lifespan 装配完调度变体后注入；构建失败传 None（激活跳过）。"""
+    global _scheduled_agent_ref
+    _scheduled_agent_ref = agent
+
+
+def get_scheduled_agent():
+    """取 lifespan 注入的调度变体引用（未装配为 None）。"""
+    return _scheduled_agent_ref
 
 
 async def _acquire_worker_lock() -> bool:
@@ -144,36 +163,100 @@ async def _release_worker_lock() -> None:
         pass
 
 
-async def _run_maritime_round() -> None:
-    from app.agent.subagent.maritime.exceptions import MaritimeError
-    from app.agent.subagent.maritime.service import ainvoke_maritime
+# 定时激活指令：节拍消息要求立即调研判轮工具并压制收尾输出（三处强化之一
+# ——另两处：SYSTEM_PROMPT K 段 / 工具 docstring）
+_ACTIVATION_PROMPT = (
+    "【定时研判节拍 {ts}】请立即调用 run_maritime_round 工具执行本轮海防研判。"
+    "工具返回后不要输出任何内容、不要调用其他工具，直接结束本轮。"
+)
 
-    started = time.monotonic()
+
+async def _activate_supervisor() -> None:
+    """激活主控调度变体：HumanMessage 指令 → run_maritime_round 工具 → 空输出收尾。
+
+    整体耗时日志（成功 INFO / 失败 WARN 均带 elapsed——覆盖变体决策 + 工具内
+    研判全程）；supervisor_activation span 承载 L1「Ⅰ 主控智能体」阶段真实
+    duration；尾部滑窗裁剪 supervisor-auto（与下拍互斥——调用方持有
+    _activate_lock）。
+    """
+    # 延迟 import：后台 task 模块面最小化（HumanMessage / usage_scope /
+    # propagate / trace 三件套 / 滑窗）
+    from langchain_core.messages import HumanMessage
+
+    from app.agent.llm.token_usage import usage_scope
+    from app.agent.subagent._shared import (
+        prune_thread_memory,
+        propagate_tenant_context_from_config,
+    )
+    from app.core.time import now_bj_naive
+    from app.trace import context as trace_context
+    from app.trace import recorder
+
+    agent = get_scheduled_agent()
+    if agent is None:
+        logger.info("[activator] 调度变体未装配，本拍跳过")
+        return
+    t0 = time.monotonic()
+    ts = now_bj_naive().strftime("%H:%M:%S")
+    # 与 bridge 回写同 thread：激活轮可直接读到历轮 [海防研判] 记录
+    thread_id = "supervisor-auto"
+    config = {
+        "configurable": {
+            "thread_id": thread_id,
+            "tenant_id": settings.tracks_system_tenant_id,
+            "user_id": settings.tracks_system_user_id,
+            "scopes": [],
+        },
+        # 后台 LLM 铁律：防 handler 泄漏（偏好总结同款——ensure_config 会从
+        # contextvar 继承主 run 的 SSE handler，必须显式清空）
+        "callbacks": [],
+    }
+    trace_id = trace_context.new_trace_id("supervisor-activation")
+    token = trace_context.set_trace(trace_id)
+    ok, note = True, "ok"
     try:
-        result = await ainvoke_maritime()
-        syn = (result.get("card") or {}).get("synthesis") or {}
+        async with usage_scope(
+            user_id=settings.tracks_system_user_id,
+            tenant_id=settings.tracks_system_tenant_id,
+        ), propagate_tenant_context_from_config(config):  # 后台 task 无租户上下文铁律
+            await asyncio.wait_for(
+                agent.ainvoke(
+                    # 输入必须是 state dict（langgraph 图输入契约，裸 messages
+                    # list 会触发 InvalidUpdateError——与 consult/situation_agent
+                    # 调用范式一致）
+                    {"messages": [HumanMessage(content=_ACTIVATION_PROMPT.format(ts=ts))]},
+                    config=config,
+                ),
+                timeout=settings.tracks_supervisor_activation_timeout_sec,
+            )
         logger.info(
-            "[activator] 海防研判完成 targets=%d level=%s elapsed=%.1fs",
-            len(result.get("matrix") or {}), syn.get("globalThreatLevel") or "N/A",
-            time.monotonic() - started,
+            "[activator] 主控激活完成 elapsed=%.1fs trace=%s",
+            time.monotonic() - t0, trace_id,
         )
-    except MaritimeError as e:
-        # 无数据（窗口空）是常态不算错；超时/未知 WARN，下一拍自然重试
-        log = logger.info if e.error_code == "M_NO_DATA" else logger.warning
-        log(
-            "[activator] 海防研判失败（下一拍自然重试）elapsed=%.1fs "
-            "code=%s detail=%s",
-            time.monotonic() - started, e.error_code, e.detail,
-        )
-    except Exception as e:  # noqa: BLE001 —— 后台 task 全捕，不阻塞下一拍
+    except Exception as e:  # noqa: BLE001 —— 绝不阻塞下一拍
+        ok, note = False, type(e).__name__
         logger.warning(
-            "[activator] 海防研判异常（下一拍自然重试）elapsed=%.1fs %s: %s",
-            time.monotonic() - started, type(e).__name__, e,
+            "[activator] 主控激活失败（下一拍自然重试）elapsed=%.1fs %s: %s",
+            time.monotonic() - t0, type(e).__name__, e,
         )
+    finally:
+        trace_context.reset_trace(token)
+        recorder.record_span(  # 纯内存永不抛（既有保证）
+            interface="supervisor_activation", name="定时激活主控智能体",
+            agent="supervisor", stage_no=1, trace_id=trace_id, ok=ok,
+            duration_ms=(time.monotonic() - t0) * 1000,
+            input_summary=f"节拍 {ts}", output_summary=note,
+            attributes={"thread_id": thread_id, "trigger": "timer"},
+        )
+    # 每拍激活 3~5 条 + bridge 每轮 2 条，无界累积拖慢全量加载——超上限按
+    # 完整轮删最老消息；失败仅 WARN（记忆裁剪绝不阻塞节拍）
+    await prune_thread_memory(
+        agent, thread_id, limit=settings.tracks_supervisor_memory_max_messages
+    )
 
 
-async def run_maritime_timer() -> None:
-    """lifespan 后台 task 入口：定时器节拍驱动海防研判；永不正常返回。
+async def run_supervisor_timer() -> None:
+    """lifespan 后台 task 入口：定时器节拍驱动主控调度变体；永不正常返回。
 
     每拍四道闸（顺序敏感：便宜的在前）：
     ① 总开关关闭 → 跳过（只入队不研判）
@@ -181,7 +264,7 @@ async def run_maritime_timer() -> None:
     ③ 近端推送活跃闸：近 tracks_push_fresh_sec 秒 subscriber 无收包 → 跳过
       （窗口 300s TTL 太粗，剧本停推后最长 5 分钟仍白跑 LLM；近端活跃
       判定停推即秒级静默，恢复推送即下一拍复活）
-    ④ busy-lock 占用 → 跳拍 drop-stale（上一轮未完成，取最新快照不追旧账）
+    ④ busy-lock 占用 → 跳拍 drop-stale（上一拍激活未完成，取最新快照不追旧账）
     """
     # 配置防呆警示：fresh 闸窗口 > 定时周期时，仅当恰好在周期内收包才放行
     # （语义近似窗口非空闸，不阻断运行——调参责任在运维）
@@ -206,10 +289,10 @@ async def run_maritime_timer() -> None:
             if time.monotonic() - _last_push_ts > settings.tracks_push_fresh_sec:
                 continue
             if _activate_lock.locked():
-                logger.info("[activator] 跳拍：上一轮研判未完成（丢弃过时航迹，取最新快照）")
+                logger.info("[activator] 跳拍：上一拍激活未完成（丢弃过时航迹，取最新快照）")
                 continue
             async with _activate_lock:
-                await _run_maritime_round()
+                await _activate_supervisor()
     finally:
         # 唯一的锁释放点：任务取消（Lua 比对本进程 WORKER_ID，锁已易主则 no-op）
         await _release_worker_lock()

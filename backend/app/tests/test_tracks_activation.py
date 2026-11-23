@@ -1,36 +1,67 @@
 """tracks 激活链单测：activator 定时器四道闸（开关 / worker 锁 / 近端推送
-活跃闸 / busy-lock 跳拍）/ 直调研判图 / MaritimeError 分类处理 / 异常全捕 +
+活跃闸 / busy-lock 跳拍）/ 主控激活（变体 ainvoke 契约 + supervisor_activation
+span + 滑窗裁剪）/ 研判轮工具（run_maritime_round 三态文案，mock service）/
 subscriber 坏包丢弃（不污染推送时间戳）/ 锁维护四态（active 续期降级、
 passive 接管、Redis 异常维持现状）。
-纯内存单测（mock ainvoke_maritime，不触 MySQL/Redis/LLM）。"""
+纯内存单测（mock ainvoke_maritime / fake agent，不触 MySQL/Redis/LLM）。"""
 from __future__ import annotations
 
 import asyncio
 import contextlib
+from types import SimpleNamespace
 
 import pytest
+from langchain_core.messages import AIMessage, HumanMessage
 
 from app.agent.subagent.maritime import service as maritime_svc
 from app.agent.subagent.maritime.exceptions import (
     MaritimeNoDataError,
     MaritimeTimeoutError,
 )
+from app.agent.tool.maritime_round import run_maritime_round
 from app.agent.tracks import activator as act_mod
 from app.agent.tracks import subscriber as sub_mod
 from app.agent.tracks.schemas import UpstreamTargetIncrement
 from app.agent.tracks.window import track_registry
+from app.trace import recorder
 
 pytestmark = pytest.mark.no_db_reset
+
+
+class FakeSupervisorAgent:
+    """调度变体替身：记录 ainvoke 输入，可选抛异常 / 携带 state 消息。"""
+
+    def __init__(self, *, state_messages=None):
+        self.state_messages = state_messages or []
+        self.config_seen = None
+        self.messages_seen = None
+        self.updates: list[tuple[dict, dict, str]] = []
+
+    async def ainvoke(self, messages, config):
+        self.config_seen = config
+        self.messages_seen = messages
+        return {"messages": [AIMessage(content="")]}
+
+    async def aget_state(self, config):
+        return SimpleNamespace(values={"messages": self.state_messages})
+
+    async def aupdate_state(self, config, values, as_node):
+        self.updates.append((config, values, as_node))
+
+    def get_graph(self, xray=False):
+        return SimpleNamespace(nodes={"__start__": None, "model": None})
 
 
 @pytest.fixture(autouse=True)
 async def _clean_registry():
     await track_registry.clear()
     act_mod.set_auto_agent(None)
+    act_mod.set_scheduled_agent(None)
     act_mod._last_push_ts = 0.0
     yield
     await track_registry.clear()
     act_mod.set_auto_agent(None)
+    act_mod.set_scheduled_agent(None)
     act_mod._last_push_ts = 0.0
 
 
@@ -61,12 +92,12 @@ async def _run_timer_briefly(monkeypatch, *, rounds, enabled=True,
                              fresh_push=True):
     """起一个快节拍定时器跑 ~0.2s 后取消，回收 CancelledError。
 
-    rounds：本拍 _run_maritime_round 替身（记录调用）；
-    hold_lock=True 时预占 _activate_lock 模拟上一轮未完成；
+    rounds：本拍 _activate_supervisor 替身（记录调用）；
+    hold_lock=True 时预占 _activate_lock 模拟上一拍激活未完成；
     fresh_push=True 时先 mark_push_received 模拟近端刚收包（闸③开），
     False 时显式清零 ts 模拟剧本停推（闸③关）。
     """
-    async def fake_round():
+    async def fake_activate():
         rounds.append(True)
 
     async def fake_acquire():
@@ -78,7 +109,7 @@ async def _run_timer_briefly(monkeypatch, *, rounds, enabled=True,
     async def fake_release():
         pass
 
-    monkeypatch.setattr(act_mod, "_run_maritime_round", fake_round)
+    monkeypatch.setattr(act_mod, "_activate_supervisor", fake_activate)
     monkeypatch.setattr(act_mod, "_acquire_worker_lock", fake_acquire)
     monkeypatch.setattr(act_mod, "_maintain_worker_lock", fake_maintain)
     monkeypatch.setattr(act_mod, "_release_worker_lock", fake_release)
@@ -93,7 +124,7 @@ async def _run_timer_briefly(monkeypatch, *, rounds, enabled=True,
 
     ctx = act_mod._activate_lock if hold_lock else contextlib.nullcontext()
     async with ctx:
-        task = asyncio.create_task(act_mod.run_maritime_timer())
+        task = asyncio.create_task(act_mod.run_supervisor_timer())
         await asyncio.sleep(0.2)
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -141,49 +172,158 @@ class TestActivatorTimer:
         assert rounds == []
 
 
-class TestActivatorRound:
-    async def test_run_round_invokes_maritime_graph(self, monkeypatch):
-        """直调 ainvoke_maritime（不经主控 LLM / nonstream_chat）。"""
-        seen = []
+class TestMaritimeRoundTool:
+    """run_maritime_round @tool：主控调度变体的定时研判入口（@tool 永不抛）。"""
 
+    async def test_success_message(self, monkeypatch):
         async def fake_ainvoke():
-            seen.append(True)
-            return {"matrix": {"T-1": {"threatIndex": 0.4}},
-                    "card": {}, "analysis_md": "x", "elapsed": 0.1}
+            return {"matrix": {"T-17": {"threatIndex": 0.8},
+                               "T-21": {"threatIndex": 0.6}},
+                    "card": {"synthesis": {"globalLevelLabel": "严重"}},
+                    "analysis_md": "x", "elapsed": 0.1}
 
-        # _run_maritime_round 函数内 import，mock service 模块属性即生效
+        # 工具函数体内延迟 import，mock service 模块属性即生效
         monkeypatch.setattr(maritime_svc, "ainvoke_maritime", fake_ainvoke)
-        await act_mod._run_maritime_round()
-        assert seen == [True]
+        text = await run_maritime_round.ainvoke({})
+        assert "2 个" in text and "严重" in text
+        assert "态势卡已推送" in text and "无需输出任何总结" in text
 
-    async def test_run_round_maritime_error_swallowed(self, monkeypatch):
-        """MaritimeError（超时/无数据）不抛——下一拍自然重试。"""
+    async def test_no_data_message(self, monkeypatch):
+        async def no_data():
+            raise MaritimeNoDataError("窗口空")
+
+        monkeypatch.setattr(maritime_svc, "ainvoke_maritime", no_data)
+        text = await run_maritime_round.ainvoke({})
+        assert "无研判数据" in text  # 窗口空是常态
+
+    async def test_maritime_error_swallowed(self, monkeypatch):
+        """MaritimeError（超时等）不抛——⚠️ 文案，下一拍自然重试。"""
 
         async def boom():
             raise MaritimeTimeoutError("超墙钟")
 
         monkeypatch.setattr(maritime_svc, "ainvoke_maritime", boom)
-        await act_mod._run_maritime_round()   # 不抛即过
+        text = await run_maritime_round.ainvoke({})
+        assert text.startswith("⚠️") and "M_TIMEOUT" in text
 
-        async def no_data():
-            raise MaritimeNoDataError("窗口空")
-
-        monkeypatch.setattr(maritime_svc, "ainvoke_maritime", no_data)
-        await act_mod._run_maritime_round()   # 无数据是常态，同样不抛
-
-    async def test_run_round_exception_swallowed(self, monkeypatch):
+    async def test_exception_swallowed(self, monkeypatch):
         async def boom():
             raise RuntimeError("图炸了")
 
         monkeypatch.setattr(maritime_svc, "ainvoke_maritime", boom)
-        await act_mod._run_maritime_round()   # 全捕 WARN，不抛
+        text = await run_maritime_round.ainvoke({})
+        assert text.startswith("⚠️") and "RuntimeError" in text  # 全捕 WARN，不抛
 
-    async def test_get_set_auto_agent(self):
+
+class TestSupervisorActivation:
+    """_activate_supervisor：变体 ainvoke 契约 / span / 滑窗 / 异常全捕。"""
+
+    async def test_prompt_and_config(self, monkeypatch):
+        """激活指令含节拍 + 工具名压制收尾输出；config 带 thread/三元组/
+        空 callbacks（后台 LLM 防 handler 泄漏铁律）。"""
+        agent = FakeSupervisorAgent()
+        act_mod.set_scheduled_agent(agent)
+        await act_mod._activate_supervisor()
+        msgs = agent.messages_seen["messages"]  # 输入是 state dict（图输入契约）
+        assert len(msgs) == 1 and isinstance(msgs[0], HumanMessage)
+        assert "定时研判节拍" in msgs[0].content
+        assert "run_maritime_round" in msgs[0].content
+        assert "不要输出任何内容" in msgs[0].content
+        cfg = agent.config_seen
+        assert cfg["configurable"]["thread_id"] == "supervisor-auto"
+        assert cfg["configurable"]["tenant_id"] > 0
+        assert cfg["configurable"]["user_id"] > 0
+        assert cfg["callbacks"] == []
+
+    async def test_none_agent_skips(self):
+        """调度变体未装配（构建失败注入 None）→ 本拍跳过，不抛无 span。"""
+        recorder.reset_for_test()
+        try:
+            await act_mod._activate_supervisor()
+            assert not [s for s in recorder._BUFFER
+                        if s["interface"] == "supervisor_activation"]
+        finally:
+            recorder.reset_for_test()
+
+    async def test_success_records_span(self, monkeypatch):
+        agent = FakeSupervisorAgent()
+        act_mod.set_scheduled_agent(agent)
+        recorder.reset_for_test()
+        try:
+            await act_mod._activate_supervisor()
+            spans = [s for s in recorder._BUFFER
+                     if s["interface"] == "supervisor_activation"]
+        finally:
+            recorder.reset_for_test()
+        assert len(spans) == 1
+        span = spans[0]
+        assert span["ok"] is True
+        assert span["name"] == "定时激活主控智能体"
+        assert span["agent"] == "supervisor" and span["stage_no"] == 1
+        assert span["attributes"]["thread_id"] == "supervisor-auto"
+        assert span["attributes"]["trigger"] == "timer"
+
+    async def test_ainvoke_failure_records_error_span(self, monkeypatch):
+        class BoomAgent(FakeSupervisorAgent):
+            async def ainvoke(self, messages, config):
+                raise RuntimeError("变体炸了")
+
+        act_mod.set_scheduled_agent(BoomAgent())
+        recorder.reset_for_test()
+        try:
+            await act_mod._activate_supervisor()  # 不抛即过
+            spans = [s for s in recorder._BUFFER
+                     if s["interface"] == "supervisor_activation"]
+        finally:
+            recorder.reset_for_test()
+        assert spans and spans[-1]["ok"] is False
+        assert spans[-1]["stage_no"] == 1
+
+    async def test_memory_pruned_after_activation(self):
+        """激活成功后 supervisor-auto 滑窗：80 条 → 删 20 条（10 轮对话对）。"""
+        msgs = []
+        for i in range(40):
+            msgs.extend((HumanMessage(content=f"q{i}", id=f"h{i}"),
+                         AIMessage(content=f"a{i}", id=f"ai{i}")))
+        agent = FakeSupervisorAgent(state_messages=msgs)
+        act_mod.set_scheduled_agent(agent)
+        await act_mod._activate_supervisor()
+        assert len(agent.updates) == 1
+        _, values, as_node = agent.updates[0]
+        removes = values["messages"]
+        assert len(removes) == 20  # 80 - tracks_supervisor_memory_max_messages(60)
+        assert removes[0].id == "h0"
+        assert as_node == "model"
+
+    async def test_memory_under_limit_not_pruned(self):
+        msgs = []
+        for i in range(10):
+            msgs.extend((HumanMessage(content=f"q{i}", id=f"h{i}"),
+                         AIMessage(content=f"a{i}", id=f"ai{i}")))
+        agent = FakeSupervisorAgent(state_messages=msgs)
+        act_mod.set_scheduled_agent(agent)
+        await act_mod._activate_supervisor()
+        assert agent.updates == []
+
+    async def test_prune_failure_swallowed(self):
+        class PruneBoomAgent(FakeSupervisorAgent):
+            async def aget_state(self, config):
+                raise RuntimeError("redis 挂了")
+
+        act_mod.set_scheduled_agent(PruneBoomAgent())
+        await act_mod._activate_supervisor()  # 裁剪失败仅 WARN，不抛
+
+    async def test_get_set_agents(self):
         marker = object()
         act_mod.set_auto_agent(marker)
         assert act_mod.get_auto_agent() is marker
         act_mod.set_auto_agent(None)
         assert act_mod.get_auto_agent() is None
+        sched = object()
+        act_mod.set_scheduled_agent(sched)
+        assert act_mod.get_scheduled_agent() is sched
+        act_mod.set_scheduled_agent(None)
+        assert act_mod.get_scheduled_agent() is None
 
 
 # ============ subscriber：坏包 / 入队（纯入队，零研判职责） ============

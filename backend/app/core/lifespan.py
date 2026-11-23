@@ -601,6 +601,23 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             from app.agent.tracks.activator import set_auto_agent
             set_auto_agent(app.state.agent)
 
+            # 主控调度变体（定时激活）：no-thinking + 共享 checkpointer +
+            # 仅挂研判轮工具（用户裁定）——用户实例全工具集不动，结构性隔离；
+            # 构建失败注入 None（激活跳拍，不做直调兜底——防双路径）
+            scheduled_agent = None
+            try:
+                from app.agent.main import build_scheduled_agent
+                scheduled_agent = await build_scheduled_agent()
+                logger.info(
+                    "scheduled supervisor agent ready (no-thinking, tools=1)"
+                )
+            except Exception:
+                logger.exception(
+                    "scheduled agent build failed; timer activation degraded"
+                )
+            from app.agent.tracks.activator import set_scheduled_agent
+            set_scheduled_agent(scheduled_agent)
+
             # ============ MinerU RAG 元信息对账（fire-and-forget 补偿）============
             # 上次运行期 fire-and-forget MySQL upsert 失败的任务留在 Redis 队列；
             # 启动时一次性回放（最多 1000 条），单条失败仅 WARN 不阻塞启动。
@@ -657,18 +674,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 )
 
             # 启动增量航迹订阅者（断线重连 + 60s 看门狗；纯入队，研判由定时器驱动）
-            from app.agent.tracks.activator import run_maritime_timer
+            from app.agent.tracks.activator import run_supervisor_timer
             from app.agent.tracks.subscriber import run_tracks_subscriber
             tracks_task = asyncio.create_task(run_tracks_subscriber())
             logger.info(
                 "tracks subscriber started (channel=%s)",
                 settings.tracks_channel,
             )
-            # 启动海防研判定时器（interval 节拍 + worker 锁防多副本重复研判；
-            # auto_activation 开关只控制研判，入队始终进行——值班员手动询问仍可用）
-            maritime_timer_task = asyncio.create_task(run_maritime_timer())
+            # 启动主控激活定时器（interval 节拍 + worker 锁防多副本重复研判；
+            # 每拍经主控调度变体调研判轮工具；auto_activation 开关只控制研判，
+            # 入队始终进行——值班员手动询问仍可用）
+            supervisor_timer_task = asyncio.create_task(run_supervisor_timer())
             logger.info(
-                "maritime timer started (interval=%ss, auto_activation=%s)",
+                "supervisor timer started (interval=%ss, auto_activation=%s)",
                 settings.tracks_maritime_interval_sec,
                 settings.tracks_auto_activation_enabled,
             )
@@ -695,7 +713,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             from app.simulation.publisher import cancel_publisher
             await cancel_publisher()
             tracks_task.cancel()
-            maritime_timer_task.cancel()
+            supervisor_timer_task.cancel()
             gc_task.cancel()
             retry_task.cancel()
             ttl_task.cancel()
@@ -705,7 +723,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 token_flush_task.cancel()
             if trace_flush_task is not None:
                 trace_flush_task.cancel()
-            for t in (tracks_task, maritime_timer_task,
+            for t in (tracks_task, supervisor_timer_task,
                       gc_task, retry_task, ttl_task, notif_gc_task,
                       mineru_doc_gc_task, token_flush_task, trace_flush_task):
                 if t is None:

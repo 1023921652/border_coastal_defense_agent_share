@@ -8,7 +8,6 @@ import IntentWindow from './components/IntentWindow.vue';
 import OperatorLogWindow from './components/OperatorLogWindow.vue';
 import SupervisorPanel from './components/SupervisorPanel.vue';
 import TargetQueue from './components/TargetQueue.vue';
-import ThreatMatrix from './components/ThreatMatrix.vue';
 import ThreatWindow from './components/ThreatWindow.vue';
 import TraceOverlay from './components/TraceOverlay.vue';
 import { useInsightFeed } from './composables/useInsightFeed';
@@ -16,9 +15,10 @@ import { useInsightFeed } from './composables/useInsightFeed';
 /**
  * AGENT INSIGHT V3 · 多目标智能体分析透视大屏（登录默认落地页）。
  *
- * 布局严格对齐 V3 原型：三行（56px 顶栏 / 四列主区 / 216px 底栏）；数据面
- * useInsightFeed 单聚合接口 1s 轮询，渲染渠道严格划分：目标队列/威胁矩阵
- * 行身份 ← 航迹窗口实时、W2 ← 意图算子、W3 ← 威胁算子、综合态势+告警 ←
+ * 布局对齐 V3 原型（三行：顶栏 / 四列主区 / 底栏），根高锚定 vben 内容区
+ * 实测高度变量 + 全轨道 clamp 弹性化——任何窗口尺寸页面级不出滚动条，溢出
+ * 一律退化为面板内自滚；数据面 useInsightFeed 单聚合接口 1s 轮询，渲染渠道
+ * 严格划分：目标队列行身份 ← 航迹窗口实时、W2 ← 意图算子、W3 ← 威胁算子、综合态势+告警 ←
  * 态势卡、W1 ← 研判轮 trace 聚合、海图 tracks ← 仿真推送、W7 ← 算子流水；
  * W4/W5/W6 为壳空态。L1 Trace 全屏覆盖层挂根容器（顶栏按钮打开，组件内
  * 部 5s 轻量轮询 + Esc 关闭，关闭即卸载停止轮询）。
@@ -37,13 +37,14 @@ const {
   scenario,
   pipeline,
   supervisor,
+  targetHistory,
   roundTs,
   intentByTid,
   threatByTid,
   effectiveFocusTid,
+  focusTarget,
   focusIntent,
   focusThreat,
-  focusFeatures,
   setFocus,
 } = useInsightFeed();
 
@@ -62,7 +63,7 @@ const traceOpen = ref(false);
     />
 
     <div class="main">
-      <!-- 列1：目标队列 + 威胁矩阵 -->
+      <!-- 列1：目标队列 -->
       <div class="col col--queue">
         <HudShellPanel title="目标队列">
           <TargetQueue
@@ -74,29 +75,23 @@ const traceOpen = ref(false);
             @select="setFocus"
           />
         </HudShellPanel>
-        <HudShellPanel title="威胁矩阵 · 目标×因子热力">
-          <ThreatMatrix
-            :color-map="targetColorMap"
-            :focus-tid="effectiveFocusTid"
-            :targets="targets"
-            :threat-by-tid="threatByTid"
-            @select="setFocus"
-          />
-        </HudShellPanel>
       </div>
 
-      <!-- 列2：W2 意图识别 + W3 威胁评估 -->
+      <!-- 列2：W2 意图研判 + W3 威胁评估 -->
       <div class="col">
         <IntentWindow
           :has-round="pipeline !== null"
+          :history-map="targetHistory"
           :result="focusIntent"
           :round-ts="roundTs"
+          :target="focusTarget"
         />
         <ThreatWindow
-          :features="focusFeatures"
           :has-round="pipeline !== null"
+          :history-map="targetHistory"
           :result="focusThreat"
           :round-ts="roundTs"
+          :target="focusTarget"
         />
       </div>
 
@@ -115,7 +110,6 @@ const traceOpen = ref(false);
         </HudShellPanel>
         <HudShellPanel agent="Supervisor" id="W1" title="主控智能体调度">
           <SupervisorPanel
-            :broadcasts="supervisor.broadcasts"
             :color-map="targetColorMap"
             :demand-tasks="supervisor.demand_tasks"
             :pipeline="pipeline"
@@ -236,13 +230,18 @@ const traceOpen = ref(false);
 
   position: relative;
   display: grid;
-  grid-template-rows: 56px minmax(0, 1fr) 216px;
+  /* 底栏弹性：常规 21dvh≈199~216px，矮窗降至 120px 下限（W7 表格内部滚动） */
+  grid-template-rows: 56px minmax(0, 1fr) clamp(120px, 21dvh, 216px);
   gap: 8px;
   box-sizing: border-box;
   padding: 8px;
-  /* 常规间距卡片（对齐 views/simulation 布局范式）：vben 内容区默认 padding
-     之内，深色 HUD 呈圆角卡片落于页面底色；height:100% 依赖 main 确定高度 */
-  height: 100%;
+  /* vben 布局链高度断裂（vben-layout 根 min-h-full 高度随内容增长，main 无
+     min-height:0），height:100% 退化为内容高度 → 矮视口下 html 出垂直滚动条。
+     改锚内容区运行时实测高度变量（use-layout-style ResizeObserver 写入 :root，
+     = 100dvh - header 50 - tabbar 38 - padding 0）；变量缺席（首帧未写入）
+     时 fallback 数值版等价公式兜底。根容器锁进视口后，一切溢出由各面板
+     内部 overflow 兜底，页面级永不出现滚动条 */
+  height: var(--vben-content-height, calc(100dvh - 88px));
   border-radius: 8px;
   overflow: hidden;
   font-size: 13px;
@@ -250,9 +249,15 @@ const traceOpen = ref(false);
   background: var(--bg1);
 }
 
+/* 四列 clamp 弹性：大视口封顶于 V3 原型宽（252/322），窄窗按 dvw 降档至
+   下限（200/230，合计 ~712px），中心列 minmax(0,1fr) 吃掉全部剩余/收缩 */
 .main {
   display: grid;
-  grid-template-columns: 252px 322px minmax(0, 1fr) 322px;
+  grid-template-columns:
+    clamp(200px, 16dvw, 252px)
+    clamp(230px, 19dvw, 322px)
+    minmax(0, 1fr)
+    clamp(230px, 19dvw, 322px);
   gap: 8px;
   min-height: 0;
 }
@@ -264,13 +269,15 @@ const traceOpen = ref(false);
   min-height: 0;
 }
 
+/* 目标队列独占整列（显式 minmax(0,1fr) 防单行 auto 被卡片内容撑破） */
 .col--queue {
-  grid-template-rows: minmax(0, 1fr) 172px;
+  grid-template-rows: minmax(0, 1fr);
 }
 
-/* W1 面板：纵向堆叠（统计条+矩阵+播报+垂直任务流水）需 ~340px，海图相应压缩 */
+/* W1 面板：纵向堆叠（统计条+矩阵+播报+垂直任务流水）常规 36dvh≈340px 封顶，
+   矮窗降至 220px 下限（矩阵/任务流水各自内部滚动） */
 .col--center {
-  grid-template-rows: minmax(0, 1fr) 340px;
+  grid-template-rows: minmax(0, 1fr) clamp(220px, 36dvh, 340px);
 }
 
 .footer {
@@ -278,11 +285,5 @@ const traceOpen = ref(false);
   grid-template-columns: 1.2fr 1fr;
   gap: 8px;
   min-height: 0;
-}
-
-@media (max-width: 1600px) {
-  .main {
-    grid-template-columns: 225px 290px minmax(0, 1fr) 290px;
-  }
 }
 </style>
