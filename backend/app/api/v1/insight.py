@@ -8,11 +8,13 @@ admin「智能体透视」大屏（views/home/）的**唯一数据入口**：
   L1 Trace 全链路透视（TraceOverlay 打开时 5s 轻量轮询消费）。
 
 数据源：
-- ``simulation_state.snapshot(since=-1, limit=1)``：tracks 航迹快照 /
-  latest_card 态势卡 / 剧本心跳（events 窗口恒 1 条最小化体积，本端点
-  不消费 events 增量）
-- ``track_registry.snapshot()``：航迹窗口目标（W1 矩阵行/目标队列身份
-  基座——与研判链 graph 同源，纯内存零 IO 每拍直调）
+- ``simulation_state.snapshot(since=-1, limit=1)``：latest_card 态势卡 /
+  剧本心跳（events 窗口恒 1 条最小化体积，本端点不消费 events 增量；
+  tracks 已切航迹窗口——仿真 state 后期整体退役）
+- ``track_registry.snapshot()``：航迹窗口（**含友方**——态势显示需要；
+  研判链入口统一过滤）→ window_targets 每目标最新点（W1 矩阵行/目标
+  队列身份基座）+ tracks 每目标最近 60 点（海图尾迹；与研判链同源，
+  纯内存零 IO 每拍直调，停推后随窗口 TTL 自然消失）
 - ``app/trace``：span 落库后的读路径——overview 消费 a_interface_items
   （agent IN operator/c2 的接口调用类流水）+ alatest_round_outputs /
   arecent_summaries（研判轮全景与 W1 调度摘要，TTL 缓存防轮询放大），
@@ -58,6 +60,26 @@ _pipeline_cache: tuple[float, dict[str, Any]] | None = None
 _HISTORY_CARD_LIMIT = 20
 _HISTORY_TTL_SEC = 10.0
 _history_cache: tuple[float, dict[str, Any]] | None = None
+
+# 海图尾迹每目标点数上限：前端 TRAIL_MAX=40 + 轮询余量（60 点 × N 目标
+# ≈ 数十 KB/拍，兼顾 1s 轮询体积）
+_TRAIL_POINTS_PER_TARGET = 60
+
+
+def _point_dict(tid: str, p: dict) -> dict:
+    """窗口点 → 前端 TrackPoint/WindowTarget 同构 dict（camel 平铺全字段）。"""
+    return {
+        "uuid": tid,
+        "type": p.get("type"),
+        "iff": p.get("iff"),
+        "domain": p.get("domain"),
+        "rcs": p.get("rcs"),
+        "longitude": p.get("longitude"),
+        "latitude": p.get("latitude"),
+        "altitude": p.get("altitude"),
+        "speed": p.get("speed"),
+        "t": p.get("t"),
+    }
 
 
 async def _pipeline_and_supervisor() -> dict[str, Any]:
@@ -113,7 +135,6 @@ async def get_insight_overview(ctx: CurrentUser) -> dict:
         snap = simulation_state.snapshot(since=-1, limit=1)
         data["running"] = snap["running"]
         data["tick"] = snap["tick"]
-        data["tracks"] = snap["tracks"]
         data["card"] = snap["latest_card"]
     except Exception:  # noqa: BLE001 —— 态势节故障不拖垮其余节
         logger.warning("[insight] 态势快照聚合失败", exc_info=True)
@@ -124,25 +145,21 @@ async def get_insight_overview(ctx: CurrentUser) -> dict:
         logger.warning("[insight] 接口流水聚合失败", exc_info=True)
 
     try:
-        # 航迹窗口目标（每 uuid 最新点；friendly 已在 subscriber 入窗前过滤；
-        # 点结构 = UpstreamTargetIncrement camel 平铺：longitude/latitude/
-        # altitude/speed 顶层，name/heading 已随 V1.0 契约删除）
+        # 航迹窗口（含友方——态势显示需要，研判链入口统一过滤）：
+        # - window_targets：每 uuid 最新点（队列/矩阵/W1 身份基座；
+        #   新目标秒级出现不等研判）
+        # - tracks：每 uuid 最近 60 点升序（海图尾迹，前端每拍整段替换式
+        #   消费；停推后随 300s 窗口 TTL 过期，与队列消失节奏对齐）
         snap = await track_registry.snapshot()
         data["window_targets"] = [
-            {
-                "uuid": tid,
-                "type": p.get("type"),
-                "iff": p.get("iff"),
-                "domain": p.get("domain"),
-                "rcs": p.get("rcs"),
-                "longitude": p.get("longitude"),
-                "latitude": p.get("latitude"),
-                "altitude": p.get("altitude"),
-                "speed": p.get("speed"),
-                "t": p.get("t"),
-            }
+            _point_dict(tid, p)
             for tid, pts in snap.items()
             if pts and (p := pts[-1])
+        ]
+        data["tracks"] = [
+            _point_dict(tid, p)
+            for tid, pts in snap.items()
+            for p in pts[-_TRAIL_POINTS_PER_TARGET:]
         ]
     except Exception:  # noqa: BLE001 —— 窗口节故障不拖垮其余节
         logger.warning("[insight] 航迹窗口快照聚合失败", exc_info=True)

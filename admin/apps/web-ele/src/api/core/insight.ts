@@ -125,7 +125,7 @@ export namespace InsightApi {
     /** 高度 m */
     altitude?: number;
     domain?: string;
-    /** unknown|hostile（friendly 已在 subscriber 入窗前过滤） */
+    /** unknown|hostile|friendly（友方入窗参与显示，不参与研判——前端专态占位） */
     iff?: string;
     /** 纬度（度） */
     latitude?: number;
@@ -222,7 +222,8 @@ export namespace InsightApi {
     supervisor?: SupervisorDigest;
     /** 聚合时刻（北京 ISO） */
     ts?: string;
-    /** 航迹快照（海图数据源，与 card 无关的独立数据面） */
+    /** 航迹窗口每目标最近 60 点升序（含友方；海图尾迹数据源，替换式消费；
+     *  停推后随窗口 TTL 过期与目标队列同步消失） */
     tracks?: SimulationApi.TrackPoint[];
     tick?: number;
     /** 航迹窗口目标（目标队列/矩阵/W1 行身份基座） */

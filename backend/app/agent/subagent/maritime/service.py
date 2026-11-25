@@ -14,6 +14,7 @@ from app.agent.subagent.maritime.exceptions import (
     wrap_unknown,
 )
 from app.agent.subagent.maritime.graph import get_maritime_app
+from app.agent.tool._shared.operators import research_targets_from_snap
 from app.agent.tracks.window import track_registry
 from app.core.config import settings
 from app.core.time import now_bj_aware
@@ -73,7 +74,9 @@ async def ainvoke_maritime() -> dict:
         }
     抛出：MaritimeNoDataError（窗口无目标）/ MaritimeTimeoutError / MaritimeUnknownError
     """
-    tids = await track_registry.target_ids()
+    # 判空目标 = 研判目标（共享构造滤友方与 <2 点）：全窗只剩友方时正确走
+    # 无数据路径，不打无效研判轮
+    tids = [t["uuid"] for t in research_targets_from_snap(await track_registry.snapshot())]
     if not tids:
         raise MaritimeNoDataError(f"时间窗 {settings.tracks_window_sec}s 内无任何目标航迹")
 

@@ -283,6 +283,23 @@ async def build_target_schema(target_id: str) -> Optional[dict]:
     return schema_from_points(target_id, points)
 
 
+def research_targets_from_snap(snap: dict[str, list[dict]]) -> list[dict]:
+    """研判目标构造（graph.prepare / refresh_maritime / op_situation_synthesis
+    / maritime.service 共用单一真相源）：逐目标组 {uuid, schema, latest}，
+    跳过 <2 点与友方目标。
+
+    友方（iff=friendly）入窗参与态势显示（目标队列/海图尾迹），但不参与
+    研判链（意图/威胁/态势/方案）——过滤集中在此，研判入口不各自散滤防漏。
+    """
+    targets = []
+    for tid, pts in snap.items():
+        schema = schema_from_points(tid, pts)
+        if schema is None or schema.get("iff") == "friendly":
+            continue
+        targets.append({"uuid": tid, "schema": schema, "latest": pts[-1]})
+    return targets
+
+
 async def af_assess_intent(target: dict, scenario: dict) -> dict:
     """意图研判算子（E1~E6 BPA + D-S 融合 + BetP）。"""
     return await _acall(

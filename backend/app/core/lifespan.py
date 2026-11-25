@@ -596,11 +596,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 logger.exception("failed to build agent at startup")
                 app.state.agent = None
 
-            # 主控 agent 模块级引用：tracks 后台激活 task 无 Request，
-            # 拿不到 app.state——装配完立即注入（失败 None → 激活降级跳过）
-            from app.agent.tracks.activator import set_auto_agent
-            set_auto_agent(app.state.agent)
-
             # 主控调度变体（定时激活）：no-thinking + 共享 checkpointer +
             # 仅挂研判轮工具（用户裁定）——用户实例全工具集不动，结构性隔离；
             # 构建失败注入 None（激活跳拍，不做直调兜底——防双路径）
@@ -687,7 +682,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             supervisor_timer_task = asyncio.create_task(run_supervisor_timer())
             logger.info(
                 "supervisor timer started (interval=%ss, auto_activation=%s)",
-                settings.tracks_maritime_interval_sec,
+                settings.tracks_supervisor_activation_interval_sec,
                 settings.tracks_auto_activation_enabled,
             )
 
@@ -765,9 +760,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         except Exception:
             logger.exception("agent build failed")
             app.state.agent = None
-        # 降级路径同样注入主控引用（None 也要注入：清掉上次引用）
-        from app.agent.tracks.activator import set_auto_agent
-        set_auto_agent(app.state.agent)
         yield
 
     # 关闭 Redis 连接池

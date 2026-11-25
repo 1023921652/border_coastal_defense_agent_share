@@ -17,7 +17,7 @@ import {
 import JsonTreeView from './JsonTreeView.vue';
 
 /**
- * L1 Trace 全链路透视覆盖层：指控推航迹 → 研判 → 算子 → 推卡 → 方案 →
+ * 链路追踪（L1 Trace）全链路透视覆盖层：指控推航迹 → 研判 → 算子 → 推卡 → 方案 →
  * 简报，每轮链路（trace）的全部 span 流水。
  *
  * 数据三端点轻量轮询（5s）：traces 列表 + 选中链路 spans（span 数变化才
@@ -197,12 +197,20 @@ function nodeBadge(list: InsightApi.TraceSpan[]): NodeBadge {
   return roundDone.value ? 'done' : 'run';
 }
 
+/** L1 不展示的 span（研判轮内部叙事节点，语义不属「链路支撑」）；
+ *  数据仍落库供 W1 轮流水与 atraces 根摘要消费——仅展示层过滤 */
+const HIDDEN_IFACES = new Set([
+  'activate_situation_agent',
+  'maritime_analyze',
+  'maritime_round',
+]);
+
 /** 管线树结构（两级嵌套，镜像 W1 三层任务层级）：根「主控智能体调度」
  *  直属 activation/dispatch 叶 + 嵌套海防研判、态势分析两个第二层节点；
  *  Ⅳ~Ⅵ 方案/监控/复盘独立链路平铺。Ⅴ 任务监控智能体暂无数据源恒
  *  idle 置灰，未来接入执行链路打点后自动点亮——节点恒渲染保结构稳定；
- *  轮次根/研判收尾/想定拉取/激活叙事类 span 归尾部「链路支撑」other
- *  桶不丢失 */
+ *  想定拉取/激活叙事类 span 归尾部「链路支撑」other 桶不丢失
+ *  （HIDDEN_IFACES 三项研判轮内部节点直接跳过不展示） */
 const PIPELINE_NODES = [
   {
     key: 'supervisor',
@@ -291,7 +299,12 @@ const tree = computed<TreeNode[]>(() => {
   const other: InsightApi.TraceSpan[] = [];
   for (const s of filteredSpans.value) {
     const o = owner.get(s.interface ?? '');
-    if (!o) other.push(s);
+    if (!o) {
+      // 研判轮内部叙事节点不进「链路支撑」桶（roundDone 判定走原始
+      // spans 列表，不受此处过滤影响）
+      if (HIDDEN_IFACES.has(s.interface ?? '')) continue;
+      other.push(s);
+    }
     else if (o.childKey) kids.get(`${o.nodeKey}.${o.childKey}`)?.push(s);
     else own.get(o.nodeKey)?.push(s);
   }
@@ -446,7 +459,7 @@ function barPos(s: InsightApi.TraceSpan): { left: string; width: string } {
   <div class="trace-overlay">
     <header class="tr-head">
       <div class="tr-head__title">
-        <b>L1 TRACE</b>
+        <b>链路追踪</b>
         <span>全链路透视 · 主控智能体调度 → 海防研判智能体 → 态势分析智能体 → 方案生成智能体 → 任务监控智能体 → 任务复盘智能体</span>
       </div>
 
@@ -474,7 +487,7 @@ function barPos(s: InsightApi.TraceSpan): { left: string; width: string } {
         5s 轮询
       </span>
       <button class="tr-head__close" type="button" @click="emit('close')">
-        关闭 ESC
+        关闭
       </button>
     </header>
 
@@ -671,17 +684,13 @@ function barPos(s: InsightApi.TraceSpan): { left: string; width: string } {
             </dd></div>
             <div v-if="detail.trace_id"><dt>链路</dt><dd class="num">{{ detail.trace_id }}</dd></div>
           </dl>
-          <p v-if="detail.input_summary" class="tr-detail__summary">
-            <b>入</b>{{ detail.input_summary }}
-          </p>
-          <p v-if="detail.output_summary" class="tr-detail__summary">
-            <b>出</b>{{ detail.output_summary }}
-          </p>
           <p v-if="detail.error" class="tr-detail__summary is-fail">
             <b>错</b>{{ detail.error }}
           </p>
           <div class="tr-detail__json">
-            <JsonTreeView :data="detail.payload ?? null" />
+            <!-- payload 摊平渲染（对话面 span 的 SystemMessage/HumanMessage/
+                 ToolMessage/AIMessage 等键即顶层键） -->
+            <JsonTreeView :data="{ ...(detail.payload ?? {}) }" />
           </div>
         </template>
         <p v-else class="tr-detail__empty">点击左侧 span 查看完整过程数据（request / response）</p>
@@ -734,15 +743,21 @@ function barPos(s: InsightApi.TraceSpan): { left: string; width: string } {
 }
 
 .tr-head__title span {
-  font-size: 10px;
+  margin-top: 4px; /* 主副标题纵向间距 */
+  padding-left: 4px; /* 副标题相对主标题左缘微缩进 */
+  font-size: 12px;
   letter-spacing: 1px;
-  color: var(--txt-faint);
+  color: var(--txt-dim);
+  white-space: nowrap; /* 六智能体流程名单行完整展示（核心叙事） */
 }
 
 .tr-head__select {
-  flex: 1;
-  min-width: 0;
-  max-width: 520px;
+  flex: 0 1 auto;
+  /* 左右 auto 平分剩余空间：下拉框落在副标题右端与「5s 轮询」之间正中；
+     空间不足时 auto 归零退化为紧排 */
+  margin: 0 auto;
+  min-width: 180px;
+  max-width: 360px;
   padding: 3px 8px;
   font-size: 11px;
   color: var(--txt);

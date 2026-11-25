@@ -68,15 +68,27 @@ def record_span(
     response: Optional[dict] = None,
     error: Optional[str] = None,
     attributes: Optional[dict] = None,
+    flat: Optional[dict] = None,
     trace_id: Optional[str] = None,
 ) -> None:
     """记一条 span。纯内存永不抛；trace_id 显式参数优先，否则自动取当前
-    上下文（无则散 span——链路异常路径记录时 contextvar 可能已退出 scope）。"""
+    上下文（无则散 span——链路异常路径记录时 contextvar 可能已退出 scope）。
+
+    flat：对话面 span 平铺通道——SystemMessage/HumanMessage/ToolMessage/
+    AIMessage 等消息键与元属性（trigger/thread_id）同层直入 payload 顶层
+    （前端详情摊平渲染下即用户所见的顶层键）。与 request/response/
+    attributes 互斥（调用方语义二选一）；同传时 flat 优先、其余忽略。
+    """
     global _DROP_COUNT, _DROP_WARNED
     try:
         if not settings.trace_enabled:
             return
-        had_payload = request is not None or response is not None or attributes is not None
+        had_payload = (
+            flat is not None
+            or request is not None
+            or response is not None
+            or attributes is not None
+        )
         span = {
             "trace_id": trace_id or trace_context.current_trace(),
             "stage_no": stage_no,
@@ -90,10 +102,11 @@ def record_span(
             "input_summary": _truncate(input_summary, _SUMMARY_MAX),
             "output_summary": _truncate(output_summary, _SUMMARY_MAX),
             "error_text": _truncate(error, _ERROR_MAX),
-            # 序列化推迟到 flush（后台）；调用方约定对 request/response 只读
+            # 序列化推迟到 flush（后台）；调用方约定对 request/response/flat 只读
             "request": request,
             "response": response,
             "attributes": attributes,
+            "flat": flat,
             "had_payload": had_payload,
             "ts": now_bj_naive(),
         }
@@ -114,12 +127,20 @@ def record_span(
 
 
 def _build_payload(span: dict) -> Optional[dict]:
-    """flush 时组装 payload_json（含截断防护：超限逐级丢 attributes → response）。"""
-    keys = ("request", "response", "attributes")
+    """flush 时组装 payload_json（含截断防护：超限逐级丢 attributes → response）。
+
+    flat 通道优先：对话面 span（消息键平铺）浅拷起底——降载 pop 不污染
+    调用方原 dict（span 存引用范式）；flat 无 attributes/response 可丢，
+    极端超限直接落截断标记（对话面合计 <100KB，1MB 上限远够）。
+    """
+    keys = ("request", "response", "attributes", "flat")
     if not any(span.get(k) is not None for k in keys):
         return None
     max_bytes = settings.trace_span_json_max_bytes
-    payload = {k: span[k] for k in keys if span.get(k) is not None}
+    if span.get("flat") is not None:
+        payload = dict(span["flat"])
+    else:
+        payload = {k: span[k] for k in keys[:-1] if span.get(k) is not None}
     if span.get("error_text"):
         payload["error"] = span["error_text"]
     # 逐级降载：全量 → 丢 attributes → 丢 response → 只留 request 截断标记

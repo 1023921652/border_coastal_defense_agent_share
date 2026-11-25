@@ -31,7 +31,7 @@ from app.agent.tool._shared.operators import (
     af_assess_intent,
     af_assess_situation,
     af_evaluate_threat,
-    schema_from_points,
+    research_targets_from_snap,
 )
 from app.c2.client import aget_scenario
 from app.agent.tracks.window import track_registry
@@ -80,11 +80,9 @@ async def refresh_maritime_assessment() -> str:
     logger.info("refresh_maritime_assessment called")
     try:
         snap = await track_registry.snapshot()
-        targets = []
-        for tid, pts in snap.items():
-            schema = schema_from_points(tid, pts)
-            if schema is not None:
-                targets.append({"uuid": tid, "schema": schema, "latest": pts[-1]})
+        # 研判目标构造（共享单一真相源，与 graph.prepare 同源）：友方入窗
+        # 参与显示但不参与研判
+        targets = research_targets_from_snap(snap)
         if not targets:
             return "时间窗内无航迹数据（可能长时间无目标上报），无最新研判可言"
 

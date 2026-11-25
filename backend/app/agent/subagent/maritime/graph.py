@@ -19,7 +19,8 @@ START → prepare → scenario（想定上下文预取）→ [Send×N] intent �
   海防智能体（LLM）凭 checkpoint 对话记忆（maritime-auto thread
   历史消息中的历轮矩阵与研判结论）与当轮态势对比产出四段研判文案
   （每轮必推；失败 → ai_assess=None 前端不打 AI 标签，card 必推）
-  → 装配卡片 → publish → 回写主控记忆
+  → 装配卡片 → publish（结论 md 随 graph 返回值透出，由 run_maritime_round
+  工具返回主控变体历史）
 - 图配 Redis checkpointer（namespace checkpoints:subagent:maritime-graph，
   **每轮唯一 thread_id** 快照）：仅调试回看 state 用——无会话语义，每轮仍
   空 state 全量解算（同 thread 会叠加旧 state，merge_dicts reducer 累积旧
@@ -45,14 +46,13 @@ from app.agent.subagent.maritime.assembly import (
     build_matrix,
     fallback_synthesis,
 )
-from app.agent.subagent.maritime.bridge import writeback_to_supervisor
 from app.agent.subagent.maritime.state import MaritimeState
 from app.agent.tool._shared.exceptions import OperatorError
 from app.agent.tool._shared.operators import (
     af_assess_intent,
     af_assess_situation,
     af_evaluate_threat,
-    schema_from_points,
+    research_targets_from_snap,
 )
 from app.c2.client import aget_scenario
 from app.agent.tracks.window import track_registry
@@ -68,16 +68,12 @@ _operator_sem = asyncio.Semaphore(settings.maritime_operator_concurrency)
 
 
 async def prepare_node(state: MaritimeState) -> dict:
-    """时间窗快照 → targets 列表（TargetSchema 组装 + 最新增量点；<2 点跳过）。"""
+    """时间窗快照 → targets 列表（TargetSchema 组装 + 最新增量点；<2 点与友方跳过）。"""
     t0 = time.perf_counter()
     snap = await track_registry.snapshot()
-    targets = []
-    for tid, pts in snap.items():
-        # 抽取该目标的公用属性，航迹点以列表形式展示
-        schema = schema_from_points(tid, pts)
-        if schema is None:
-            continue
-        targets.append({"uuid": tid, "schema": schema, "latest": pts[-1]})
+    # 研判目标构造（共享单一真相源）：友方（iff=friendly）入窗参与态势
+    # 显示（队列/海图尾迹）但不参与研判链——过滤集中共享函数防漏
+    targets = research_targets_from_snap(snap)
     # 阶段Ⅰ 航迹接入 span：全量窗口快照入 payload（L1 树「航迹窗口」节点数据源；
     # 放 request 键——payload 降载顺序丢 attributes→response，request 保留最久）
     recorder.record_span(
@@ -112,10 +108,9 @@ async def scenario_node(state: MaritimeState) -> dict:
             duration_ms=(time.perf_counter() - t0) * 1000,
             input_summary="预取海防想定（c2 / 本地兜底）",
             output_summary=str(scenario.get("name") or "海防想定"),
-            request={"scenario_name": scenario.get("name"),
-                     "enemy_side": scenario.get("enemySide"),
-                     "zone_count": len(scenario.get("zones") or []),
-                     "asset_count": len(scenario.get("assets") or [])},
+            # 完整想定原文（name/border/zones/assets 全量；aget_scenario
+            # 已 deepcopy，存引用安全）
+            response=scenario,
         )
     except Exception as e:  # pragma: no cover - client 永不抛的防御分支
         logger.warning("[maritime] 想定上下文预取异常：%s", e)
@@ -209,6 +204,7 @@ async def assemble_node(state: MaritimeState) -> dict:
     态势算子直调全量目标（预计算映射只传 ok 结果，failed 目标由算子内部
     重算——毫秒级，换取 synthesis 与 matrix 的等级口径一致）。
     """
+    # 包含目标意图、威胁、运动特征的研判矩阵
     matrix = build_matrix(state["targets"], state["intent_results"], state["threat_results"])
     # 威胁全部收敛、态势装配开始前——叙事上正是海防研判智能体激活态势分析智能体的时刻
     _record_activate(matrix)
@@ -237,7 +233,7 @@ async def assemble_node(state: MaritimeState) -> dict:
     return {"matrix": matrix, "synthesis": synthesis, "card_targets": card_targets}
 
 
-# ============ analyze_node：态势分析智能体（AI 文案 + 最终卡片 + 推送 + 回写主控） ============
+# ============ analyze_node：态势分析智能体（AI 文案 + 最终卡片 + 推送） ============
 
 
 # ============ 威胁跃变自动推方案（接口文档 3.3.1「威胁上升自动推送」） ============
@@ -303,7 +299,7 @@ async def _maybe_auto_coa(matrix: dict, synthesis: dict) -> None:
 
 
 async def analyze_node(state: MaritimeState) -> dict:
-    """态势分析智能体文案 → 装配卡片 → publish → 回写主控记忆 + 威胁跃变探测。
+    """态势分析智能体文案 → 装配卡片 → publish + 威胁跃变探测（结论 md 透出）。
 
     全局威胁等级由态势综合算子 globalThreatLevel 确定性承载（P0/P1/P2
     映射已随 V1.0 契约退役）。智能体凭自身 checkpoint 对话记忆（situation-auto
@@ -312,7 +308,7 @@ async def analyze_node(state: MaritimeState) -> dict:
     才写；记忆中无历史时只出【全局态势】段自然降级）；成功轮把结论注入
     consult 记忆（maritime-auto）。
     失败 → agent_result=None → headline 模板降级 + ai_assess=None（前端
-    不打 AI 标签），card 必推；回写失败仅 WARN；自动推方案 fire-and-forget
+    不打 AI 标签），card 必推；自动推方案 fire-and-forget
     不阻塞本轮返回。
     """
     matrix = state.get("matrix") or {}
@@ -327,7 +323,6 @@ async def analyze_node(state: MaritimeState) -> dict:
         synthesis=synthesis,
         agent_result=agent_result,
     )
-    await writeback_to_supervisor(card, analysis_md)
     await _maybe_auto_coa(matrix, synthesis)
     # 阶段Ⅲ 态势综合·研判收尾 span：AI 文案降级态 + 推卡（算子调用另有 span）
     recorder.record_span(

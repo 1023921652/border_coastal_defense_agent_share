@@ -8,6 +8,10 @@ import { ZONE_KIND_LABELS } from '../constants/insight';
  * 网格 → 旋转扫描线 → 警戒海域（想定 zones 多边形 + 基线折线）→ 尾迹 →
  * 目标标记（焦点亮/背景暗 + 十字脉冲 + ⚠ 告警）；点击最近目标置焦点。
  *
+ * 视角双模式：默认自动 fit（目标∪防区∪基线居中，满宽跨度上限 80km 防
+ * 缩太小）；拖动/滚轮/缩放按钮任一操作进入用户接管模式（userView），
+ * 居中按钮置回 null 恢复自动跟随。拖动超 3px 阈值才算拖动（不误触点击）。
+ *
  * 数据契约 V1.0：tracks/zones/border 均为经纬度（度）——入口统一投影为
  * 局部 km 平面（x 东 y 北，原点 121.62E/31.20N 指挥所，与 backend
  * script/knowledge 投影常数同源），绘制层全部消费 km。目标身份色取
@@ -45,6 +49,13 @@ const BASE_X = 30;
 const BASE_Y = 25;
 const TRAIL_MAX = 40;
 const HIT_RADIUS_PX = 14;
+/** 自动 fit 视口跨度上限 km（超出按该跨度居中——防大范围想定把目标缩成不可辨的点） */
+const FIT_MAX_SPAN_KM = 80;
+/** 用户缩放视口满宽跨度下/上限 km */
+const SPAN_MIN_KM = 0.5;
+const SPAN_MAX_KM = 400;
+/** 位移超过该值（px）视为拖动，否则算点击 */
+const DRAG_THRESHOLD_PX = 3;
 
 // --- 经纬度 → 局部 km 投影（与 backend app/c2/knowledge.py 常数同源） ---
 const ORIGIN_LON = 121.62;
@@ -66,6 +77,22 @@ const canvasRef = ref<HTMLCanvasElement>();
 const trailMap = new Map<string, Array<{ x: number; y: number }>>();
 /** 最近一帧 km→px 映射（点击命中换算用） */
 let view = { cx: 0, cy: 0, scale: 1, w: 1, h: 1 };
+/**
+ * 用户接管视角（非 null 时 draw 采用，rAF 直读非响应式）：拖动/滚轮/缩放
+ * 按钮任一操作进入；居中按钮置回 null 恢复自动 fit。
+ */
+let userView: null | { cx: number; cy: number; scale: number } = null;
+/** 拖动中（cursor 样式切换） */
+const panning = ref(false);
+/** 本次按下是否发生了拖动（拦截拖动结束误触的 click） */
+let dragMoved = false;
+/** 拖动起点快照（px 屏幕坐标 + 起算视角中心） */
+let dragStart: null | {
+  cx: number;
+  cy: number;
+  px: number;
+  py: number;
+} = null;
 /** 最近一帧目标屏幕坐标（命中检测） */
 const screenPos = new Map<string, { sx: number; sy: number }>();
 
@@ -80,11 +107,12 @@ function targetColor(uuid: string): string {
   return props.colorMap?.get(uuid) ?? '#00E5FF';
 }
 
-// --- 尾迹维护：watch tracks 引用变化（每拍新数组；经纬度投影入迹） ---
+// --- 尾迹维护：watch tracks 引用变化（后端每拍给窗口式「每目标最近 N 点」，
+// 替换式重建尾迹——追加式会跨拍重复叠点；目标消失（窗口 TTL 过期）整条删除 ---
 watch(
   () => props.tracks,
   (list) => {
-    const alive = new Set<string>();
+    const byUuid = new Map<string, Array<{ x: number; y: number }>>();
     for (const t of list ?? []) {
       if (
         !t ||
@@ -93,14 +121,18 @@ watch(
       ) {
         continue;
       }
-      alive.add(t.uuid);
-      const arr = trailMap.get(t.uuid) ?? [];
+      const arr = byUuid.get(t.uuid) ?? [];
       arr.push({ x: lonToX(t.longitude), y: latToY(t.latitude) });
-      if (arr.length > TRAIL_MAX) arr.splice(0, arr.length - TRAIL_MAX);
-      trailMap.set(t.uuid, arr);
+      byUuid.set(t.uuid, arr);
+    }
+    for (const [uuid, arr] of byUuid) {
+      trailMap.set(
+        uuid,
+        arr.length > TRAIL_MAX ? arr.slice(-TRAIL_MAX) : arr,
+      );
     }
     for (const id of trailMap.keys()) {
-      if (!alive.has(id)) trailMap.delete(id);
+      if (!byUuid.has(id)) trailMap.delete(id);
     }
   },
 );
@@ -187,9 +219,33 @@ function computeView() {
   view = {
     cx: (minX + maxX) / 2,
     cy: (minY + maxY) / 2,
-    scale: Math.min(w / (maxX - minX), h / (maxY - minY)),
+    // fit 结果加下限：满宽跨度不超过 FIT_MAX_SPAN_KM（不缩太小看不清）
+    scale: Math.max(
+      Math.min(w / (maxX - minX), h / (maxY - minY)),
+      w / FIT_MAX_SPAN_KM,
+    ),
     w,
     h,
+  };
+}
+
+/** 用户缩放边界：按满宽跨度 km 语义换算 scale 上下限（w 未就绪按 1 兜底防除零） */
+function clampScale(s: number): number {
+  const w = view.w || 1;
+  return Math.min(Math.max(s, w / SPAN_MAX_KM), w / SPAN_MIN_KM);
+}
+
+/** 锚点保持缩放：屏幕 (px,py) 指向的 km 点缩放前后不动；非法输入直接返回 */
+function zoomAt(px: number, py: number, factor: number) {
+  const scale = clampScale((userView?.scale ?? view.scale) * factor);
+  if (!Number.isFinite(scale) || scale <= 0) return;
+  const ax = view.cx + (px - view.w / 2) / view.scale;
+  const ay = view.cy - (py - view.h / 2) / view.scale;
+  if (!Number.isFinite(ax) || !Number.isFinite(ay)) return;
+  userView = {
+    cx: ax - (px - view.w / 2) / scale,
+    cy: ay + (py - view.h / 2) / scale,
+    scale,
   };
 }
 
@@ -204,8 +260,10 @@ function kmToPx(x: number, y: number) {
 function drawGrid(ctx: CanvasRenderingContext2D) {
   ctx.strokeStyle = 'rgba(0, 229, 255, 0.06)';
   ctx.lineWidth = 1;
-  const kmPerPx = 1 / view.scale;
-  const stepKm = kmPerPx > 8 ? 10 : 5;
+  // 网格步长自适应：满宽跨度内约 16 格以内（缩放跨度 0.5~400km 均有合适刻度）
+  const spanKm = view.w / view.scale;
+  const stepKm =
+    [0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50].find((s) => spanKm / s <= 16) ?? 50;
   const x0 = view.cx - view.w / 2 / view.scale;
   const x1 = view.cx + view.w / 2 / view.scale;
   const y0 = view.cy - view.h / 2 / view.scale;
@@ -454,7 +512,12 @@ function draw(now: number) {
   if (!canvas || !ctx) return;
   view.w = canvas.clientWidth;
   view.h = canvas.clientHeight;
-  computeView();
+  if (userView) {
+    // 用户模式：直接采用接管视角（w/h 仍每帧重读，容器 resize 自然适配）
+    view = { ...userView, w: view.w, h: view.h };
+  } else {
+    computeView();
+  }
   ctx.clearRect(0, 0, view.w, view.h);
 
   // 径向渐变背景
@@ -502,7 +565,87 @@ function syncCanvasSize() {
   ctx?.setTransform(dpr, 0, 0, dpr, 0, 0);
 }
 
+/** 事件坐标 → canvas 内局部坐标（rect 缺席返回 null） */
+function canvasPos(
+  e: PointerEvent | WheelEvent,
+): null | { px: number; py: number } {
+  const canvas = canvasRef.value;
+  if (!canvas) return null;
+  const rect = canvas.getBoundingClientRect();
+  return { px: e.clientX - rect.left, py: e.clientY - rect.top };
+}
+
+// --- 拖动平移（Pointer Events 统一鼠标/触摸单指；capture 防移出丢跟） ---
+function onPointerDown(e: PointerEvent) {
+  if (e.button !== 0) return; // 仅主键
+  const pos = canvasPos(e);
+  if (!pos) return;
+  // 以当前视角快照起算（自动模式下即从当前 fit 视角无缝接管）
+  dragStart = {
+    cx: userView?.cx ?? view.cx,
+    cy: userView?.cy ?? view.cy,
+    px: pos.px,
+    py: pos.py,
+  };
+  dragMoved = false;
+  try {
+    canvasRef.value?.setPointerCapture(e.pointerId);
+  } catch {
+    /* capture 失败不致命：pointerup 仍会触发 */
+  }
+}
+
+function onPointerMove(e: PointerEvent) {
+  if (!dragStart) return;
+  const pos = canvasPos(e);
+  if (!pos) return;
+  const scale = userView?.scale ?? view.scale;
+  if (!Number.isFinite(scale) || scale <= 0) return;
+  const dx = pos.px - dragStart.px;
+  const dy = pos.py - dragStart.py;
+  if (!dragMoved && Math.hypot(dx, dy) <= DRAG_THRESHOLD_PX) return;
+  dragMoved = true;
+  panning.value = true;
+  // 屏幕位移 → km（x 东 y 北，屏幕 y 轴反向）
+  userView = {
+    cx: dragStart.cx - dx / scale,
+    cy: dragStart.cy + dy / scale,
+    scale,
+  };
+}
+
+function onPointerEnd() {
+  dragStart = null;
+  panning.value = false;
+}
+
+/** 滚轮缩放（指数步进平滑；deltaMode 非像素模式换算 ×33 防老浏览器跳变） */
+function onWheel(e: WheelEvent) {
+  e.preventDefault(); // 阻止页面滚动
+  const pos = canvasPos(e);
+  if (!pos) return;
+  const delta = e.deltaMode === 0 ? e.deltaY : e.deltaY * 33;
+  zoomAt(pos.px, pos.py, Math.exp(-delta * 0.0015));
+}
+
+function zoomIn() {
+  zoomAt(view.w / 2, view.h / 2, 1.3);
+}
+
+function zoomOut() {
+  zoomAt(view.w / 2, view.h / 2, 1 / 1.3);
+}
+
+/** 居中：退出用户模式，恢复自动 fit 跟随 */
+function recenter() {
+  userView = null;
+}
+
 function onClick(e: MouseEvent) {
+  if (dragMoved) {
+    dragMoved = false;
+    return; // 拖动结束的那次 click 不触发目标选中
+  }
   const canvas = canvasRef.value;
   if (!canvas) return;
   const rect = canvas.getBoundingClientRect();
@@ -526,6 +669,11 @@ onMounted(() => {
   });
   resizeObserver.observe(canvas);
   canvas.addEventListener('click', onClick);
+  canvas.addEventListener('pointerdown', onPointerDown);
+  canvas.addEventListener('pointermove', onPointerMove);
+  canvas.addEventListener('pointerup', onPointerEnd);
+  canvas.addEventListener('pointercancel', onPointerEnd);
+  canvas.addEventListener('wheel', onWheel, { passive: false });
   rafId = requestAnimationFrame(loop);
 });
 
@@ -534,15 +682,41 @@ onUnmounted(() => {
   if (resizeTimer) clearTimeout(resizeTimer);
   resizeObserver?.disconnect();
   resizeObserver = null;
-  canvasRef.value?.removeEventListener('click', onClick);
+  const canvas = canvasRef.value;
+  if (canvas) {
+    canvas.removeEventListener('click', onClick);
+    canvas.removeEventListener('pointerdown', onPointerDown);
+    canvas.removeEventListener('pointermove', onPointerMove);
+    canvas.removeEventListener('pointerup', onPointerEnd);
+    canvas.removeEventListener('pointercancel', onPointerEnd);
+    canvas.removeEventListener('wheel', onWheel);
+  }
+  userView = null;
+  dragStart = null;
+  panning.value = false;
   trailMap.clear();
 });
 </script>
 
 <template>
   <div class="map-wrap">
-    <canvas ref="canvasRef" class="sea-map"></canvas>
-    <span class="map-hint">点击海图目标切换焦点</span>
+    <canvas
+      ref="canvasRef"
+      class="sea-map"
+      :class="{ panning }"
+    ></canvas>
+    <div class="map-ctrl">
+      <button class="mc-btn" title="放大" @click="zoomIn">＋</button>
+      <button class="mc-btn" title="缩小" @click="zoomOut">－</button>
+      <button
+        class="mc-btn"
+        title="居中（恢复自动视角）"
+        @click="recenter"
+      >
+        ⌖
+      </button>
+    </div>
+    <span class="map-hint">拖动平移 · 滚轮缩放 · 点击目标切换焦点</span>
   </div>
 </template>
 
@@ -559,6 +733,47 @@ onUnmounted(() => {
   width: 100%;
   height: 100%;
   cursor: crosshair;
+}
+
+.sea-map.panning {
+  cursor: grabbing;
+}
+
+/* 视角控制按钮组（右上角竖排；canvas 兄弟层不穿透） */
+.map-ctrl {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mc-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  font-family: monospace;
+  font-size: 15px;
+  line-height: 1;
+  color: rgba(216, 230, 245, 0.78);
+  background: rgba(13, 27, 48, 0.72);
+  border: 1px solid rgba(0, 229, 255, 0.35);
+  border-radius: 6px;
+  cursor: pointer;
+  transition:
+    color 0.15s,
+    border-color 0.15s,
+    background 0.15s;
+}
+
+.mc-btn:hover {
+  color: #00e5ff;
+  background: rgba(0, 229, 255, 0.12);
+  border-color: rgba(0, 229, 255, 0.8);
 }
 
 .map-hint {

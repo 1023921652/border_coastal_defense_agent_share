@@ -4,6 +4,7 @@ prompt + model_validate）/ 解析防御 / 降级不抛 / consult 记忆注入�
 纯内存（FakeAgent monkeypatch，不触 Redis/LLM）。"""
 from __future__ import annotations
 
+import copy
 from types import SimpleNamespace
 
 import pytest
@@ -36,6 +37,68 @@ _SYNTHESIS = {
     "globalThreatLevel": "severe", "globalLevelLabel": "严重",
     "mainAttackText": "东侧不明快艇高速抵近指挥中心",
     "priorityOrder": ["T-17", "T-09"],
+}
+
+# synthesis 全量 fixture（targetSummaries 含 intent/threat/featuresSummary
+# 全字段 + 全局三块）——TestUserSynthesisInjection 渠道划分断言用
+_SYNTHESIS_FULL = {
+    "globalThreatLevel": "severe", "globalLevelLabel": "严重",
+    "mainAttackText": "东南(143°)（方向一致性 0.88）",
+    "assetThreats": {"指挥中心": 0.82, "港口": 0.62},
+    "priorityOrder": ["T-17", "T-09"],
+    "alerts": [
+        "红色告警：T-17 威胁指数 0.82（严重），研判意图 攻击突防",
+        "橙色告警：T-09 威胁指数 0.55（重要），研判意图 例行巡逻",
+        "黄色告警：T-21 威胁指数 0.40（一般），研判意图 侦察监视",
+    ],
+    "targetSummaries": [
+        {
+            "uuid": "T-17", "type": "boat", "typeLabel": "船", "iff": "hostile",
+            "intent": {
+                "primaryIntent": "attack", "primaryLabel": "攻击突防",
+                "confidence": 0.86, "margin": 0.35, "uncertainty": 0.12,
+                "ambiguous": False,
+                "betp": {"attack": 0.86, "recon": 0.08, "patrol": 0.03,
+                         "benign": 0.01, "evasion": 0.01, "unknown": 0.01},
+            },
+            "threat": {
+                "threatIndex": 0.82, "threatLevel": "severe", "levelLabel": "严重",
+                "criteria": {"目标能力": 0.62, "作战意图": 0.80,
+                             "逼近态势": 0.75, "要地价值": 0.50},
+                "primaryAsset": "指挥中心",
+            },
+            "featuresSummary": {
+                "domain": "surface", "position": [121.63, 31.21],
+                "altitude": 0.0, "speed": 12.5, "headingDeg": 187.0,
+                "maneuver": "straight", "maneuverLabel": "直线突防",
+                "primaryAsset": {"name": "指挥中心", "range": 4200.0,
+                                 "cpa": 2000.0, "tcpa_s": 340.0, "closing": True},
+                "zone": "核心禁区", "borderParallel": True,
+                "borderDistMean": 3100.0, "bearingFromCenter": "东南(143°)",
+            },
+            "alerts": ["红色告警：T-17 威胁指数 0.82（严重），研判意图 攻击突防"],
+        },
+        {
+            # 精简目标：顺带覆盖单元素 betp（次优省略）/空因子路径
+            "uuid": "T-09", "type": "uav", "typeLabel": "无人机", "iff": "friendly",
+            "intent": {"primaryIntent": "benign", "primaryLabel": "例行巡逻",
+                       "confidence": 0.9, "ambiguous": False,
+                       "betp": {"benign": 0.9}},
+            "threat": {"threatIndex": 0.20, "threatLevel": "low",
+                       "levelLabel": "低", "criteria": {},
+                       "primaryAsset": "指挥中心"},
+            "featuresSummary": {
+                "domain": "air", "position": [121.70, 31.15],
+                "altitude": 800.0, "speed": 30.0, "headingDeg": 270.0,
+                "maneuver": "patrol", "maneuverLabel": "平行巡航",
+                "primaryAsset": {"name": "港口", "range": 8000.0,
+                                 "cpa": 8000.0, "tcpa_s": 600.0, "closing": False},
+                "zone": "外围警戒带", "borderParallel": False,
+                "borderDistMean": None, "bearingFromCenter": "东(88°)",
+            },
+            "alerts": [],
+        },
+    ],
 }
 
 _CARD_JSON = '{"headline": "T-17 快艇突防核心禁区 威胁严重", "synthesis_text": "全域指数抬升，T-17 连续抵近。"}'
@@ -232,6 +295,105 @@ class TestAinvoke:
         assert await sit.ainvoke_situation_agent(_MATRIX, _SYNTHESIS) is None
 
 
+# ============ user 注入渠道（synthesis 全量 + matrix 降级兜底） ============
+
+
+class TestUserSynthesisInjection:
+    def _lines(self, text: str) -> list[str]:
+        return text.splitlines()
+
+    async def test_full_synthesis_injection(self, monkeypatch, _no_writeback):
+        """synthesis 全量渠道：全局三块 + 目标详情块（意图/威胁/运动全字段）；
+        synthesis 全覆盖时矩阵兜底块省略（渠道划分回归守护）。"""
+        matrix = copy.deepcopy(_MATRIX)
+        matrix["T-09"]["status"] = "failed"  # 研判降级目标（synthesis 内部重算覆盖）
+        agent = FakeAgent(reply_text=_CARD_JSON)
+        _stub_situation_agent(monkeypatch, agent)
+        r = await sit.ainvoke_situation_agent(matrix, _SYNTHESIS_FULL)
+        assert r is not None
+        text = _human_text(agent)
+        # 全局块
+        assert "要地威胁：指挥中心 0.82、港口 0.62" in text
+        assert "处置优先级：T-17 > T-09" in text
+        assert "分级告警（3 条）：" in text
+        assert "红色告警：T-17 威胁指数 0.82（严重），研判意图 攻击突防" in text
+        # 详情块 + 兜底块省略
+        assert "目标研判详情（2 目标）：" in text
+        assert "目标研判矩阵" not in text
+        # T-17 行全量字段（数值格式 + m→km 换算 + 次优意图）
+        t17 = next(l for l in self._lines(text) if l.startswith("- T-17"))
+        assert "意图 攻击突防（置信 0.86 次优 recon 0.08）" in t17
+        assert "威胁 0.82（严重） 首要要地 指挥中心" in t17
+        assert "因子 目标能力0.62·作战意图0.80·逼近态势0.75·要地价值0.50" in t17
+        assert "航向187°" in t17 and "高度0m" in t17 and "速度12.5m/s" in t17
+        assert "位置121.630,31.210" in t17 and "@核心禁区" in t17
+        assert "沿基线平行" in t17 and "方位 东南(143°)" in t17
+        assert "CPA 2.0km" in t17 and "TCPA 340s" in t17
+        assert "距要地「指挥中心」4.2km 接近中" in t17
+        assert "距基线 3.1km" in t17
+        assert "（研判降级）" not in t17  # matrix status=ok 不标降级
+        # T-09 研判降级标注（行尾）+ 单元素 betp 次优省略 + 空因子省略
+        t09 = next(l for l in self._lines(text) if l.startswith("- T-09"))
+        assert t09.endswith("（研判降级）")
+        assert "次优" not in t09 and "因子" not in t09
+        assert "距要地「港口」8.0km" in t09  # closing=False 不注「接近中」
+
+    async def test_partial_uncovered_falls_back_to_matrix(
+        self, monkeypatch, _no_writeback
+    ):
+        """synthesis 只覆盖部分目标：未覆盖目标回落矩阵兜底块。"""
+        syn = copy.deepcopy(_SYNTHESIS_FULL)
+        syn["targetSummaries"] = syn["targetSummaries"][:1]  # 只留 T-17
+        agent = FakeAgent(reply_text=_CARD_JSON)
+        _stub_situation_agent(monkeypatch, agent)
+        r = await sit.ainvoke_situation_agent(_MATRIX, syn)
+        assert r is not None
+        text = _human_text(agent)
+        assert "目标研判详情（1 目标）：" in text
+        assert "目标研判矩阵（降级兜底 1 目标）：" in text
+        assert "- T-09" in text
+
+    async def test_no_summaries_full_matrix_fallback(self, monkeypatch, _no_writeback):
+        """synthesis 无 targetSummaries（fallback_synthesis 降级路径）：
+        全量矩阵兜底——与旧版行为一致（现有断言「目标研判矩阵」天然兼容）。"""
+        agent = FakeAgent(reply_text=_CARD_JSON)
+        _stub_situation_agent(monkeypatch, agent)
+        r = await sit.ainvoke_situation_agent(_MATRIX, _SYNTHESIS)
+        assert r is not None
+        text = _human_text(agent)
+        assert "目标研判矩阵（降级兜底 2 目标）：" in text
+        assert "目标研判详情" not in text
+        assert "- T-17" in text and "- T-09" in text
+
+    async def test_alerts_truncated(self, monkeypatch, _no_writeback):
+        """分级告警超 _ALERTS_MAX_LINES 截断标注。"""
+        syn = copy.deepcopy(_SYNTHESIS_FULL)
+        syn["alerts"] = [
+            f"黄色告警：T-xx{i} 威胁指数 0.40（一般），研判意图 侦察监视"
+            for i in range(31)
+        ]
+        agent = FakeAgent(reply_text=_CARD_JSON)
+        _stub_situation_agent(monkeypatch, agent)
+        await sit.ainvoke_situation_agent(_MATRIX, syn)
+        text = _human_text(agent)
+        assert "分级告警（31 条）：" in text
+        assert "仅列前 30，余 1 略" in text
+
+    async def test_targets_truncated(self, monkeypatch, _no_writeback):
+        """目标详情行超 _TARGETS_MAX_LINES 截断标注（matrix 空=无降级标注）。"""
+        syn = copy.deepcopy(_SYNTHESIS_FULL)
+        base = syn["targetSummaries"][0]
+        syn["targetSummaries"] = [
+            {**copy.deepcopy(base), "uuid": f"X-{i:03d}"} for i in range(51)
+        ]
+        agent = FakeAgent(reply_text=_CARD_JSON)
+        _stub_situation_agent(monkeypatch, agent)
+        await sit.ainvoke_situation_agent({}, syn)
+        text = _human_text(agent)
+        assert "目标研判详情（51 目标）：" in text
+        assert "仅列前 50，余 1 略" in text
+
+
 # ============ situation_agent trace span（L1 树「Ⅲ 态势分析智能体」数据源） ============
 
 
@@ -256,12 +418,21 @@ class TestTraceSpan:
         assert span["ok"] is True
         assert span["agent"] == "research" and span["stage_no"] == 3
         assert span["name"] == "态势分析智能体"
-        # request = 注入 LLM 的完整 user 消息（矩阵行 + 综合标签）
-        assert "目标研判矩阵" in span["request"]["user_prompt"]
-        assert "T-17" in span["request"]["user_prompt"]
-        # response = AI 文案两键（与返回值一致）
-        assert span["response"]["headline"] == r["headline"]
-        assert span["response"]["synthesis_text"] == r["synthesis_text"]
+        # 对话面 flat 五键平铺（无工具链路故无 ToolMessage；request/response 弃用）
+        flat = span["flat"]
+        assert span["request"] is None and span["response"] is None
+        assert flat["SystemMessage"] == SITUATION_AGENT_SYSTEM_PROMPT
+        assert "目标研判矩阵" in flat["HumanMessage"]  # 注入 LLM 的完整材料
+        assert "T-17" in flat["HumanMessage"]
+        assert flat["AIMessage"] == _CARD_JSON  # LLM 原始输出
+        assert flat["trigger"] == "timer"
+        assert flat["thread_id"] == "situation-auto"
+        # 键序锁：无工具链路三消息键 + 元属性（对话时序显示序，写侧构造序
+        # 与读侧 aspan_detail 重排双保障）
+        assert list(flat.keys()) == [
+            "SystemMessage", "HumanMessage", "AIMessage", "trigger", "thread_id",
+        ]
+        # DB 列仍写（列表 tooltip 消费；详情 JSON 已不显示）
         assert span["output_summary"] == r["headline"]
 
     async def test_invoke_failure_records_error_span(self, monkeypatch):
@@ -277,7 +448,12 @@ class TestTraceSpan:
             recorder.reset_for_test()
         assert span is not None and span["ok"] is False
         assert "invoke failed" in span["error_text"]
-        assert span["response"] is None
+        # 失败轮对话面：系统提示与注入材料仍在（user 在 try 前构建），AIMessage 无从产出
+        flat = span["flat"]
+        assert flat["SystemMessage"] == SITUATION_AGENT_SYSTEM_PROMPT
+        assert "目标研判矩阵" in flat["HumanMessage"]
+        assert flat["AIMessage"] is None
+        assert span["request"] is None and span["response"] is None
 
     async def test_parse_failure_records_error_span(self, monkeypatch):
         agent = FakeAgent(reply_text="随便聊聊")  # 非 JSON 文本
@@ -290,6 +466,8 @@ class TestTraceSpan:
             recorder.reset_for_test()
         assert span is not None and span["ok"] is False
         assert "校验" in span["error_text"]  # 输出未过 AnalysisCardText 校验
+        # 回复存在只是没过校验 → AIMessage 如实记录 LLM 原始输出
+        assert span["flat"]["AIMessage"] == "随便聊聊"
 
 
 # ============ consult 记忆注入（本设计核心） ============

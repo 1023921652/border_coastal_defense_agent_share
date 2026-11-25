@@ -192,7 +192,7 @@ def _matrix_lines(matrix: dict) -> str:
 
 
 def _fallback_analysis_md(headline: str, matrix: dict, synthesis: dict) -> str:
-    """海防智能体降级时的分析 markdown（模板拼装，仍回写主控——记忆不断档）。"""
+    """海防智能体降级时的分析 markdown（模板拼装，仍随返回值透出——链路不断档）。"""
     return "\n".join([
         f"**{headline}**",
         "",

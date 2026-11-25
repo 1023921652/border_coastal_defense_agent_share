@@ -30,6 +30,8 @@ const props = defineProps<{
   roundTs?: null | string;
   /** 焦点目标（身份行：uuid/类型/敌我；null=窗口无目标） */
   target?: InsightApi_WindowTarget | null;
+  /** 航迹窗口无目标——盖「等待数据接入」空态层（与 hasRound 语义正交） */
+  waiting?: boolean;
 }>();
 type InsightApi_ThreatSpanOut = import('#/api').InsightApi.ThreatSpanOut;
 type InsightApi_WindowTarget = import('#/api').InsightApi.WindowTarget;
@@ -207,7 +209,12 @@ function fmtIdx(v: null | number | undefined): string {
 </script>
 
 <template>
-  <HudShellPanel id="W3" title="威胁评估">
+  <HudShellPanel
+    id="W3"
+    title="威胁评估"
+    :empty="waiting"
+    empty-text="等待数据接入"
+  >
     <template v-if="roundTime" #header-extra>
       <span class="round-ts num" title="研判轮完成时刻">研判 {{ roundTime }}</span>
     </template>
@@ -232,7 +239,11 @@ function fmtIdx(v: null | number | undefined): string {
         </div>
 
         <div v-if="!threat" class="state-note--inline">
-          该目标暂无威胁研判明细（新目标待下轮研判）
+          {{
+            target?.iff === 'friendly'
+              ? '友方目标不参与研判'
+              : '该目标暂无威胁研判明细（新目标待下轮研判）'
+          }}
         </div>
 
         <template v-else>

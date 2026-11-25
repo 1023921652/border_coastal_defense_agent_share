@@ -63,13 +63,13 @@ export const IFF_LABELS: Record<string, string> = {
  *  c2_push_situation 五键与 W1 任务树/用户层级措辞对应（意图/威胁逐目标行
  *  显示「{tid}意图研判」格式），改名须两侧同步） */
 export const OPERATOR_LABELS: Record<string, string> = {
-  supervisor_activation: '定时激活主控智能体',
+  supervisor_activation: '周期激活主控智能体',
   supervisor_dispatch: '调度海防研判智能体',
   scenario_context: '想定上下文拉取',
   assess_intent: '意图研判',
   evaluate_threat: '威胁评估',
   activate_situation_agent: '激活态势分析智能体',
-  assess_situation: '多目标态势分析',
+  assess_situation: '多目标态势装配',
   c2_push_situation: '综合态势推送',
   generate_defense_plan: '方案生成',
   maritime_round: '研判轮次',

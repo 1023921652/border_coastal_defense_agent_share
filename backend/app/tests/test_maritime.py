@@ -53,6 +53,26 @@ def test_merge_dicts_parallel_writes():
     assert merge_dicts({"a": 1}, None) == {"a": 1}
 
 
+# ============ research_targets_from_snap：友方与短窗过滤（研判入口单一真相源） ============
+
+def test_research_targets_from_snap_filters_friendly_and_short():
+    """友方（iff=friendly）与 <2 点目标跳过；latest 为最新点引用。"""
+    from app.agent.tool._shared.operators import research_targets_from_snap
+
+    def _p(t: int, iff: str = "unknown") -> dict:
+        return {"t": t, "uuid": "x", "type": "boat", "iff": iff, "rcs": 1.0,
+                "longitude": 121.6, "latitude": 31.2, "altitude": 0.0,
+                "speed": 5.0, "domain": "surface"}
+
+    hostile = [_p(1, "hostile"), _p(2, "hostile")]
+    friendly = [_p(1, "friendly"), _p(2, "friendly")]
+    snap = {"T-1": hostile, "T-2": friendly, "T-3": [_p(1)]}  # T-3 仅 1 点
+    targets = research_targets_from_snap(snap)
+    assert [t["uuid"] for t in targets] == ["T-1"]
+    assert targets[0]["schema"]["iff"] == "hostile"
+    assert targets[0]["latest"] is hostile[-1]
+
+
 # ============ StateGraph：Send 并行 / barrier / 降级 / 每轮必推 ============
 
 
@@ -85,7 +105,7 @@ class TestMaritimeGraph:
 
     def _install_operator_mocks(self, monkeypatch, fail_targets=(), delay=0.05,
                                 agent_result=None):
-        """mock 算子 + 海防智能体 + 回写 + publish；返回观测记录。
+        """mock 算子 + 海防智能体 + publish；返回观测记录。
 
         agent_result=None 模拟智能体降级（aiAssess=None，无 AI 文案）。
         fake_af_situation 返回 globalThreatLevel=severe（全局等级由算子
@@ -95,7 +115,7 @@ class TestMaritimeGraph:
         from app.agent.subagent.maritime import graph as graph_mod
 
         obs = {"concurrent": 0, "peak": 0, "threat_intents": [],
-               "agent_calls": 0, "writebacks": []}
+               "agent_calls": 0}
 
         # fake 响应体对齐接口文档 V1.0 契约（camel）：featuresSummary 带
         # primaryAsset 嵌套（cpa/tcpa m/s）+ maneuverLabel
@@ -174,10 +194,6 @@ class TestMaritimeGraph:
             obs["agent_calls"] += 1
             return agent_result
 
-        async def fake_writeback(card, analysis_md):
-            obs["writebacks"].append((card.get("headline"), analysis_md))
-            return True
-
         published = []
         saved_cards = []
         sid_counter = iter(str(i) for i in range(1, 10000))
@@ -197,7 +213,6 @@ class TestMaritimeGraph:
         monkeypatch.setattr(graph_mod, "af_evaluate_threat", fake_af_threat)
         monkeypatch.setattr(graph_mod, "af_assess_situation", fake_af_situation)
         monkeypatch.setattr(graph_mod, "ainvoke_situation_agent", fake_ainvoke_situation_agent)
-        monkeypatch.setattr(graph_mod, "writeback_to_supervisor", fake_writeback)
         monkeypatch.setattr(c2_mod, "push_situation", fake_push_situation)
         monkeypatch.setattr(asm_mod, "save_card", fake_save_card)
         monkeypatch.setattr(asm_mod, "new_situation_id", fake_new_sid)
@@ -221,6 +236,29 @@ class TestMaritimeGraph:
         sid = result["card"]["situationId"]
         assert sid.isdigit() and 1 <= int(sid) <= 9999
         assert saved and saved[0]["situationId"] == sid
+        await reg.clear()
+
+    async def test_friendly_excluded_from_research_round(self, monkeypatch):
+        """友方入窗参与态势显示（队列/海图尾迹）但不参与研判：混合窗跑一轮，
+        算子调用/矩阵/推卡 targets 只含非友方目标。"""
+        from app.agent.tracks.window import track_registry
+        reg = track_registry
+        await reg.clear()
+        now = int(time.time())
+        await reg.append_batch([
+            _inc("T-0", now - 1, lon=121.63, iff="hostile"),
+            _inc("T-0", now, lon=121.631, iff="hostile"),
+            _inc("T-9", now - 1, lon=121.64, iff="friendly"),
+            _inc("T-9", now, lon=121.641, iff="friendly"),
+        ])
+        obs, published, _saved = self._install_operator_mocks(monkeypatch, delay=0.01)
+        from app.agent.subagent.maritime.service import ainvoke_maritime
+        result = await ainvoke_maritime()
+        # 窗口含友方（显示渠道照常出），研判目标只有 T-0
+        assert set(await reg.target_ids()) == {"T-0", "T-9"}
+        assert [tid for tid, _ in obs["threat_intents"]] == ["T-0"]
+        assert set(result["matrix"]) == {"T-0"}
+        assert [t["uuid"] for t in published[0]["targets"]] == ["T-0"]
         await reg.clear()
 
     async def test_tracks_window_span_snapshot(self, monkeypatch):
@@ -278,8 +316,11 @@ class TestMaritimeGraph:
             scenario = _pick("scenario_context")
             assert scenario["name"] == "想定上下文拉取"
             assert scenario["agent"] == "research" and scenario["stage_no"] == 2
-            assert scenario["ok"] and set(scenario["request"]) == {
-                "scenario_name", "enemy_side", "zone_count", "asset_count"}
+            # response = 完整想定原文，不再是防区/资产数量摘要
+            assert scenario["ok"] and scenario["request"] is None
+            resp = scenario["response"]
+            assert resp.get("name") and "zones" in resp and "assets" in resp
+            assert "border" in resp and "enemySide" in resp
 
             # 第二轮：T-1 算子降级 → degraded 如实入档；scenario 恒每轮一条
             self._install_operator_mocks(monkeypatch, fail_targets=("T-1",), delay=0.01)
@@ -395,12 +436,6 @@ class TestMaritimeGraph:
         assert card["targets"][0]["position"]["rcs"] == 0.4
         # createTime 表格格式（北京时间）
         assert re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", card["createTime"])
-        # 回写主控已启用（graph.py analyze 后 writeback_to_supervisor）：
-        # 智能体 analysis_md 以 [海防研判] 问答对入主控记忆
-        assert len(obs["writebacks"]) == 1
-        wb_headline, wb_md = obs["writebacks"][0]
-        assert wb_headline == "T-0 快艇高速突防 威胁严重"
-        assert wb_md == agent_out["analysis_md"]
         await reg.clear()
 
     async def test_agent_degrades_no_ai_assess(self, monkeypatch):
@@ -417,10 +452,8 @@ class TestMaritimeGraph:
         # 降级不冒充 AI：aiAssess 为 None（算子文案在 mainAttackText 等字段照常）
         assert card["synthesis"]["aiAssess"] is None
         assert published, "降级轮 card 必推"
-        # 回写主控已启用：降级轮模板 analysis_md 同样入主控记忆
-        assert len(obs["writebacks"]) == 1
-        wb_headline, _wb_md = obs["writebacks"][0]
-        assert wb_headline == "T-0 威胁严重（指数 0.82）"
+        # 结论 md 经返回值透出：降级轮模板 analysis_md 同样返回（链路不断档）
+        assert "T-0 威胁严重（指数 0.82）" in result["analysis_md"]
         await reg.clear()
 
     # ============ 图 checkpointer（每轮唯一 thread，state 可回看）============

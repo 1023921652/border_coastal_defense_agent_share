@@ -33,6 +33,24 @@ _INTERFACE_AGENTS = ("operator", "c2")
 # 不进列表——它们会抢走 first_id 但不能代表链路结论，miss 时仍走 first_id 兜底
 _ROOT_INTERFACES: tuple[str, ...] = ("maritime_round", "coa_round", "report_round")
 
+# 详情 payload 对话面键序（= 前端 JsonTreeView 显示序）。MySQL JSON 列按
+# 「键长升序、同长字典序」重排对象成员——写侧 dict 构造序读出必乱，读侧
+# 统一按此序恢复：命中键依序在前、其余键（error/request/response/
+# attributes 等）按读出序在后；非对话面 span 零命中 → 原序不动天然兼容
+_DETAIL_KEY_ORDER: tuple[str, ...] = (
+    "SystemMessage", "HumanMessage", "AIMessageToolCall",
+    "ToolMessage", "AIMessage", "trigger", "thread_id",
+)
+
+
+def _reorder_detail_payload(payload: Optional[dict]) -> Optional[dict]:
+    """按 _DETAIL_KEY_ORDER 重排 payload 键（新 dict，不污染读出行对象）。"""
+    if not isinstance(payload, dict):
+        return payload
+    ordered = {k: payload[k] for k in _DETAIL_KEY_ORDER if k in payload}
+    ordered.update({k: v for k, v in payload.items() if k not in ordered})
+    return ordered
+
 
 async def abatch_insert(rows: list[dict]) -> None:
     """批量写入 span（单事务 add_all；失败抛原异常由 flusher 回滚重试）。"""
@@ -361,7 +379,8 @@ async def arecent_summaries(
 
 
 async def aspan_detail(span_id: int) -> dict | None:
-    """L1 单 span 详情（含 payload_json 原文）；不存在返 None。"""
+    """L1 单 span 详情（含 payload_json 原文；对话面键按 _DETAIL_KEY_ORDER
+    重排——MySQL JSON 列按键长重排，写侧 dict 序读出必乱）；不存在返 None。"""
     async with async_session_factory() as s:
         row = await s.scalar(
             select(TraceSpan).where(
@@ -382,9 +401,7 @@ async def aspan_detail(span_id: int) -> dict | None:
         "task_id": row.task_id,
         "ok": bool(row.ok),
         "duration_ms": row.duration_ms,
-        "input_summary": row.input_summary,
-        "output_summary": row.output_summary,
         "error": row.error_text,
-        "payload": row.payload_json,
+        "payload": _reorder_detail_payload(row.payload_json),
         "ts": row.ts.isoformat(),
     }

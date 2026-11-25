@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import re
 import time
 
@@ -54,6 +55,12 @@ SITUATION_AGENT_THREAD_ID = "situation-auto"
 
 # 矩阵摘要最多列出的目标数（防 N 大撑爆 prompt / 回写消息）
 _MATRIX_MAX_LINES = 200
+
+# 分级告警注入上限（synthesis.alerts；防 N 大撑爆 prompt 与记忆）
+_ALERTS_MAX_LINES = 30
+
+# synthesis 目标详情行上限（每行信息密度高，严于矩阵 200）
+_TARGETS_MAX_LINES = 50
 
 # 注入 consult 的墙钟上限（aupdate_state 常规毫秒级；防 Redis 抖动拖慢研判轮）
 _CONSULT_WRITEBACK_TIMEOUT_SEC = 10.0
@@ -134,6 +141,210 @@ def _matrix_lines(matrix: dict) -> str:
     if hidden > 0:
         lines.append(f"（仅列前 {_MATRIX_MAX_LINES}，余 {hidden} 略）")
     return "\n".join(lines)
+
+
+# ---- user 注入渠道（用户裁定：数据尽可能取自 synthesis，matrix 仅降级兜底） ----
+#
+# 渠道划分：synthesis.targetSummaries 覆盖到的目标（含逐目标算子失败后
+# synthesis 内部重算的目标——graph assemble 传全量 schemas，operator 对缺
+# 预计算者内部 evaluate_threat_core 重算）注入全量信息；matrix 中
+# status!="ok" 的目标行尾标「（研判降级）」保留降级语义。synthesis 整体
+# 降级（fallback_synthesis 无 targetSummaries）或防御性 uuid 缺失时，
+# 未覆盖目标回落矩阵行兜底块（复用 _matrix_lines 行格式，行为与旧版一致）。
+
+
+def _is_num(v) -> bool:
+    """严格数值判定（bool 是 int 子类，显式排除——防 True 被当 1 格式化）。"""
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _fmt(v, digits: int = 2) -> str:
+    """数值防御格式化：非数/非有限值返 '--'（fallback/缺字段路径不炸）。"""
+    if not _is_num(v) or not math.isfinite(v):
+        return "--"
+    return f"{v:.{digits}f}"
+
+
+def _m_to_km(v) -> str:
+    """米 → km 文本（1 位小数）；非数返 '--'（算子出口单位 m，注入侧换算）。"""
+    if not _is_num(v) or not math.isfinite(v):
+        return "--"
+    return f"{v / 1000:.1f}km"
+
+
+def _betp_second(betp: dict) -> str:
+    """betp 次优意图段（键 值）——意图转变/前兆分析取材。
+
+    键为算子意图枚举（英文短码），值 top1 已由 primaryLabel 中文表达，
+    次优保留原键（不在 backend 建镜像中文映射，防两处漂移）；不足两项
+    （空/单元素）返空串，调用方整段省略。"""
+    if not isinstance(betp, dict):
+        return ""
+    items = [(k, v) for k, v in betp.items() if isinstance(k, str) and k and _is_num(v)]
+    if len(items) < 2:
+        return ""
+    items.sort(key=lambda kv: kv[1], reverse=True)
+    return f"次优 {items[1][0]} {_fmt(items[1][1])}"
+
+
+def _synthesis_global_lines(synthesis: dict) -> list[str]:
+    """synthesis 全局增量块行：要地威胁 / 处置优先级 / 分级告警。
+
+    全部 get 带默认——fallback_synthesis 降级路径字段可缺失，块空整块
+    省略；告警超 _ALERTS_MAX_LINES 截断标注（镜像 _MATRIX_MAX_LINES 范式）。"""
+    lines: list[str] = []
+    assets = synthesis.get("assetThreats")
+    if isinstance(assets, dict) and assets:
+        parts = [
+            f"{k} {_fmt(v)}"
+            for k, v in assets.items()
+            if isinstance(k, str) and k and _is_num(v)
+        ]
+        if parts:
+            lines.append("要地威胁：" + "、".join(parts))
+    order = synthesis.get("priorityOrder")
+    if isinstance(order, list) and order:
+        tids = [t for t in order if isinstance(t, str) and t]
+        if tids:
+            lines.append("处置优先级：" + " > ".join(tids))
+    alerts = synthesis.get("alerts")
+    if isinstance(alerts, list):
+        shown = [a for a in alerts if isinstance(a, str) and a]
+        if shown:
+            lines.append(f"分级告警（{len(shown)} 条）：")
+            lines.extend(f"- {a}" for a in shown[:_ALERTS_MAX_LINES])
+            hidden = len(shown) - _ALERTS_MAX_LINES
+            if hidden > 0:
+                lines.append(f"（仅列前 {_ALERTS_MAX_LINES}，余 {hidden} 略）")
+    return lines
+
+
+def _target_detail_line(tid: str, s: dict, degraded: bool) -> str:
+    """单目标 synthesis 全量行：意图 / 威胁 / 运动三段。
+
+    意图（置信+次优+待定标注）/ 威胁（指数+等级+首要要地+criteria 四因子）/
+    运动（航向/高度/速度/位置/@区/机动/沿基线平行/CPA/TCPA/距要地与接近态/
+    距基线/方位）——全部 get+数值防御，range/cpa/borderDistMean m→km 换算；
+    degraded=True 行尾标「（研判降级）」（数值为 synthesis 内部重算口径）。"""
+    intent = s.get("intent") if isinstance(s.get("intent"), dict) else {}
+    threat = s.get("threat") if isinstance(s.get("threat"), dict) else {}
+    feat = s.get("featuresSummary") if isinstance(s.get("featuresSummary"), dict) else {}
+    pa = feat.get("primaryAsset") if isinstance(feat.get("primaryAsset"), dict) else {}
+
+    # 意图段
+    amb = "（意图待定）" if intent.get("ambiguous") else ""
+    second = _betp_second(intent.get("betp"))
+    second_part = f" {second}" if second else ""
+    intent_part = (
+        f"意图 {intent.get('primaryLabel') or '意图待定'}{amb}"
+        f"（置信 {_fmt(intent.get('confidence'))}{second_part}）"
+    )
+
+    # 威胁段
+    asset_part = (
+        f" 首要要地 {threat['primaryAsset']}"
+        if isinstance(threat.get("primaryAsset"), str) and threat["primaryAsset"]
+        else ""
+    )
+    factors = threat.get("criteria") if isinstance(threat.get("criteria"), dict) else {}
+    factor_txt = "·".join(
+        f"{k}{_fmt(v)}"
+        for k, v in factors.items()
+        if isinstance(k, str) and k and _is_num(v)
+    )
+    factor_part = f" 因子 {factor_txt}" if factor_txt else ""
+    threat_part = (
+        f"威胁 {_fmt(threat.get('threatIndex'))}（{threat.get('levelLabel') or '--'}）"
+        f"{asset_part}{factor_part}"
+    )
+
+    # 运动段（segs 空格拼接 + 后置距离关系段）
+    segs: list[str] = []
+    if _is_num(feat.get("headingDeg")):
+        segs.append(f"航向{feat['headingDeg']:.0f}°")
+    if _is_num(feat.get("altitude")):
+        segs.append(f"高度{feat['altitude']:.0f}m")
+    if _is_num(feat.get("speed")):
+        segs.append(f"速度{feat['speed']:.1f}m/s")
+    pos = feat.get("position")
+    if (
+        isinstance(pos, list)
+        and len(pos) == 2
+        and all(_is_num(x) for x in pos)
+    ):
+        segs.append(f"位置{pos[0]:.3f},{pos[1]:.3f}")
+    if isinstance(feat.get("zone"), str) and feat["zone"]:
+        segs.append(f"@{feat['zone']}")
+    if isinstance(feat.get("maneuverLabel"), str) and feat["maneuverLabel"]:
+        segs.append(feat["maneuverLabel"])
+    if feat.get("borderParallel"):
+        segs.append("沿基线平行")
+    if isinstance(feat.get("bearingFromCenter"), str) and feat["bearingFromCenter"]:
+        segs.append(f"方位 {feat['bearingFromCenter']}")
+
+    tail = ""
+    if _is_num(pa.get("cpa")):
+        tail += f" CPA {_m_to_km(pa['cpa'])}"
+    if _is_num(pa.get("tcpa_s")):
+        tail += f" TCPA {pa['tcpa_s']:.0f}s"
+    if isinstance(pa.get("name"), str) and pa["name"]:
+        closing = " 接近中" if pa.get("closing") else ""
+        tail += f" 距要地「{pa['name']}」{_m_to_km(pa.get('range'))}{closing}"
+    if _is_num(feat.get("borderDistMean")):
+        tail += f" 距基线 {_m_to_km(feat['borderDistMean'])}"
+
+    move_part = f" / 运动 {' '.join(segs)}{tail}" if segs or tail else ""
+    degraded_part = "（研判降级）" if degraded else ""
+    return (
+        f"- {tid}（{s.get('iff') or 'unknown'}）{s.get('typeLabel') or '--'}："
+        f"{intent_part} / {threat_part}{move_part}{degraded_part}"
+    )
+
+
+def _synthesis_target_lines(
+    matrix: dict, synthesis: dict
+) -> tuple[list[str], set[str]]:
+    """synthesis 逐目标详情行（块头 + 行列表；threatIndex 降序，上限截断标注）。
+
+    返回 (行列表, 已覆盖 uuid 集)。降级标注查 matrix[tid].status（matrix 无
+    该 uuid 视为非降级——覆盖集来自 synthesis，不在其中者走兜底块）。"""
+    summaries = synthesis.get("targetSummaries")
+    if not isinstance(summaries, list):
+        return [], set()
+    items = [s for s in summaries if isinstance(s, dict) and s.get("uuid")]
+    if not items:
+        return [], set()
+
+    def _idx(s: dict) -> float:
+        v = s.get("threat") if isinstance(s.get("threat"), dict) else {}
+        return v.get("threatIndex") if _is_num(v.get("threatIndex")) else 0.0
+
+    items.sort(key=_idx, reverse=True)
+    covered = {str(s["uuid"]) for s in items}
+
+    lines = [f"目标研判详情（{len(items)} 目标）："]
+    for s in items[:_TARGETS_MAX_LINES]:
+        tid = str(s["uuid"])
+        m = matrix.get(tid)
+        lines.append(_target_detail_line(tid, s, degraded=bool(m) and m.get("status") != "ok"))
+    hidden = len(items) - min(len(items), _TARGETS_MAX_LINES)
+    if hidden > 0:
+        lines.append(f"（仅列前 {_TARGETS_MAX_LINES}，余 {hidden} 略）")
+    return lines, covered
+
+
+def _uncovered_matrix_lines(matrix: dict, covered: set[str]) -> str:
+    """synthesis 未覆盖目标的矩阵行兜底块（块头 + 行，空覆盖返空串省略）。
+
+    synthesis 整体降级（fallback_synthesis 无 targetSummaries）时 covered
+    为空 = 全量矩阵兜底（与旧版行为一致）；正常轮 synthesis 全覆盖时
+    返空串——矩阵块只承载「研判降级的目标」（用户裁定渠道划分）。"""
+    rest = {tid: m for tid, m in matrix.items() if tid not in covered}
+    if not rest:
+        return ""
+    return (
+        f"目标研判矩阵（降级兜底 {len(rest)} 目标）：\n{_matrix_lines(rest)}"
+    )
 
 
 def _build_analysis_md(parsed: dict, matrix: dict, synthesis: dict) -> str:
@@ -245,26 +456,52 @@ async def ainvoke_situation_agent(
     （不抛），调用方 headline 走模板降级、aiAssess 置 None，card 必推。
     """
     ts = now_bj_aware().strftime("%H:%M:%S")
-    user = (
-        f"[当轮研判 {ts}]\n"
-        f"态势算子：全局威胁等级「{synthesis.get('globalLevelLabel', '低')}」，"
-        f"{synthesis.get('mainAttackText', '')}\n"
-        f"目标研判矩阵：\n{_matrix_lines(matrix)}\n"
-        "请结合历史推送态势输出本轮标题与四段结构分析 JSON。"
-    )
+    # user 材料渠道（用户裁定）：全局块 + synthesis 目标详情（全量信息）+
+    # matrix 兜底块（仅 synthesis 未覆盖的目标——整体降级/防御性 uuid 缺失）。
+    # parts 拼接、空块自然省略；span user_prompt 与 consult 注入零改动受益。
+    parts = [
+        f"[当轮研判 {ts}]",
+        (
+            f"态势算子：全局威胁等级「{synthesis.get('globalLevelLabel', '低')}」，"
+            f"{synthesis.get('mainAttackText', '')}"
+        ),
+    ]
+    parts.extend(_synthesis_global_lines(synthesis))
+    detail_lines, covered = _synthesis_target_lines(matrix, synthesis)
+    parts.extend(detail_lines)
+    uncovered = _uncovered_matrix_lines(matrix, covered)
+    if uncovered:
+        parts.append(uncovered)
+    parts.append("请结合历史推送态势输出本轮标题与四段结构分析 JSON。")
+    user = "\n".join(p for p in parts if p)
     t0 = time.perf_counter()
 
-    def _record(ok: bool, response: dict | None = None, error: str | None = None) -> None:
+    def _record(
+        ok: bool,
+        response: dict | None = None,
+        error: str | None = None,
+        ai_text: str | None = None,
+    ) -> None:
         """L1 树「Ⅲ 态势分析智能体」节点 span（name 与 STAGE_LABELS 阶段名
-        对齐；record 永不抛，与本函数「任何异常返 None」降级铁律正交）。"""
+        对齐；record 永不抛，与本函数「任何异常返 None」降级铁律正交）。
+
+        对话面 flat：SystemMessage=系统提示 / HumanMessage=当轮材料注入 /
+        AIMessage=LLM 原始输出（解析失败也如实记录——回复存在只是没过校验）；
+        无工具链路故无 ToolMessage 键。"""
         recorder.record_span(
             interface="situation_agent", name="态势分析智能体", agent="research",
             stage_no=3, ok=ok,
             duration_ms=(time.perf_counter() - t0) * 1000,
             input_summary=f"矩阵 {len(matrix)} 目标",
             output_summary=response.get("headline") if response else None,
-            request={"user_prompt": user},
-            response=response, error=error,
+            flat={
+                "SystemMessage": SITUATION_AGENT_SYSTEM_PROMPT,
+                "HumanMessage": user,
+                "AIMessage": ai_text,
+                "trigger": "timer",
+                "thread_id": SITUATION_AGENT_THREAD_ID,
+            },
+            error=error,
         )
 
     try:
@@ -286,7 +523,8 @@ async def ainvoke_situation_agent(
     sr = _parse_card_text(raw_ai_text)
     if sr is None:
         logger.warning("[situation-agent] 输出未过 AnalysisCardText 校验，降级（无 AI 文案，模板兜底）")
-        _record(False, error="输出未过 AnalysisCardText 校验（模板降级）")
+        _record(False, error="输出未过 AnalysisCardText 校验（模板降级）",
+                ai_text=raw_ai_text)
         return None
     parsed = {
         "headline": sr.headline.strip()[:60],
@@ -295,7 +533,8 @@ async def ainvoke_situation_agent(
     }
     parsed["analysis_md"] = _build_analysis_md(parsed, matrix, synthesis)
     _record(True, response={"headline": parsed["headline"],
-                            "synthesis_text": parsed["synthesis_text"]})
+                            "synthesis_text": parsed["synthesis_text"]},
+            ai_text=raw_ai_text)
     # consult 记忆增强（失败仅 WARN）+ 自身记忆滑窗
     await _writeback_to_consult(user, raw_ai_text)
     await prune_thread_memory(agent, SITUATION_AGENT_THREAD_ID)

@@ -102,11 +102,13 @@ async function copyFullText() {
     :title="isLongText ? undefined : fullText"
   >
     <span v-if="label" class="jt-key">{{ label }}:</span>
-
-    <template v-if="isLongText">
-      <span class="jt-long" :class="{ 'is-open': expanded }">
+    <span class="jt-body">
+      <span v-if="isLongText" class="jt-long" :class="{ 'is-open': expanded }">
         {{ expanded ? data : display }}
       </span>
+      <template v-else>{{ display }}</template>
+    </span>
+    <span v-if="isLongText" class="jt-long-aside">
       <button class="jt-long-btn" type="button" @click="expanded = !expanded">
         {{ expanded ? '收起 ▴' : `展开全部（${data.length} 字）▾` }}
       </button>
@@ -118,8 +120,7 @@ async function copyFullText() {
       >
         {{ copyState === 'ok' ? '已复制' : copyState === 'fail' ? '复制失败' : '复制' }}
       </button>
-    </template>
-    <template v-else>{{ display }}</template>
+    </span>
   </span>
 
   <div v-else class="jt-node">
@@ -186,13 +187,26 @@ async function copyFullText() {
   margin-left: 4px;
 }
 
-/* 每个键值独占一行（block）——inline 流式会把对象属性/数组元素
- * 并排挤在一行（alerts 多条告警挤行问题的根因） */
+/* 叶子键值三列 flex（key / 值 / 按钮）——值首行紧跟 key 同行，值列多行
+ * 左对齐即悬挂缩进；每个键值独占一行（flex 容器块级，防对象属性并排
+ * 挤在一行——alerts 多条告警挤行问题的根因） */
 .jt-val {
-  display: block;
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
   font-family: monospace;
   font-size: 11px;
+}
+
+.jt-val .jt-key {
+  flex-shrink: 0;
+}
+
+.jt-body {
+  flex: 1;
+  min-width: 0;
   word-break: break-all;
+  white-space: pre-wrap; /* 多行值换行保留（含长文 md 段落空行） */
 }
 
 /* 告警/事件条目：左色条 + 文字着色（覆盖默认字符串绿） */
@@ -267,8 +281,18 @@ async function copyFullText() {
   padding-right: 4px;
 }
 
+/* 长文按钮列（右缘纵排）：flex 与长文分离——展开态长文滚动时按钮恒在
+ * 右侧不被滚走；间距由容器 gap 接管 */
+.jt-long-aside {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  align-items: flex-end;
+}
+
 .jt-long-btn {
-  margin: 0 4px;
+  margin: 0;
   padding: 0 6px;
   font-family: monospace;
   font-size: 10px;

@@ -39,7 +39,9 @@ withDefaults(
     </header>
 
     <div class="p-body">
-      <slot></slot>
+      <!-- 空态时默认插槽不渲染（内部彻底空白，仅空态层——半透明覆盖层
+           透出内容的问题从 DOM 层面消除） -->
+      <slot v-if="!empty"></slot>
     </div>
 
     <div v-if="empty" class="panel__empty">

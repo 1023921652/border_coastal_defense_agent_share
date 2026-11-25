@@ -216,7 +216,9 @@ def test_endpoint_envelope_and_empty_shape(monkeypatch):
 
 
 def test_endpoint_aggregates_state_and_items(monkeypatch):
-    """聚合：tracks/card 来自 simulation_state，items 来自 a_interface_items。"""
+    """聚合：card 来自 simulation_state，items 来自 a_interface_items；
+    tracks 已切航迹窗口（仿真 state 的 T01 不再进响应——track_registry
+    真实例窗口为空，专测见 test_endpoint_tracks_from_window）。"""
     from app.agent.tracks.schemas import UpstreamTargetIncrement
 
     items = [{"seq": 7, "ts": "2026-11-11T10:00:00", "operator": "assess_intent",
@@ -240,7 +242,8 @@ def test_endpoint_aggregates_state_and_items(monkeypatch):
             assert r.status_code == 200
             data = r.json()["data"]
             assert data["card"]["situationId"] == "1"
-            assert data["tracks"][0]["uuid"] == "T01"
+            # 仿真 state 的 tracks 残留不再外发（tracks 数据源已切航迹窗口）
+            assert all(t["uuid"] != "T01" for t in data["tracks"])
             assert data["operator_log"]["items"][0]["operator"] == "assess_intent"
             assert data["operator_log"]["items"][0]["tid"] == "T01"
     finally:
@@ -333,6 +336,46 @@ def test_endpoint_window_targets_latest_point(monkeypatch):
             assert wt[0]["t"] == 101 and wt[0]["rcs"] == 0.9
             assert wt[0]["longitude"] == 121.61
             assert wt[1]["domain"] == "air"
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_endpoint_tracks_from_window(monkeypatch):
+    """海图尾迹数据源 = 航迹窗口（含友方）：每目标最近 60 点升序展平，
+    超限截断；仿真 state tracks 不再消费。"""
+    def _pts(iff: str, n: int, t0: int):
+        return [
+            {"type": "boat", "iff": iff, "rcs": 0.8, "domain": "surface",
+             "t": t0 + i, "longitude": 121.6 + i * 1e-4,
+             "latitude": 31.2, "altitude": 0.0, "speed": 5.0}
+            for i in range(n)
+        ]
+
+    monkeypatch.setattr(
+        "app.trace.repository.a_interface_items", AsyncMock(return_value=[])
+    )
+    _mock_round_reads(monkeypatch)
+    monkeypatch.setattr(
+        "app.api.v1.insight.track_registry",
+        _FakeRegistry({
+            "T-17": _pts("hostile", 65, 100),
+            "T-01": _pts("friendly", 2, 300),
+        }),
+    )
+    _auth_override()
+    try:
+        with TestClient(app) as client:
+            r = client.get("/api/v1/agent/insight/overview")
+            assert r.status_code == 200
+            data = r.json()["data"]
+            tracks = data["tracks"]
+            # 每目标点数上限 60（65 点截最近 60：t 从 105 起），含友方目标
+            t17 = [p for p in tracks if p["uuid"] == "T-17"]
+            assert len(t17) == 60 and t17[0]["t"] == 105 and t17[-1]["t"] == 164
+            t01 = [p for p in tracks if p["uuid"] == "T-01"]
+            assert len(t01) == 2 and all(p["iff"] == "friendly" for p in t01)
+            # window_targets 同源含友方最新点
+            assert {t["uuid"] for t in data["window_targets"]} == {"T-17", "T-01"}
     finally:
         app.dependency_overrides.clear()
 

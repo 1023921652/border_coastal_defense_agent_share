@@ -8,11 +8,12 @@
 激活链路（经主控调度变体 LLM → 工具）：定时到点且近端有推送 → 本模块 →
 _activate_supervisor() → scheduled_agent.ainvoke(【定时研判节拍】) →
 run_maritime_round 工具 → ainvoke_maritime()（maritime StateGraph：算子 →
-assemble → analyze_node[态势分析智能体 AI 文案] → 每轮必推卡）→ bridge
-把研判结论回写主控 supervisor-auto thread。变体 = no-thinking + 共享主控
-checkpointer + 仅挂研判轮工具（结构性只能调研判轮）；研判唯一入口=工具
-（旧 _run_maritime_round 直调路径已退役，防双路径）。主控侧
-route_to_maritime_consult 只服务值班员主动询问，与本自动链路互不影响。
+assemble → analyze_node[态势分析智能体 AI 文案] → 每轮必推卡）→ 研判结论
+markdown 经工具返回值落入本 thread 历史（ToolMessage，后续激活轮可引用）。
+变体 = no-thinking + 共享主控 checkpointer + 仅挂研判轮工具（结构性只能
+调研判轮）；研判唯一入口=工具（旧 _run_maritime_round 直调路径已退役，
+防双路径）。主控侧 route_to_maritime_consult 只服务值班员主动询问，与本
+自动链路互不影响。
 
 多 worker 防重复（锁自 subscriber.py 迁入）：Redis SET NX
 tracks:subscriber_lock，拿不到锁的进程降级 passive（只入队不研判）。
@@ -20,9 +21,9 @@ tracks:subscriber_lock，拿不到锁的进程降级 passive（只入队不研�
 每拍续期天然覆盖周期维护。锁 TTL 须 > 2×interval（续期失败后其它
 worker 接管窗口），故 max(90, interval*3)。
 
-主控 agent 实例：后台 task 无 Request 拿不到 app.state——lifespan 装配完经
-set_auto_agent() 注入模块级引用（bridge 回写用）；set_scheduled_agent()
-注入调度变体引用（本模块激活用；构建失败注入 None，激活跳拍）。
+主控调度变体实例：后台 task 无 Request 拿不到 app.state——lifespan 装配完经
+set_scheduled_agent() 注入模块级引用（本模块激活用；构建失败注入 None，
+激活跳拍）。
 
 异常铁律：except Exception 全捕 WARN——后台 task 里 HTTPException 无意义，
 绝不阻塞下一拍。
@@ -34,6 +35,9 @@ import asyncio
 import logging
 import os
 import time
+from typing import Any
+
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from app.core.config import settings
 from app.db.redis.clients import str_redis_client
@@ -67,7 +71,7 @@ def mark_push_received() -> None:
 
 _LOCK_KEY = "tracks:subscriber_lock"
 # TTL 须 > 2×interval（续期周期 = interval；崩溃后其它 worker 接管窗口）
-_LOCK_TTL_SEC = max(30, int(settings.tracks_maritime_interval_sec * 3))
+_LOCK_TTL_SEC = max(30, int(settings.tracks_supervisor_activation_interval_sec * 3))
 _WORKER_ID = f"pid{os.getpid()}-{time.time():.0f}"
 
 # acquire-or-keep：锁归本进程 → 原子续期返回 1；不归 → SET NX 抢（抢到返回 OK，失败返回 nil）。
@@ -85,23 +89,9 @@ _RELEASE_LOCK_LUA = (
     "then return redis.call('del', KEYS[1]) else return 0 end"
 )
 
-# lifespan 注入的主控 agent 引用（maritime bridge 回写研判结论用）
-_agent_ref = None
-
 # lifespan 注入的主控调度变体引用（本模块定时激活用；no-thinking + 仅挂
 # 研判轮工具 + 共享主控 checkpointer——见模块 docstring）
 _scheduled_agent_ref = None
-
-
-def set_auto_agent(agent) -> None:
-    """lifespan 装配完主控 agent 后注入；构建失败传 None（回写跳过）。"""
-    global _agent_ref
-    _agent_ref = agent
-
-
-def get_auto_agent():
-    """取 lifespan 注入的主控 agent 引用（未装配为 None）。"""
-    return _agent_ref
 
 
 def set_scheduled_agent(agent) -> None:
@@ -171,19 +161,58 @@ _ACTIVATION_PROMPT = (
 )
 
 
+def _activation_messages(final: Any) -> tuple[str | None, str | None, dict | None]:
+    """末条非空 AIMessage（变体收尾轮文本——常被 _ACTIVATION_PROMPT 压制为
+    None）、末条非空 ToolMessage（run_maritime_round 返回的研判结论 md）与
+    带 tool_calls 的 AIMessage（变体决策轮发起工具调用——content 通常为空，
+    核心信息是 tool_calls，取首条组装 {name, args}）。
+
+    span 对话面 flat 的 AIMessage / AIMessageToolCall / ToolMessage 三键与
+    output_summary 回退链（AI 优先、工具回退、note 兜底）的共同取材源；
+    content 非 str（多模态 list 等）跳过；超长由 recorder
+    _truncate(·, 384) 自动截断。与收尾轮无冲突：决策轮 content 通常为空
+    串，末条非空取数天然跳过；getattr 防御旧 checkpoint 消息缺属性。
+    """
+    msgs = (final or {}).get("messages") or []
+    ai_text = None
+    for m in reversed(msgs):
+        if isinstance(m, AIMessage) and isinstance(m.content, str) and m.content.strip():
+            ai_text = m.content
+            break
+    tool_text = None
+    for m in reversed(msgs):
+        if isinstance(m, ToolMessage) and isinstance(m.content, str) and m.content.strip():
+            tool_text = m.content
+            break
+    tool_call: dict | None = None
+    for m in reversed(msgs):
+        # 变体仅挂 run_maritime_round 一工具且节拍指令强制单工具调用——
+        # 常态恰一条；多余 tool_calls 极端罕见不记录
+        calls = getattr(m, "tool_calls", None)
+        if isinstance(m, AIMessage) and calls:
+            tc = calls[0]
+            tool_call = {"name": tc.get("name"), "args": tc.get("args")}
+            break
+    return ai_text, tool_text, tool_call
+
+
 async def _activate_supervisor() -> None:
     """激活主控调度变体：HumanMessage 指令 → run_maritime_round 工具 → 空输出收尾。
 
     整体耗时日志（成功 INFO / 失败 WARN 均带 elapsed——覆盖变体决策 + 工具内
     研判全程）；supervisor_activation span 承载 L1「Ⅰ 主控智能体」阶段真实
-    duration；尾部滑窗裁剪 supervisor-auto（与下拍互斥——调用方持有
-    _activate_lock）。
+    duration 与对话面参数详情（flat 平铺五消息键，按真实对话时序）：
+    SystemMessage=主控系统提示 / HumanMessage=激活指令全文 /
+    AIMessageToolCall=决策轮发起的工具调用 {name, args} / ToolMessage=
+    研判轮工具返回的结论 md / AIMessage=变体收尾文本（压制时 None），
+    另带 trigger/thread_id 元属性；
+    output_summary（列表 tooltip 用）按回退链取 AI→工具→note；
+    尾部滑窗裁剪 supervisor-auto（与下拍互斥——调用方持有 _activate_lock）。
     """
-    # 延迟 import：后台 task 模块面最小化（HumanMessage / usage_scope /
-    # propagate / trace 三件套 / 滑窗）
-    from langchain_core.messages import HumanMessage
-
+    # 延迟 import：后台 task 模块面最小化（usage_scope / propagate /
+    # trace 三件套 / 滑窗 / 主控系统提示）
     from app.agent.llm.token_usage import usage_scope
+    from app.agent.main import SYSTEM_PROMPT
     from app.agent.subagent._shared import (
         prune_thread_memory,
         propagate_tenant_context_from_config,
@@ -198,7 +227,7 @@ async def _activate_supervisor() -> None:
         return
     t0 = time.monotonic()
     ts = now_bj_naive().strftime("%H:%M:%S")
-    # 与 bridge 回写同 thread：激活轮可直接读到历轮 [海防研判] 记录
+    # 历轮研判结论以 ToolMessage 存于本 thread 历史，激活轮可直接引用
     thread_id = "supervisor-auto"
     config = {
         "configurable": {
@@ -213,18 +242,21 @@ async def _activate_supervisor() -> None:
     }
     trace_id = trace_context.new_trace_id("supervisor-activation")
     token = trace_context.set_trace(trace_id)
+    prompt_text = _ACTIVATION_PROMPT.format(ts=ts)
     ok, note = True, "ok"
+    err_text: str | None = None
+    final: dict | None = None
     try:
         async with usage_scope(
             user_id=settings.tracks_system_user_id,
             tenant_id=settings.tracks_system_tenant_id,
         ), propagate_tenant_context_from_config(config):  # 后台 task 无租户上下文铁律
-            await asyncio.wait_for(
+            final = await asyncio.wait_for(
                 agent.ainvoke(
                     # 输入必须是 state dict（langgraph 图输入契约，裸 messages
                     # list 会触发 InvalidUpdateError——与 consult/situation_agent
                     # 调用范式一致）
-                    {"messages": [HumanMessage(content=_ACTIVATION_PROMPT.format(ts=ts))]},
+                    {"messages": [HumanMessage(content=prompt_text)]},
                     config=config,
                 ),
                 timeout=settings.tracks_supervisor_activation_timeout_sec,
@@ -235,21 +267,36 @@ async def _activate_supervisor() -> None:
         )
     except Exception as e:  # noqa: BLE001 —— 绝不阻塞下一拍
         ok, note = False, type(e).__name__
+        err_text = f"{type(e).__name__}: {e}"
         logger.warning(
             "[activator] 主控激活失败（下一拍自然重试）elapsed=%.1fs %s: %s",
             time.monotonic() - t0, type(e).__name__, e,
         )
     finally:
         trace_context.reset_trace(token)
+        # 对话面五取材：系统提示 / 激活指令 / 决策轮工具调用 / 研判轮工具
+        # 返回 md / 收尾 AI 文本（压制为常态）——键序即对话时序显示序
+        ai_text, tool_text, tool_call = _activation_messages(final)
         recorder.record_span(  # 纯内存永不抛（既有保证）
             interface="supervisor_activation", name="定时激活主控智能体",
             agent="supervisor", stage_no=1, trace_id=trace_id, ok=ok,
             duration_ms=(time.monotonic() - t0) * 1000,
-            input_summary=f"节拍 {ts}", output_summary=note,
-            attributes={"thread_id": thread_id, "trigger": "timer"},
+            input_summary=prompt_text,
+            output_summary=ai_text or tool_text or note,
+            flat={
+                "SystemMessage": SYSTEM_PROMPT,
+                "HumanMessage": prompt_text,
+                "AIMessageToolCall": tool_call,  # {"name": "run_maritime_round", "args": {...}}；无则 None
+                "ToolMessage": tool_text,
+                "AIMessage": ai_text,
+                "trigger": "timer",
+                "thread_id": thread_id,
+            },
+            error=err_text,
         )
-    # 每拍激活 3~5 条 + bridge 每轮 2 条，无界累积拖慢全量加载——超上限按
-    # 完整轮删最老消息；失败仅 WARN（记忆裁剪绝不阻塞节拍）
+    # 每拍激活 3~5 条（节拍 Human + 工具返回 ToolMessage + 收尾 AI），无界
+    # 累积拖慢全量加载——超上限按完整轮删最老消息；失败仅 WARN（记忆裁剪
+    # 绝不阻塞节拍）
     await prune_thread_memory(
         agent, thread_id, limit=settings.tracks_supervisor_memory_max_messages
     )
@@ -268,18 +315,18 @@ async def run_supervisor_timer() -> None:
     """
     # 配置防呆警示：fresh 闸窗口 > 定时周期时，仅当恰好在周期内收包才放行
     # （语义近似窗口非空闸，不阻断运行——调参责任在运维）
-    if settings.tracks_push_fresh_sec > settings.tracks_maritime_interval_sec:
+    if settings.tracks_push_fresh_sec > settings.tracks_supervisor_activation_interval_sec:
         logger.warning(
             "[activator] tracks_push_fresh_sec=%.1f > interval=%.1f："
             "闸③退化为周期内偶发放行，建议调小 fresh 或调大 interval",
-            settings.tracks_push_fresh_sec, settings.tracks_maritime_interval_sec,
+            settings.tracks_push_fresh_sec, settings.tracks_supervisor_activation_interval_sec,
         )
     active = await _acquire_worker_lock()
     if not active:
         logger.info("[activator] worker 锁被占，降级 passive（只入队不研判）")
     try:
         while True:
-            await asyncio.sleep(settings.tracks_maritime_interval_sec)
+            await asyncio.sleep(settings.tracks_supervisor_activation_interval_sec)
             if not settings.tracks_auto_activation_enabled:
                 continue
             active = await _maintain_worker_lock(active)

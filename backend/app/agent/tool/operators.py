@@ -29,6 +29,7 @@ from app.agent.tool._shared.operators import (
     af_evaluate_threat,
     af_plan_generation,
     build_target_schema,
+    research_targets_from_snap,
 )
 from app.agent.tracks.window import track_registry
 from app.core.config import settings
@@ -116,14 +117,12 @@ async def op_situation_synthesis() -> str:
     """对时间窗内全部目标调用「态势生成算子」，输出全局威胁等级、主攻方向与处置优先级（自动完成各目标意图+威胁研判）。"""
     try:
         snap = await track_registry.snapshot()
+        # 研判目标构造（共享单一真相源）：友方入窗参与显示但不参与研判
+        targets = research_targets_from_snap(snap)
         sem = asyncio.Semaphore(settings.maritime_operator_concurrency)
 
-        async def _assess(tid: str, pts: list[dict]):
-            from app.agent.tool._shared.operators import schema_from_points
-
-            schema = schema_from_points(tid, pts)
-            if schema is None:
-                return tid, None, None, None
+        async def _assess(t: dict):
+            tid, schema = t["uuid"], t["schema"]
             async with sem:
                 try:
                     ir = await af_assess_intent(schema, await aget_scenario())
@@ -136,10 +135,10 @@ async def op_situation_synthesis() -> str:
                     logger.warning("[op_situation_synthesis] %s 研判降级：%s", tid, e)
                     return tid, schema, None, None
 
-        pairs = await asyncio.gather(*(_assess(tid, pts) for tid, pts in snap.items()))
+        pairs = await asyncio.gather(*(_assess(t) for t in targets))
         schemas = [schema for _, schema, _, _ in pairs if schema is not None]
         if not schemas:
-            return "⚠️ 当前时间窗内无有效目标航迹（各目标均不足 2 点），无法综合研判"
+            return "⚠️ 当前时间窗内无有效目标航迹（各目标均不足 2 点或仅余友方），无法综合研判"
 
         intents = {
             tid: ir["intent"] for tid, _, ir, _ in pairs

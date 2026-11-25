@@ -424,16 +424,17 @@ class Settings(BaseSettings):
     tracks_window_sec: int = 300                # 时间窗 TTL：过时航迹点自动淘汰
     # 主控自动激活总开关（演示/排障可关：只入队不研判）
     tracks_auto_activation_enabled: bool = True
-    # 海防研判定时器周期（秒）：到点且近端有推送才跑海防 graph（对齐 P2 心跳节奏，
-    # 智能体 LLM 约 12s 耗时须留余量；改小前先算成本：默认 2880 轮/天）
-    tracks_maritime_interval_sec: float = 10
+    # 主控（指控）智能体定时激活周期（秒）：到点且近端有推送才激活主控调度链
+    # （内含海防研判 graph；对齐 P2 心跳节奏，智能体 LLM 约 12s 耗时须留余量；
+    # 改小前先算成本：默认 2880 轮/天）
+    tracks_supervisor_activation_interval_sec: float = 10
     # 近端推送活跃闸（秒）：近 N 秒 subscriber 有收包才跑海防 graph（窗口 300s TTL
     # 太粗，剧本停推后最长 5 分钟仍白跑 LLM；本闸停推即秒级静默）。须 ≤ 定时周期
     tracks_push_fresh_sec: float = 5.0
     # 单拍主控激活墙钟（秒）：变体决策 ~1.5s + 工具内研判（图墙钟 180s）+ 收尾
     tracks_supervisor_activation_timeout_sec: float = 240.0
-    # supervisor-auto 主控记忆滑窗上限（每拍激活 3~5 条 + bridge 每轮 2 条，
-    # 无界累积拖慢全量加载；≈8 拍记忆）
+    # supervisor-auto 主控记忆滑窗上限（每拍激活 3~5 条：节拍 Human + 工具
+    # 返回 ToolMessage + 收尾 AI；无界累积拖慢全量加载；≈8 拍记忆）
     tracks_supervisor_memory_max_messages: int = 60
     # 系统 AuthContext 身份（后台自动激活不走 JWT 链；token 用量记到该用户名下）
     tracks_system_tenant_id: int = 1

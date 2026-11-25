@@ -11,8 +11,9 @@ import contextlib
 from types import SimpleNamespace
 
 import pytest
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
+from app.agent.main import SYSTEM_PROMPT
 from app.agent.subagent.maritime import service as maritime_svc
 from app.agent.subagent.maritime.exceptions import (
     MaritimeNoDataError,
@@ -40,7 +41,19 @@ class FakeSupervisorAgent:
     async def ainvoke(self, messages, config):
         self.config_seen = config
         self.messages_seen = messages
-        return {"messages": [AIMessage(content="")]}
+        # 对齐真实链路时序：决策轮（带 tool_calls）→ 工具返回（研判 md）→
+        # 压制输出的空 AIMessage
+        return {"messages": [
+            AIMessage(content="", tool_calls=[{
+                "name": "run_maritime_round", "args": {},
+                "id": "call_round", "type": "tool_call",
+            }]),
+            ToolMessage(
+                content="✅ 本轮海防研判完成：目标 2 个，全域威胁等级「严重」，态势卡已推送（1.2s）。研判结论：\n\n**T-17 越核心禁区**",
+                tool_call_id="call_round",
+            ),
+            AIMessage(content=""),
+        ]}
 
     async def aget_state(self, config):
         return SimpleNamespace(values={"messages": self.state_messages})
@@ -55,12 +68,10 @@ class FakeSupervisorAgent:
 @pytest.fixture(autouse=True)
 async def _clean_registry():
     await track_registry.clear()
-    act_mod.set_auto_agent(None)
     act_mod.set_scheduled_agent(None)
     act_mod._last_push_ts = 0.0
     yield
     await track_registry.clear()
-    act_mod.set_auto_agent(None)
     act_mod.set_scheduled_agent(None)
     act_mod._last_push_ts = 0.0
 
@@ -113,7 +124,7 @@ async def _run_timer_briefly(monkeypatch, *, rounds, enabled=True,
     monkeypatch.setattr(act_mod, "_acquire_worker_lock", fake_acquire)
     monkeypatch.setattr(act_mod, "_maintain_worker_lock", fake_maintain)
     monkeypatch.setattr(act_mod, "_release_worker_lock", fake_release)
-    monkeypatch.setattr(act_mod.settings, "tracks_maritime_interval_sec", 0.05)
+    monkeypatch.setattr(act_mod.settings, "tracks_supervisor_activation_interval_sec", 0.05)
     monkeypatch.setattr(act_mod.settings, "tracks_auto_activation_enabled", enabled)
     # fresh 窗口取宽（10s）确保 0.2s 测试窗内一次 mark 后闸③持续开
     monkeypatch.setattr(act_mod.settings, "tracks_push_fresh_sec", 10.0)
@@ -176,17 +187,31 @@ class TestMaritimeRoundTool:
     """run_maritime_round @tool：主控调度变体的定时研判入口（@tool 永不抛）。"""
 
     async def test_success_message(self, monkeypatch):
+        md = "**T-17 越核心禁区高速突防**\n\n【全局态势】两目标持续抵近。"
         async def fake_ainvoke():
             return {"matrix": {"T-17": {"threatIndex": 0.8},
                                "T-21": {"threatIndex": 0.6}},
                     "card": {"synthesis": {"globalLevelLabel": "严重"}},
-                    "analysis_md": "x", "elapsed": 0.1}
+                    "analysis_md": md, "elapsed": 0.1}
 
         # 工具函数体内延迟 import，mock service 模块属性即生效
         monkeypatch.setattr(maritime_svc, "ainvoke_maritime", fake_ainvoke)
         text = await run_maritime_round.ainvoke({})
         assert "2 个" in text and "严重" in text
         assert "态势卡已推送" in text and "无需输出任何总结" in text
+        # 结论 md 随工具返回（ToolMessage 落变体历史，替代旧 bridge 回写）
+        assert md in text
+
+    async def test_empty_md_falls_back_to_summary(self, monkeypatch):
+        """analysis_md 空（防御分支）→ 回退短摘要，不含 md 框架。"""
+        async def fake_ainvoke():
+            return {"matrix": {"T-17": {}}, "card": {"synthesis": {}},
+                    "analysis_md": "", "elapsed": 0.1}
+
+        monkeypatch.setattr(maritime_svc, "ainvoke_maritime", fake_ainvoke)
+        text = await run_maritime_round.ainvoke({})
+        assert "态势卡已推送" in text and "无需输出任何总结" in text
+        assert "研判结论" not in text
 
     async def test_no_data_message(self, monkeypatch):
         async def no_data():
@@ -260,8 +285,61 @@ class TestSupervisorActivation:
         assert span["ok"] is True
         assert span["name"] == "定时激活主控智能体"
         assert span["agent"] == "supervisor" and span["stage_no"] == 1
-        assert span["attributes"]["thread_id"] == "supervisor-auto"
-        assert span["attributes"]["trigger"] == "timer"
+        # 对话面 flat 五消息键 + 元属性（详情 JSON 顶层键，「其他字段不显示」）
+        flat = span["flat"]
+        assert flat["SystemMessage"] == SYSTEM_PROMPT  # 主控系统提示原文
+        assert "定时研判节拍" in flat["HumanMessage"]
+        assert "run_maritime_round" in flat["HumanMessage"]
+        assert flat["AIMessageToolCall"] == {  # 决策轮发起的工具调用
+            "name": "run_maritime_round", "args": {},
+        }
+        assert "本轮海防研判完成" in flat["ToolMessage"]
+        assert flat["AIMessage"] is None  # 收尾被激活指令压制（空 AIMessage）
+        assert flat["trigger"] == "timer"
+        assert flat["thread_id"] == "supervisor-auto"
+        # 键序锁：构造序即对话时序显示序（MySQL JSON 列会重排，读侧
+        # aspan_detail 按 _DETAIL_KEY_ORDER 恢复——此处锁写侧源头序）
+        assert list(flat.keys()) == [
+            "SystemMessage", "HumanMessage", "AIMessageToolCall",
+            "ToolMessage", "AIMessage", "trigger", "thread_id",
+        ]
+        # 旧嵌套结构不再存在
+        assert span["request"] is None and span["response"] is None
+        assert span["attributes"] is None
+        # output_summary（列表 tooltip 用）回退链：AI 空 → 取工具返回的结论
+        assert span["output_summary"] == flat["ToolMessage"]
+        assert span["output_summary"].startswith("✅ 本轮海防研判完成")
+        assert span["error_text"] is None
+        assert "定时研判节拍" in span["input_summary"]
+
+    async def test_variant_reply_preferred(self):
+        """变体收尾轮有实际输出时：variant_reply 有值且 output_summary 取 AI
+        文本（回退链 AI 优先）。"""
+        class ReplyAgent(FakeSupervisorAgent):
+            async def ainvoke(self, messages, config):
+                self.config_seen = config
+                self.messages_seen = messages
+                return {"messages": [
+                    AIMessage(content="", tool_calls=[{
+                        "name": "run_maritime_round", "args": {},
+                        "id": "c1", "type": "tool_call",
+                    }]),
+                    ToolMessage(content="研判结论 md", tool_call_id="c1"),
+                    AIMessage(content="收尾轮输出"),
+                ]}
+
+        act_mod.set_scheduled_agent(ReplyAgent())
+        recorder.reset_for_test()
+        try:
+            await act_mod._activate_supervisor()
+            spans = [s for s in recorder._BUFFER
+                     if s["interface"] == "supervisor_activation"]
+        finally:
+            recorder.reset_for_test()
+        span = spans[0]
+        assert span["flat"]["AIMessage"] == "收尾轮输出"
+        assert span["flat"]["ToolMessage"] == "研判结论 md"
+        assert span["output_summary"] == "收尾轮输出"
 
     async def test_ainvoke_failure_records_error_span(self, monkeypatch):
         class BoomAgent(FakeSupervisorAgent):
@@ -278,6 +356,15 @@ class TestSupervisorActivation:
             recorder.reset_for_test()
         assert spans and spans[-1]["ok"] is False
         assert spans[-1]["stage_no"] == 1
+        # 失败详情：error 带异常类名+消息；对话面无输出两键 None
+        assert spans[-1]["error_text"] is not None
+        assert spans[-1]["error_text"].startswith("RuntimeError")
+        flat = spans[-1]["flat"]
+        assert flat["ToolMessage"] is None and flat["AIMessage"] is None
+        assert flat["AIMessageToolCall"] is None  # 未走到决策轮即炸
+        # 系统提示与激活指令仍在（失败也可审计当时发了什么）
+        assert flat["SystemMessage"] == SYSTEM_PROMPT
+        assert "定时研判节拍" in flat["HumanMessage"]
 
     async def test_memory_pruned_after_activation(self):
         """激活成功后 supervisor-auto 滑窗：80 条 → 删 20 条（10 轮对话对）。"""
@@ -314,11 +401,6 @@ class TestSupervisorActivation:
         await act_mod._activate_supervisor()  # 裁剪失败仅 WARN，不抛
 
     async def test_get_set_agents(self):
-        marker = object()
-        act_mod.set_auto_agent(marker)
-        assert act_mod.get_auto_agent() is marker
-        act_mod.set_auto_agent(None)
-        assert act_mod.get_auto_agent() is None
         sched = object()
         act_mod.set_scheduled_agent(sched)
         assert act_mod.get_scheduled_agent() is sched
@@ -376,18 +458,18 @@ class TestSubscriber:
         ]
         return _json.dumps({"batchTimestamp": now, "targets": targets})
 
-    async def test_friendly_targets_filtered(self):
-        # 友方目标入窗前整点丢弃：混合批只留非 friendly，窗口不残留友方点
+    async def test_friendly_targets_enqueued(self):
+        # 友方目标全量入窗（态势显示需要：队列/海图尾迹出友方）——
+        # 「友方不参与研判」的过滤在研判入口统一做（research_targets_from_snap）
         await sub_mod._handle_message(
             self._payload([("T-1", "friendly"), ("T-2", "hostile"), ("T-3", "unknown")])
         )
-        assert await track_registry.target_ids() == ["T-2", "T-3"]
+        assert await track_registry.target_ids() == ["T-1", "T-2", "T-3"]
 
-    async def test_friendly_only_batch_skips_enqueue_but_refreshes_activity(self):
-        # 纯友方批：不入窗（append_batch 空列表安全），但活跃闸照刷——
-        # producer 活着就是闸③依据，过滤不改变近端活跃语义
+    async def test_friendly_only_batch_enqueued_and_refreshes_activity(self):
+        # 纯友方批：照常入窗，活跃闸照刷——producer 活着就是闸③依据
         await sub_mod._handle_message(self._payload([("T-1", "friendly")]))
-        assert await track_registry.target_ids() == []
+        assert await track_registry.target_ids() == ["T-1"]
         assert act_mod._last_push_ts > 0.0
 
     async def test_watchdog_ping_distinguishes_connection_health(self):

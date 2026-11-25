@@ -4,6 +4,8 @@
 import asyncio
 import json
 from collections import deque
+from datetime import datetime
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -166,6 +168,104 @@ def test_build_payload_includes_error_text():
         {"request": {"a": 1}, "response": None, "attributes": None, "error_text": "E_V"}
     )
     assert payload is not None and payload["error"] == "E_V"
+
+
+def test_build_payload_flat_flattens_with_error():
+    """flat 平铺通道：消息键与元属性直入 payload 顶层 + error 附加（失败轮）。"""
+    payload = recorder._build_payload({
+        "flat": {"SystemMessage": "sys", "HumanMessage": "hi",
+                 "ToolMessage": "md", "AIMessage": None,
+                 "trigger": "timer", "thread_id": "supervisor-auto"},
+        "error_text": "RuntimeError: x",
+    })
+    assert payload == {
+        "SystemMessage": "sys", "HumanMessage": "hi",
+        "ToolMessage": "md", "AIMessage": None,
+        "trigger": "timer", "thread_id": "supervisor-auto",
+        "error": "RuntimeError: x",
+    }
+
+
+def test_build_payload_flat_wins_over_request():
+    """flat 与 request/response/attributes 同传：flat 优先其余忽略（互斥语义）。"""
+    payload = recorder._build_payload({
+        "flat": {"k": "v"},
+        "request": {"ignored": 1}, "response": {"ignored": 2},
+        "attributes": {"ignored": 3}, "error_text": None,
+    })
+    assert payload == {"k": "v"}
+
+
+async def test_aspan_detail_drops_summary_keys(monkeypatch):
+    """L1 详情响应契约：无 input_summary/output_summary（DB 列保留供列表
+    tooltip 消费，只是详情 JSON 不再显示）；对话面键按 _DETAIL_KEY_ORDER
+    重排——payload_json 给乱序 dict 模拟 MySQL JSON 列读出序。"""
+    row = SimpleNamespace(
+        id=7, trace_id="t-1", stage_no=1, agent="supervisor",
+        interface="supervisor_activation", name="定时激活主控智能体",
+        target_id=None, task_id=None, ok=True, duration_ms=1234,
+        error_text=None,
+        # 乱序：模拟 MySQL「键长升序」重排后的读出形态
+        payload_json={"trigger": "timer", "AIMessage": None, "thread_id": "supervisor-auto",
+                      "ToolMessage": "md", "HumanMessage": "hi", "SystemMessage": "sys",
+                      "AIMessageToolCall": {"name": "run_maritime_round", "args": {}},
+                      "error": "RuntimeError: x"},
+        ts=datetime(2026, 11, 25, 10, 0, 0),
+        input_summary="in", output_summary="out",  # DB 列仍在——响应必须丢弃
+    )
+
+    class _FakeSession:
+        async def scalar(self, *_args, **_kw):
+            return row
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return False
+
+    monkeypatch.setattr(
+        trace_repository, "async_session_factory", lambda: _FakeSession()
+    )
+    d = await trace_repository.aspan_detail(7)
+    assert d is not None
+    assert "input_summary" not in d and "output_summary" not in d
+    # 恢复对话时序键序；未命中键（error）按读出序殿后
+    assert list(d["payload"].keys()) == [
+        "SystemMessage", "HumanMessage", "AIMessageToolCall",
+        "ToolMessage", "AIMessage", "trigger", "thread_id", "error",
+    ]
+    assert d["payload"]["SystemMessage"] == "sys" and d["payload"]["trigger"] == "timer"
+
+
+async def test_aspan_detail_non_chat_payload_order_untouched(monkeypatch):
+    """非对话面 span（request/response/attributes 结构）零命中键 → 原序
+    不动（重排兼容性守护）。"""
+    row = SimpleNamespace(
+        id=9, trace_id="t-2", stage_no=2, agent="operator",
+        interface="assess_intent", name="意图研判", target_id="T-17",
+        task_id=None, ok=True, duration_ms=8,
+        error_text=None,
+        payload_json={"response": {"intent": {}}, "request": {"target": {}}},
+        ts=datetime(2026, 11, 25, 10, 0, 1),
+        input_summary=None, output_summary="ok",
+    )
+
+    class _FakeSession:
+        async def scalar(self, *_args, **_kw):
+            return row
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return False
+
+    monkeypatch.setattr(
+        trace_repository, "async_session_factory", lambda: _FakeSession()
+    )
+    d = await trace_repository.aspan_detail(9)
+    assert list(d["payload"].keys()) == ["response", "request"]
 
 
 # ---------- flush 失败回滚重试 ----------

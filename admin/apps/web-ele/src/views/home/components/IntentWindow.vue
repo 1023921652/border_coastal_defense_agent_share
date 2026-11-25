@@ -30,6 +30,8 @@ const props = defineProps<{
   roundTs?: null | string;
   /** 焦点目标（身份行：uuid/类型/敌我；null=窗口无目标） */
   target?: InsightApi_WindowTarget | null;
+  /** 航迹窗口无目标——盖「等待数据接入」空态层（与 hasRound 语义正交） */
+  waiting?: boolean;
 }>();
 type InsightApi_IntentSpanOut = import('#/api').InsightApi.IntentSpanOut;
 type InsightApi_WindowTarget = import('#/api').InsightApi.WindowTarget;
@@ -77,7 +79,12 @@ function isChange(i: number): boolean {
 </script>
 
 <template>
-  <HudShellPanel id="W2" title="意图研判">
+  <HudShellPanel
+    id="W2"
+    title="意图研判"
+    :empty="waiting"
+    empty-text="等待数据接入"
+  >
     <template v-if="roundTime" #header-extra>
       <span class="round-ts num" title="研判轮完成时刻">研判 {{ roundTime }}</span>
     </template>
@@ -102,7 +109,11 @@ function isChange(i: number): boolean {
         </div>
 
         <div v-if="!intent" class="state-note--inline">
-          该目标暂无意图研判明细（新目标待下轮研判）
+          {{
+            target?.iff === 'friendly'
+              ? '友方目标不参与研判'
+              : '该目标暂无意图研判明细（新目标待下轮研判）'
+          }}
         </div>
 
         <template v-else>

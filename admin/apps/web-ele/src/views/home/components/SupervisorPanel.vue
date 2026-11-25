@@ -26,7 +26,7 @@ const props = defineProps<{
   demandTasks?: InsightApi_DemandTask[];
   /** 最新研判轮全景（null=无研判数据） */
   pipeline: InsightApi_PipelineRound | null;
-  /** 航迹窗口目标（行身份基座） */
+  /** 航迹窗口目标（行身份基座；友方滤除——W1 调度视角仅研判目标） */
   targets: InsightApi_WindowTarget[];
 }>();
 
@@ -79,6 +79,12 @@ const spans = computed<InsightApi_RoundSpan[]>(
   () => props.pipeline?.spans ?? [],
 );
 const hasRound = computed(() => props.pipeline !== null);
+
+/** 研判目标（滤友方）：W1 是主控调度视角——友方不参与研判链，
+ *  矩阵行与进行中占位行均不展示（与 backend 研判入口过滤同语义） */
+const researchTargets = computed(() =>
+  props.targets.filter((t) => t.iff !== 'friendly'),
+);
 
 /** 回放/流水展示序：按拓扑序稳定排序（同拓扑位保持原 id 序，批次内不乱序） */
 const orderedSpans = computed<InsightApi_RoundSpan[]>(() => {
@@ -157,7 +163,7 @@ const matrixRows = computed<MatrixRow[]>(() => {
     'situation_agent',
     'c2_push_situation',
   ]);
-  return props.targets.map((t) => ({
+  return researchTargets.value.map((t) => ({
     cells: [
       perceiveCell,
       // Ⅱ 海防研判智能体：意图 + 威胁双算子逐目标聚合
@@ -319,7 +325,7 @@ function targetRows(
   const running = !roundDone.value && currentIface.value === iface;
   if (running) {
     const seen = new Set(list.map((s) => s.target_id ?? ''));
-    for (const t of props.targets) {
+    for (const t of researchTargets.value) {
       if (!seen.has(t.uuid)) {
         rows.push(runRow(`${iface}-ph-${t.uuid}`, `${t.uuid}${label}`));
       }

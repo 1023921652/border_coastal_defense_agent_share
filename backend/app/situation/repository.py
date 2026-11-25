@@ -66,8 +66,7 @@ async def save_card(card: dict) -> None:
     """推卡落库（upsert）。失败抛 SQLAlchemyError 由 caller 决策——
     assembly 侧仅 WARN，绝不阻断推卡主链路。
 
-    卡片为 V1.0 3.1.5 新契约（situationId/createTime 键，无 priority；
-    priority 列 NOT NULL+CHECK 保留写死 'P2' 占位免迁移）。
+    卡片为 V1.0 3.1.5 新契约（situationId/createTime 键，无 priority）。
     撞 unique(situation_id)（号池 wrap 复用槽位 / 并发取号）→ 整行覆盖：
     新态势顶替旧态势，coa_md/coa_generated_at 置 NULL——旧方案不得串到新态势。
     """
@@ -87,10 +86,30 @@ async def save_card(card: dict) -> None:
         generated_at = now_bj_naive()
 
     now = now_bj_naive()
+    #   两步各干什么
+    #
+    #   stmt = mysql_insert(SituationCardRecord).values(...)          # ① 造一条 INSERT
+    #   stmt = stmt.on_duplicate_key_update(...)                      # ② 给它加"撞键改写"子句，重新赋回 stmt
+    #
+    #   最终发给 MySQL 的是一条原子 SQL，语义是「INSERT ... ON DUPLICATE KEY UPDATE ...」：
+    #
+    #   INSERT INTO situation_cards (situation_id, headline, ..., coa_md, ...)
+    #   VALUES (5, 'T-17 威胁严重...', ..., NULL, ...)
+    #   ON DUPLICATE KEY UPDATE
+    #       headline      = VALUES(headline),      -- 数据列 ← 新卡的值
+    #       generated_at  = VALUES(generated_at),
+    #       card_json     = VALUES(card_json),
+    #       coa_md        = NULL,                  -- 衍生列 ← 清零
+    #       coa_override_json = NULL,
+    #       expert_review = NULL, ...
+    #
+    #   MySQL 执行时的两条分支：
+    #
+    #   - situation_id=5 不存在 → 按普通 INSERT 插新行（用 values(...) 里的值）
+    #   - situation_id=5 已存在（撞唯一键）→ 不报错、不插，改为更新旧行，赋值取 ON DUPLICATE KEY UPDATE 里写的
     stmt = mysql_insert(SituationCardRecord).values(
         enterprise_id=settings.tracks_system_tenant_id,
         situation_id=sid,
-        priority="P2",
         headline=(card.get("headline") or "")[:_HEADLINE_MAX],
         generated_at=generated_at,
         created_at=now,
@@ -104,7 +123,6 @@ async def save_card(card: dict) -> None:
         expert_reviewed_at=None,
     )
     stmt = stmt.on_duplicate_key_update(
-        priority=stmt.inserted.priority,
         headline=stmt.inserted.headline,
         generated_at=stmt.inserted.generated_at,
         created_at=stmt.inserted.created_at,

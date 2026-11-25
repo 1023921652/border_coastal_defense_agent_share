@@ -5,9 +5,11 @@ import { THREAT_LEVELS, typeLabelOf } from '../constants/insight';
 
 /**
  * V3 左列目标队列（数据渠道严格划分）：行身份 ← 航迹窗口目标
- * （track_registry 实时，新目标秒级出现不等研判）；意图/威胁列 ← 最新
- * 研判轮对应算子输出叠加（无研判数据显「意图待定」/「--」）；排序 ←
- * 威胁算子 threat_index 降序。告警红标已移除（告警归综合态势顶栏 ticker）。
+ * （track_registry 实时，含友方——新目标秒级出现不等研判，友方行显
+ * 「友方 · 不参与研判」专态）；意图/威胁列 ← 最新研判轮对应算子输出
+ * 叠加（无研判数据显「意图待定」/「--」）；排序 ← 威胁算子
+ * threat_index 降序（友方无值垫底）。告警红标已移除（告警归综合态势
+ * 顶栏 ticker）。
  */
 defineOptions({ name: 'TargetQueue' });
 
@@ -33,6 +35,7 @@ type InsightApi_ThreatSpanOut = import('#/api').InsightApi.ThreatSpanOut;
 interface Row {
   color: string;
   conf: string;
+  friendly: boolean;
   grade: { color: string; label: string };
   indexPct: string;
   intentLabel: string;
@@ -53,14 +56,22 @@ const rows = computed<Row[]>(() => {
     const threat = props.threatByTid?.get(t.uuid)?.threat;
     const meta = THREAT_LEVELS[threat?.threatLevel ?? ''];
     const idx = threat?.threatIndex;
+    // 友方目标：入窗参与显示（海图绿圈+尾迹）但永不研判——专态占位，
+    // 防误导性的「研判中/意图待定」（threatIndex 无值排序天然垫底）
+    const friendly = t.iff === 'friendly';
     return {
       color: props.colorMap?.get(t.uuid) ?? 'rgba(0, 229, 255, 0.3)',
       conf: fmtConf(intent?.confidence),
-      grade: meta
-        ? { color: meta.color, label: threat?.levelLabel ?? meta.label }
-        : { color: '#7C93B0', label: '研判中' },
+      friendly,
+      grade: friendly
+        ? { color: '#2ECC71', label: '友方' }
+        : meta
+          ? { color: meta.color, label: threat?.levelLabel ?? meta.label }
+          : { color: '#7C93B0', label: '研判中' },
       indexPct: fmtIndex(idx),
-      intentLabel: intent?.primaryLabel || '意图待定',
+      intentLabel: friendly
+        ? '友方 · 不参与研判'
+        : intent?.primaryLabel || '意图待定',
       isFocus: t.uuid === props.focusTid,
       microWidth: microWidth(idx),
       typeLabel: typeLabelOf(t),

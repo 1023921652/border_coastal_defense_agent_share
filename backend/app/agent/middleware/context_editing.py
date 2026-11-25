@@ -40,8 +40,8 @@ class ContextEditingMiddleware(_BaseContextEditingMiddleware):
     def __init__(
         self,
         *,
-        trigger: int = 20000,
-        keep: int = 3,
+        trigger: int = 800000,
+        keep: int = 30,
         clear_tool_inputs: bool = True,
         exclude_tools: Sequence[str] = (),
         placeholder: str = "[cleared]",

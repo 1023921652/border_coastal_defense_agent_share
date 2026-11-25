@@ -1,5 +1,5 @@
 <script lang="ts" setup>
-import { ref } from 'vue';
+import { computed, ref } from 'vue';
 
 import GlobalStatusBar from './components/GlobalStatusBar.vue';
 import HudSeaMap from './components/HudSeaMap.vue';
@@ -20,14 +20,13 @@ import { useInsightFeed } from './composables/useInsightFeed';
  * 一律退化为面板内自滚；数据面 useInsightFeed 单聚合接口 1s 轮询，渲染渠道
  * 严格划分：目标队列行身份 ← 航迹窗口实时、W2 ← 意图算子、W3 ← 威胁算子、综合态势+告警 ←
  * 态势卡、W1 ← 研判轮 trace 聚合、海图 tracks ← 仿真推送、W7 ← 算子流水；
- * W4/W5/W6 为壳空态。L1 Trace 全屏覆盖层挂根容器（顶栏按钮打开，组件内
+ * W4/W5/W6 为壳空态。链路追踪（L1 Trace）全屏覆盖层挂根容器（顶栏按钮打开，组件内
  * 部 5s 轻量轮询 + Esc 关闭，关闭即卸载停止轮询）。
  */
 defineOptions({ name: 'HomePage' });
 
 const {
   status,
-  running,
   tick,
   card,
   tracks,
@@ -49,23 +48,30 @@ const {
 } = useInsightFeed();
 
 const traceOpen = ref(false);
+
+/** 无目标等待态（航迹窗口空=剧本未跑/停推）：全页面板统一盖
+ *  「等待数据接入」空态层（复用 HudShellPanel empty 机制），目标
+ *  入窗即自动恢复——页面布局壳保持不变 */
+const waitingData = computed(() => targets.value.length === 0);
 </script>
 
 <template>
   <div class="insight-root">
     <GlobalStatusBar
       :card="card"
-      :focus-tid="effectiveFocusTid"
-      :running="running"
       :status="status"
-      :tick="tick"
+      :waiting="waitingData"
       @open-trace="traceOpen = true"
     />
 
     <div class="main">
       <!-- 列1：目标队列 -->
       <div class="col col--queue">
-        <HudShellPanel title="目标队列">
+        <HudShellPanel
+          title="目标队列"
+          :empty="waitingData"
+          empty-text="等待数据接入"
+        >
           <TargetQueue
             :color-map="targetColorMap"
             :focus-tid="effectiveFocusTid"
@@ -85,6 +91,7 @@ const traceOpen = ref(false);
           :result="focusIntent"
           :round-ts="roundTs"
           :target="focusTarget"
+          :waiting="waitingData"
         />
         <ThreatWindow
           :has-round="pipeline !== null"
@@ -92,12 +99,17 @@ const traceOpen = ref(false);
           :result="focusThreat"
           :round-ts="roundTs"
           :target="focusTarget"
+          :waiting="waitingData"
         />
       </div>
 
       <!-- 列3：海图 + W1 主控调度 -->
       <div class="col col--center">
-        <HudShellPanel title="多目标态势海图">
+        <HudShellPanel
+          title="多目标态势海图"
+          :empty="waitingData"
+          empty-text="等待数据接入"
+        >
           <HudSeaMap
             :color-map="targetColorMap"
             :focus-tid="effectiveFocusTid"
@@ -108,7 +120,13 @@ const traceOpen = ref(false);
             @select="setFocus"
           />
         </HudShellPanel>
-        <HudShellPanel agent="Supervisor" id="W1" title="主控智能体调度">
+        <HudShellPanel
+          agent="Supervisor"
+          id="W1"
+          title="主控智能体调度"
+          :empty="waitingData"
+          empty-text="等待数据接入"
+        >
           <SupervisorPanel
             :color-map="targetColorMap"
             :demand-tasks="supervisor.demand_tasks"
@@ -121,12 +139,19 @@ const traceOpen = ref(false);
 
       <!-- 列4：W4 知识图谱 / W5 方案推演（壳） -->
       <div class="col">
-        <HudShellPanel agent="API-KG" empty id="W4" title="知识图谱穿透检索" />
+        <HudShellPanel
+          agent="API-KG"
+          empty
+          id="W4"
+          title="知识图谱穿透检索"
+          :empty-text="waitingData ? '等待数据接入' : '业务待接入'"
+        />
         <HudShellPanel
           agent="方案生成智能体"
           empty
           id="W5"
           title="行动方案并行推演"
+          :empty-text="waitingData ? '等待数据接入' : '业务待接入'"
         />
       </div>
     </div>
@@ -137,8 +162,15 @@ const traceOpen = ref(false);
         empty
         id="W6"
         title="执行监控 · 时空孪生比对"
+        :empty-text="waitingData ? '等待数据接入' : '业务待接入'"
       />
-      <HudShellPanel agent="API 网关" id="W7" title="智能体数据访问监控">
+      <HudShellPanel
+        agent="API 网关"
+        id="W7"
+        title="智能体数据访问监控"
+        :empty="waitingData"
+        empty-text="等待数据接入"
+      >
         <template #header-extra>
           <span class="lamp lamp--run"></span>
           <span>只读 · 全程审计</span>

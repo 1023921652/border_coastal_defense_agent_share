@@ -1206,6 +1206,11 @@ async def test_save_card_real_db_roundtrip():
     断链；全 mock 测试（fake save_card）与端点内存态测试均不触达，唯真库
     INSERT 能锁住。槽位顶替语义（同 sid 重推覆盖）一并验证。"""
     from app.situation import repository as repo
+    from app.situation.models import SituationCardRecord
+
+    # priority 列已删（drop_priority_from_situation_cards 迁移）——锁 ORM 层
+    # 不再复活：NOT NULL 无默认的残留列会让每拍 INSERT 静默挂掉
+    assert not hasattr(SituationCardRecord, "priority")
 
     card = {
         "situationId": "9901",

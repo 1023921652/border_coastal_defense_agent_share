@@ -6,8 +6,8 @@
   wrap 复用最旧槽位（save_card upsert 顶替，见 repository）
 - card_json 全量卡片（JSON 列，V1.0 3.1.5 新契约）：方案卡需回显关联态势
   内容，前端本地卡可能已被关闭/顶替，回显数据必须由后端从库组装
-- priority 列已随 V1.0 契约退役（卡片无 priority）：NOT NULL+CHECK 保留，
-  save_card 恒写 'P2' 占位免迁移；索引 ix_sitcard_eid_priority 同保留
+- priority 列已随 V1.0 契约删除（迁移 drop_priority_from_situation_cards）：
+  卡片无 priority，全局威胁等级由 card_json.synthesis 确定性承载
 - coa_md / coa_generated_at 可空：方案与态势的关联 = 同行回填（后写赢），
   未生成过方案的两列为 NULL；槽位被新态势顶替时一并置空
 - expert_review 可空：专家评审（打分+逐目标合理性判定）同行后写赢，
@@ -46,12 +46,8 @@ class SituationCardRecord(Base):
 
     __tablename__ = "situation_cards"
     __table_args__ = (
-        CheckConstraint(
-            "priority IN ('P0','P1','P2')", name="ck_sitcard_priority",
-        ),
         CheckConstraint("enterprise_id > 0", name="ck_sitcard_eid_positive"),
         Index("ix_sitcard_eid_created", "enterprise_id", "created_at"),
-        Index("ix_sitcard_eid_priority", "enterprise_id", "priority"),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
@@ -62,8 +58,7 @@ class SituationCardRecord(Base):
         String(16), nullable=False, unique=True, comment="态势 id，前端/主控/方案关联键",
     )
 
-    # 冗余检索字段（全量数据在 card_json）；priority 已退役恒 'P2' 占位
-    priority: Mapped[str] = mapped_column(String(8), nullable=False, comment="P0/P1/P2")
+    # 冗余检索字段（全量数据在 card_json）
     headline: Mapped[str] = mapped_column(
         String(128), nullable=False, comment="卡片标题（截断由写入方保证）",
     )

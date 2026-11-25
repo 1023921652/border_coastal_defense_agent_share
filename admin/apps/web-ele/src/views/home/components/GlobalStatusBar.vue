@@ -1,14 +1,11 @@
 <script lang="ts" setup>
 import type { FeedStatus } from '../composables/useInsightFeed';
 
-import { computed, onMounted, onUnmounted, ref } from 'vue';
-
-import { THREAT_LEVELS } from '../constants/insight';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 
 /**
- * V3 顶栏：平台标识 + 焦点行（焦点目标/目标数/tick）+ 最新态势摘要
- * （全局威胁等级徽章/headline/生成时刻 createTime）+ L1 TRACE 入口 +
- * 轮询状态灯 + 实时时钟（priority 徽章已随 V1.0 契约删除）。
+ * V3 顶栏：平台标识 + 综合态势告警上下轮播（态势徽章/headline/焦点行/
+ * 剧本标签已按展示裁定删除）+ 链路追踪入口 + 轮询状态灯 + 实时时钟。
  *
  * 原型的六阶段条/人工门禁灯为纯模拟回放特性（后端无对应数据），按范围
  * 裁定不实现；L1 全链路视图改为 TraceOverlay 全屏覆盖（按钮打开）。
@@ -17,10 +14,9 @@ defineOptions({ name: 'GlobalStatusBar' });
 
 const props = defineProps<{
   card: null | SimulationApi_SituationCard;
-  focusTid?: null | string;
-  running?: boolean;
   status: FeedStatus;
-  tick?: number;
+  /** 航迹窗口无目标——不显示旧态势卡遗留告警（等待数据接入语义） */
+  waiting?: boolean;
 }>();
 
 const emit = defineEmits<{ 'open-trace': [] }>();
@@ -42,12 +38,10 @@ const statusMeta = computed(() => {
   }
 });
 
-const generatedTime = computed(
-  () => (props.card?.createTime ?? '').slice(11, 19) || '--:--:--',
-);
-
-/** 综合态势告警汇聚（渠道划分：全局 alerts 在前 + 逐目标 alerts 保序去重） */
+/** 综合态势告警汇聚（渠道划分：全局 alerts 在前 + 逐目标 alerts 保序去重；
+ *  无目标时返回空——card 仍是最后一张旧卡，防旧告警在等待期残留轮播） */
 const alertList = computed<string[]>(() => {
+  if (props.waiting) return [];
   const synthesis = props.card?.synthesis;
   const raw: string[] = [];
   const globalAlerts = synthesis?.alerts;
@@ -61,15 +55,47 @@ const alertList = computed<string[]>(() => {
   return [...new Set(raw.filter((a) => typeof a === 'string' && a))];
 });
 
-/** 全局威胁等级徽章（色随四级；数据缺席青色占位） */
-const levelBadge = computed(() => {
-  const level = props.card?.synthesis?.globalThreatLevel ?? '';
-  const meta = THREAT_LEVELS[level];
-  return {
-    color: meta?.color ?? '#00E5FF',
-    label: props.card?.synthesis?.globalLevelLabel ?? meta?.label ?? '--',
-  };
-});
+// --- 告警上下轮播 ---
+const ALERT_ROTATE_MS = 4000;
+const alertIndex = ref(0);
+let tickerTimer: null | ReturnType<typeof setInterval> = null;
+
+/** 分级告警前缀 → 播报色（对齐算子 synthesis.py 告警四类文案前缀；
+ *  空域/海域事件、持续监视无级别前缀 → 平台青色中性提示色） */
+const ALERT_COLORS: Record<string, string> = {
+  '红色告警：': '#FF4755',
+  '橙色告警：': '#FF9F43',
+  '黄色告警：': '#FECA57',
+};
+
+function alertColor(text: string): string {
+  for (const [prefix, color] of Object.entries(ALERT_COLORS)) {
+    if (text.startsWith(prefix)) return color;
+  }
+  return '#00E5FF';
+}
+
+/** 告警列表内容变化：重置到首条 + 重建定时器（单条静止不轮播；旧定时器
+ *  必须清理，防列表更新后残留定时器推越界索引/错拍）。
+ *  watch source 用内容键而非数组引用：1s 轮询每秒给 card 赋新引用，
+ *  computed 重算返回新数组引用（内容相同）——直接 watch 会让浅比较
+ *  恒不等、每秒重置索引重建定时器，轮播永远停在第一条。NUL 分隔
+ *  防 ['ab','c'] 与 ['a','bc'] 拼接歧义 */
+watch(
+  () => alertList.value.join('\u0000'),
+  () => {
+    alertIndex.value = 0;
+    if (tickerTimer) clearInterval(tickerTimer);
+    const list = alertList.value;
+    tickerTimer =
+      list.length > 1
+        ? setInterval(() => {
+            // 取模天然防越界（列表并发变化的过渡帧兜底）
+            alertIndex.value = (alertIndex.value + 1) % list.length;
+          }, ALERT_ROTATE_MS)
+        : null;
+  },
+);
 
 /** 本地实时时钟（HH:MM:SS，每秒刷新） */
 const clock = ref('--:--:--');
@@ -86,49 +112,53 @@ onMounted(() => {
 });
 onUnmounted(() => {
   if (clockTimer) clearInterval(clockTimer);
+  if (tickerTimer) clearInterval(tickerTimer);
 });
 </script>
 
 <template>
   <header class="top">
     <div class="logo">
-      <b>边海防指控平台</b>
-      <span>AGENT INSIGHT · 智能体分析透视</span>
-    </div>
-
-    <div class="taskid num">
-      焦点 <b>{{ focusTid ?? '--' }}</b> ·
-      <span>{{ card?.targets?.length ?? 0 }} 目标 · tick <b>{{ tick ?? 0 }}</b></span>
+      <b>智能体透视平台</b>
     </div>
 
     <div class="situation">
-      <template v-if="card">
-        <span
-          class="badge"
-          :style="{ borderColor: levelBadge.color, color: levelBadge.color }"
-        >
-          {{ levelBadge.label }}
-        </span>
-        <span class="headline" :title="card.headline">{{ card.headline }}</span>
+      <template v-if="card && !waiting">
         <span
           v-if="alertList.length > 0"
           class="alert-ticker"
           :title="alertList.join('\n')"
         >
-          <i class="alert-ticker__icon">⚠</i>
-          <span class="alert-ticker__text">{{ alertList[0] }}</span>
-          <b v-if="alertList.length > 1" class="alert-ticker__count num">
-            +{{ alertList.length - 1 }}
+          <i
+            class="alert-ticker__icon"
+            :style="{ color: alertColor(alertList[alertIndex] ?? '') }"
+            >⚠</i
+          >
+          <Transition name="ticker-slide" mode="out-in">
+            <span
+              :key="alertIndex"
+              class="alert-ticker__text"
+              :style="{ color: alertColor(alertList[alertIndex] ?? '') }"
+            >
+              {{ alertList[alertIndex] }}
+            </span>
+          </Transition>
+          <b
+            v-if="alertList.length > 1"
+            class="alert-ticker__count num"
+            :style="{ color: alertColor(alertList[alertIndex] ?? '') }"
+          >
+            {{ alertIndex + 1 }}/{{ alertList.length }}
           </b>
         </span>
-        <span class="gentime num">{{ generatedTime }}</span>
+        <span v-else class="no-alert">✓ 当前无告警</span>
       </template>
       <span v-else class="waiting">等待态势推送…</span>
     </div>
 
     <div class="meta">
       <button class="trace-btn" type="button" @click="emit('open-trace')">
-        L1 TRACE
+        链路追踪
       </button>
       <span
         class="lamp"
@@ -136,9 +166,6 @@ onUnmounted(() => {
         :style="{ background: statusMeta.color }"
       ></span>
       <span class="meta__text">{{ statusMeta.label }}</span>
-      <span class="meta__tick num">
-        剧本 {{ running ? '运行' : '停止' }}
-      </span>
     </div>
 
     <div class="clock num">{{ clock }}</div>
@@ -171,84 +198,37 @@ onUnmounted(() => {
   color: #ffffff;
 }
 
-.logo span {
-  font-size: 10.5px;
-  letter-spacing: 3px;
-  color: var(--cyan);
-}
-
-.taskid {
-  flex-shrink: 0;
-  font-size: 11.5px;
-  color: var(--txt-dim);
-}
-
-.taskid b {
-  color: var(--orange);
-}
-
 .situation {
   display: flex;
   flex: 1;
   gap: 10px;
   align-items: center;
+  justify-content: center;
   min-width: 0;
 }
 
-.badge {
-  flex-shrink: 0;
-  padding: 1px 8px;
-  font-family: var(--mono);
-  font-size: 12px;
-  font-weight: 700;
-  letter-spacing: 1px;
-  border: 1px solid;
-  border-radius: 2px;
-}
-
-.badge--level {
-  border-color: rgba(165, 91, 234, 0.6);
-  color: var(--purple);
-}
-
-.headline {
-  overflow: hidden;
-  font-size: 13px;
-  color: var(--txt);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.gentime {
-  flex-shrink: 0;
-  font-size: 12px;
-  color: var(--txt-dim);
-}
-
-/* 综合态势告警 ticker（无告警时不渲染、不占位） */
+/* 综合态势告警上下翻转轮播（无底纯文字大字播报，独占态势区居中；
+ *  perspective 供子元素 rotateX 翻转立体感；限宽防挤右区） */
 .alert-ticker {
   display: flex;
-  flex-shrink: 0;
-  gap: 5px;
+  flex: 0 1 60%;
+  gap: 6px;
   align-items: center;
-  max-width: 30%;
-  padding: 1px 8px;
-  background: rgba(255, 71, 87, 0.1);
-  border: 1px solid rgba(255, 71, 87, 0.45);
-  border-radius: 2px;
+  min-width: 0;
+  overflow: hidden;
+  perspective: 400px;
 }
 
+/* 颜色唯一来源走 alertColor()（按告警级别前缀动态着色） */
 .alert-ticker__icon {
   flex-shrink: 0;
-  font-size: 11px;
+  font-size: 14px;
   font-style: normal;
-  color: #ff4757;
 }
 
 .alert-ticker__text {
   overflow: hidden;
-  font-size: 11.5px;
-  color: #ff6b78;
+  font-size: 16px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -256,11 +236,36 @@ onUnmounted(() => {
 .alert-ticker__count {
   flex-shrink: 0;
   padding: 0 4px;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
-  color: #ffb3ba;
-  background: rgba(255, 71, 87, 0.22);
-  border-radius: 2px;
+}
+
+/* 告警轮播上下翻转过渡（绕横轴翻牌：新条从底边翻入、旧条向上翻出） */
+.ticker-slide-enter-active,
+.ticker-slide-leave-active {
+  transition:
+    transform 0.4s ease,
+    opacity 0.4s ease;
+}
+
+.ticker-slide-enter-from {
+  transform: rotateX(90deg);
+  opacity: 0;
+}
+
+.ticker-slide-leave-to {
+  transform: rotateX(-90deg);
+  opacity: 0;
+}
+
+/* 态势正常安全态占位（与红色告警播报同位互斥，风格统一无边框） */
+.no-alert {
+  flex-shrink: 0;
+  padding: 1px 8px;
+  font-size: 13px;
+  letter-spacing: 1px;
+  color: #2ed573;
+  background: rgba(46, 213, 115, 0.08);
 }
 
 .waiting {
@@ -277,7 +282,7 @@ onUnmounted(() => {
 }
 
 .trace-btn {
-  padding: 2px 10px;
+  padding: 6px 10px;
   font-family: var(--mono);
   font-size: 10.5px;
   font-weight: 700;
@@ -309,11 +314,6 @@ onUnmounted(() => {
 .meta__text {
   font-size: 12px;
   color: var(--txt-dim);
-}
-
-.meta__tick {
-  font-size: 11px;
-  color: var(--txt-faint);
 }
 
 .clock {
