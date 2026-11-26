@@ -284,7 +284,7 @@ defense 业务已下线（v3，旧 defense_* 表仍在库中但代码零引用�
 
 ## 用户偏好学习（main agent 装配的三件套）
 
-`PreferenceInjectionMiddleware` 每次 model call 注入 per-user 偏好 md（`{user_prefs_root}/enterprise-{eid}/user-{uid}/preferences.md`，幂等整体替换 + TTL 缓存）；`PreferenceSummarizationMiddleware` 水位机制——每满 N 条 user 消息后台 LLM 总结覆写 md + checkpoint 裁剪（保留最近 K 条，AI-Tool 配对完整）。REST：GET/PUT `/v1/user-preferences`（手动编辑与后台总结「后写赢」，手动优先；空串=清空；超限 413）。**与 auth 的 `/v1/auth/me/preferences`（UI 主题，`auth_users.preferences` JSON 列 + `ThemeConfig` schema，与前端 `theme/schema.ts` 镜像）是两个独立体系**。
+`PreferenceInjectionMiddleware` 每次 model call 注入 per-user 偏好 md（`{user_prefs_root}/enterprise-{eid}/user-{uid}/preferences.md`，幂等整体替换 + TTL 缓存）；`PreferenceSummarizationMiddleware` 水位机制——每满 N 条 user 消息后台 LLM 总结覆写 md + checkpoint 裁剪（保留最近 K 条，AI-Tool 配对完整）。**系统回写消息排除（勿回退）**：研判链 `_writeback_to_supervisor` 注入 supervisor-consult 的问答对带 `ba_system_writeback` 标记（常量 `PREF_EXCLUDE_FLAG`，写侧 situation_agent 延迟 import）——偏好水位/总结窗口/水位重对齐三处排除（曾出事故：研判材料 15s/轮回写 150s 内冲满阈值，画像被学成研判智能体行为特征并复述进主控回答）；存量污染靠 `watermark > user_count` 时写回修正水位自愈（跳过混着回写消息的旧窗口）。REST：GET/PUT `/v1/user-preferences`（手动编辑与后台总结「后写赢」，手动优先；空串=清空；超限 413）。**与 auth 的 `/v1/auth/me/preferences`（UI 主题，`auth_users.preferences` JSON 列 + `ThemeConfig` schema，与前端 `theme/schema.ts` 镜像）是两个独立体系**。
 
 **后台化加固（勿回退）**：① `abefore_model` 触发路径零 IO await（绝不给 model call 加延迟）；② 后台 LLM 必须传 `config={"callbacks": []}`——否则 `ensure_config` 从 contextvar 继承主 run 的 SSE handler，**总结 token 会流进前端 SSE**；③ `store.asave` 写穿缓存（注入热路径零磁盘读）；④ Semaphore 限全局总结并发。铁律：偏好任何失败只 WARN 降级，绝不阻塞聊天主链路。
 

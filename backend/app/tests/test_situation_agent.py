@@ -553,9 +553,9 @@ def _stub_main_agent(monkeypatch, main):
 
 class TestWritebackToSupervisor:
     async def test_success_injects_message_pair(self, monkeypatch):
-        """成功轮把 (当轮材料 Human, LLM 原始 JSON AI) 对经主 graph 本尊
-        aupdate_state 注入 supervisor-consult（as_node="model"），内容与
-        consult 回写同源。"""
+        """成功轮把 (当轮材料 Human, analysis_md AI) 对经主 graph 本尊
+        aupdate_state 注入 supervisor-consult（as_node="model"）；问答对带
+        ba_system_writeback 标记（偏好总结排除，防画像污染）。"""
         consult = FakeAgent()
         _stub_consult(monkeypatch, consult)
         main = FakeAgent(state_messages=[])
@@ -570,7 +570,11 @@ class TestWritebackToSupervisor:
         assert len(msgs) == 2
         assert isinstance(msgs[0], HumanMessage) and isinstance(msgs[1], AIMessage)
         assert msgs[0].content == _human_text(agent)
-        assert msgs[1].content == _CARD_JSON
+        # AI 内容 = analysis_md（四段 markdown，非 LLM 原始裸 JSON）
+        assert msgs[1].content == r["analysis_md"]
+        # 问答对整体带系统回写标记（偏好水位/总结窗口排除）
+        assert msgs[0].additional_kwargs.get("ba_system_writeback") is True
+        assert msgs[1].additional_kwargs.get("ba_system_writeback") is True
         assert as_node == "model"
         # 主控侧 thread = supervisor-consult（tenant 三元组显式进 config）
         assert cfg["configurable"]["thread_id"] == "supervisor-consult"
@@ -644,11 +648,12 @@ class TestWritebackToSupervisor:
         _stub_situation_agent(monkeypatch, agent)
         r = await sit.ainvoke_situation_agent(_MATRIX, _SYNTHESIS)
         assert r is not None
-        # 第一次 = 注入消息对；第二次 = 滑窗按完整轮删
+        # 第一次 = 注入消息对（带系统回写标记）；第二次 = 滑窗按完整轮删
         assert len(main.updates) == 2
         inject_msgs = main.updates[0][1]["messages"]
         prune_msgs = main.updates[1][1]["messages"]
         assert isinstance(inject_msgs[0], HumanMessage)
+        assert inject_msgs[0].additional_kwargs.get("ba_system_writeback") is True
         assert all(isinstance(m, RemoveMessage) for m in prune_msgs)
         assert len(prune_msgs) == 20  # 80-60
 

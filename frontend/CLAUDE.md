@@ -40,6 +40,10 @@ src/
 │       # ui（需求二十三扩展）：除 activeView 外持有 panelMaximized / sidebarCollapsed——
 │       # 自 Panel.vue 下沉（执行方 modules/chat 的 ui_action 消费与持有方 app/Panel.vue
 │       # 跨树，同规则④）；几何逻辑（savedGeometry/panelStyle）留组件由 watch 驱动。
+│       # sidebarCollapsed 例外持久化（其余视图态刷新即回默认）：初值吃 settings 的
+│       # v3_settings（新用户/脏数据默认折叠，toggle 即落盘保持最后选择；设备级，
+│       # 与 sidebarWidth 同语义——照 primaryColor「持久化载体在 core settings + 联动方
+│       # 调 action」范式）。
 └── modules/       # 业务域（跨树零 import —— 架构测试守护）
     ├── auth/               # api.ts store.ts jwt.ts types.ts LoginView.vue
     ├── chat/               # api/{chat,voice,history}.ts store.ts types.ts imageStore.ts

@@ -449,6 +449,11 @@ async def _writeback_to_supervisor(user_text: str, ai_text: str) -> None:
     主控双 thread 分离（用户裁定）后，值班员对话（supervisor-consult）不再与
     调度变体（supervisor-timer）共用 checkpoint——研判结论经本函数以问答对
     显式回写进 supervisor-consult，值班员提问「刚才研判结论」可直接引用。
+    AI 内容传 analysis_md（四段 markdown，非 LLM 原始裸 JSON）：值班员对话
+    可直接引用形态，且防历史里裸 JSON 先例诱导主控模仿输出 JSON。
+    问答对带 PREF_EXCLUDE_FLAG 标记（additional_kwargs，随 checkpoint 序列化
+    往返保留）——偏好总结中间件据此排除：系统回写不是值班员对话，计入会把
+    画像学成研判智能体行为特征（曾出事故）。
     用主 graph 本尊（get_main_agent，lifespan 装配后注入）而非借用调度变体
     实例：aupdate_state 的 checkpoint channel 结构按写入 graph 记录，两 graph
     中间件面不同，用本尊消除异构隐性耦合。滑窗与值班员对话共享
@@ -459,6 +464,7 @@ async def _writeback_to_supervisor(user_text: str, ai_text: str) -> None:
         # 延迟 import：主控常量/单例 getter 在 app.agent.main（其顶层依赖
         # 面大，函数内 import 与 consult 版同款断耦合）
         from app.agent.main import SUPERVISOR_CONSULT_THREAD_ID, get_main_agent
+        from app.agent.middleware.preference_summarization import PREF_EXCLUDE_FLAG
 
         main = get_main_agent()
         if main is None:  # 主控未装配（lifespan 降级）——跳过不抛
@@ -478,8 +484,10 @@ async def _writeback_to_supervisor(user_text: str, ai_text: str) -> None:
             main.aupdate_state(
                 config,
                 {"messages": [
-                    HumanMessage(content=user_text),
-                    AIMessage(content=ai_text),
+                    HumanMessage(content=user_text,
+                                 additional_kwargs={PREF_EXCLUDE_FLAG: True}),
+                    AIMessage(content=ai_text,
+                              additional_kwargs={PREF_EXCLUDE_FLAG: True}),
                 ]},
                 as_node=model_node_name(main),
             ),
@@ -593,10 +601,12 @@ async def ainvoke_situation_agent(
     _record(True, response={"headline": parsed["headline"],
                             "synthesis_text": parsed["synthesis_text"]},
             ai_text=raw_ai_text)
-    # consult 记忆增强 + supervisor-consult 会话注入（旁路，失败均仅 WARN）
-    # + 自身记忆滑窗；双回写串行超时上界 10+10s < analyze_node 45s 预算
+    # consult 记忆增强（raw JSON——situation 自身四段取材靠 JSON 对比）+
+    # supervisor-consult 会话注入（analysis_md——值班员可直接引用形态，防
+    # 裸 JSON 模仿污染）；旁路失败均仅 WARN + 自身记忆滑窗；
+    # 双回写串行超时上界 10+10s < analyze_node 45s 预算
     await _writeback_to_consult(user, raw_ai_text)
-    await _writeback_to_supervisor(user, raw_ai_text)
+    await _writeback_to_supervisor(user, parsed["analysis_md"])
 
     await prune_thread_memory(agent, SITUATION_AGENT_THREAD_ID)
     return parsed
