@@ -12,6 +12,14 @@ import type {
 
 const REFRESH_KEY = 'v3_refresh_token'
 
+/**
+ * 主控值班员对话 thread（backend `app/agent/main.py::SUPERVISOR_CONSULT_THREAD_ID`
+ * 同值跨项目同步）——与调度变体 supervisor-timer 分离；历轮研判结论经
+ * situation_agent 回写注入本 thread，值班员对话可直接引用。
+ * 跨项目无共享机制，须与 backend 侧字面量同步修改。
+ */
+export const SUPERVISOR_THREAD_ID = 'supervisor-consult'
+
 interface AuthUser {
   user_id: number
   username: string
@@ -56,10 +64,12 @@ export const useAuthStore = defineStore('auth', {
   }),
   getters: {
     isAuthed: (s) => !!(s.accessToken && s.accessExpiresAt > Date.now()),
-    /** 会话身份：每用户独立 LangGraph checkpoint + 持久化 namespace；空表未登录 */
+    /** 会话身份：主控值班员对话 thread=supervisor-consult（与调度变体 supervisor-timer 分离，研判结论经回写注入本 thread；header/持久化 namespace/历史 API 全链路同身位）；空表未登录 */
     threadId(s): string {
       const uid = s.user?.user_id
-      return typeof uid === 'number' && Number.isFinite(uid) && uid > 0 ? uid.toString() : ''
+      return typeof uid === 'number' && Number.isFinite(uid) && uid > 0
+        ? SUPERVISOR_THREAD_ID
+        : ''
     },
   },
   actions: {

@@ -4,7 +4,7 @@ import { getAuthContext } from '@/core/auth-context'
 
 // 历史记录容量上限：超出截断老的（用户已确认 10 条）
 const MAX_HISTORY = 10
-// 按 user_id 隔离：与 chat store 的 v3_chat_<scope> 模式一致
+// 按 threadId 隔离（现 = supervisor-consult 值班员对话身份）：与 chat store 的 v3_chat_<scope> 模式一致
 const KEY_PREFIX = 'v3_search_history_'
 
 export interface SearchHistoryEntry {
@@ -16,7 +16,7 @@ export interface SearchHistoryEntry {
  * 搜索关键字历史记录 store。
  *
  * 持久化策略：
- * - localStorage key = `v3_search_history_<auth.threadId>`（按 user_id 隔离）
+ * - localStorage key = `v3_search_history_<auth.threadId>`（supervisor-consult 值班员对话身份）
  * - 未登录（threadId 为空）→ 仅内存态，不持久化（功能降级）
  * - watch threadId immediate → store 实例化即加载；切换/重登自动 reload
  *

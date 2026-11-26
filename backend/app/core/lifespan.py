@@ -588,6 +588,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 )
             try:
                 app.state.agent = await set_agent(mcp_tools=all_tools)
+                # 主 graph 本尊登记（照抄 set_scheduled_agent 注入范式）：
+                # 后台研判链回写 supervisor-consult thread 用（app.state 无全局 getter）
+                from app.agent.main import set_main_agent
+                set_main_agent(app.state.agent)
                 logger.info(
                     "agent singleton ready (mode=%s, tools=%d)",
                     settings.agent_routing_mode, len(all_tools),
@@ -753,6 +757,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     + frontend_tools
                 )
             app.state.agent = await set_agent(mcp_tools=all_tools)
+            # 主 graph 本尊登记（与 MCP 在线分支同款）：研判回写 supervisor-consult 用
+            from app.agent.main import set_main_agent
+            set_main_agent(app.state.agent)
             logger.info(
                 "agent singleton ready (mode=%s, no mcp tools, tools=%d)",
                 settings.agent_routing_mode, len(all_tools),

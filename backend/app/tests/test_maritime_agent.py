@@ -194,7 +194,7 @@ class TestPrune:
         for i in range(10):  # 20 条，limit=8 → 删 12 条（6 轮对）
             msgs.extend(self._pair(i))
         agent = FakeAgent(state_messages=msgs)
-        await _shared.prune_thread_memory(agent, "supervisor-auto", limit=8)
+        await _shared.prune_thread_memory(agent, "supervisor-timer", limit=8)
         _, values, _ = agent.updates[0]
         assert len(values["messages"]) == 12
 

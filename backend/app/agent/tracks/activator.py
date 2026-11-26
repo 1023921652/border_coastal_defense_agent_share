@@ -154,7 +154,7 @@ async def _release_worker_lock() -> None:
 
 
 # 定时激活指令：节拍消息要求立即调研判轮工具并压制收尾输出（三处强化之一
-# ——另两处：SYSTEM_PROMPT K 段 / 工具 docstring）
+# ——另两处：SCHEDULED_AGENT_SYSTEM_PROMPT / 工具 docstring）
 _ACTIVATION_PROMPT = (
     "【定时研判节拍 {ts}】请立即调用 run_maritime_round 工具执行本轮海防研判。"
     "工具返回后不要输出任何内容、不要调用其他工具，直接结束本轮。"
@@ -202,17 +202,17 @@ async def _activate_supervisor() -> None:
     整体耗时日志（成功 INFO / 失败 WARN 均带 elapsed——覆盖变体决策 + 工具内
     研判全程）；supervisor_activation span 承载 L1「Ⅰ 主控智能体」阶段真实
     duration 与对话面参数详情（flat 平铺五消息键，按真实对话时序）：
-    SystemMessage=主控系统提示 / HumanMessage=激活指令全文 /
+    SystemMessage=调度变体系统提示 / HumanMessage=激活指令全文 /
     AIMessageToolCall=决策轮发起的工具调用 {name, args} / ToolMessage=
     研判轮工具返回的结论 md / AIMessage=变体收尾文本（压制时 None），
     另带 trigger/thread_id 元属性；
     output_summary（列表 tooltip 用）按回退链取 AI→工具→note；
-    尾部滑窗裁剪 supervisor-auto（与下拍互斥——调用方持有 _activate_lock）。
+    尾部滑窗裁剪 supervisor-timer（与下拍互斥——调用方持有 _activate_lock）。
     """
     # 延迟 import：后台 task 模块面最小化（usage_scope / propagate /
-    # trace 三件套 / 滑窗 / 主控系统提示）
+    # trace 三件套 / 滑窗 / 调度变体系统提示）
     from app.agent.llm.token_usage import usage_scope
-    from app.agent.main import SYSTEM_PROMPT
+    from app.agent.main import SCHEDULED_AGENT_SYSTEM_PROMPT, SUPERVISOR_TIMER_THREAD_ID
     from app.agent.subagent._shared import (
         prune_thread_memory,
         propagate_tenant_context_from_config,
@@ -228,7 +228,8 @@ async def _activate_supervisor() -> None:
     t0 = time.monotonic()
     ts = now_bj_naive().strftime("%H:%M:%S")
     # 历轮研判结论以 ToolMessage 存于本 thread 历史，激活轮可直接引用
-    thread_id = "supervisor-auto"
+    # （与值班员对话 supervisor-consult 分离，两 thread 互不读写）
+    thread_id = SUPERVISOR_TIMER_THREAD_ID
     config = {
         "configurable": {
             "thread_id": thread_id,
@@ -284,7 +285,7 @@ async def _activate_supervisor() -> None:
             input_summary=prompt_text,
             output_summary=ai_text or tool_text or note,
             flat={
-                "SystemMessage": SYSTEM_PROMPT,
+                "SystemMessage": SCHEDULED_AGENT_SYSTEM_PROMPT,
                 "HumanMessage": prompt_text,
                 "AIMessageToolCall": tool_call,  # {"name": "run_maritime_round", "args": {...}}；无则 None
                 "ToolMessage": tool_text,

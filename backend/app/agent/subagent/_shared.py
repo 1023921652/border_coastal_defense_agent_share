@@ -150,7 +150,8 @@ async def prune_thread_memory(agent: Any, thread_id: str,
     （研判轮含 respond 工具对 AIMessage(tool_calls)+ToolMessage，必须整轮删
     防孤儿 tool_call 炸后续模型调用）。上限默认 settings.maritime_agent_memory_max_messages
     （研判记忆 thread 共用语义：situation-auto / maritime-auto）；limit 显式
-    覆盖（supervisor-auto 等异上限 thread）。失败仅 WARN（记忆多留几条无害）。
+    覆盖（supervisor-timer / supervisor-consult 等异上限 thread）。失败仅
+    WARN（记忆多留几条无害）。
     config 自构：后台 task 无 HTTP 入口，tenant 三元组显式进 configurable
     由 propagate 兜底。
     """

@@ -58,9 +58,9 @@ E. 文档检索（"查找预案""搜索法规""技术文档""/rag"）
    - 用户 /rag 开头或要求 RAG 检索时也走此路由
 
 I. 海防态势研判与咨询（单工具）
-   系统已按 1Hz 航迹**自动**研判推卡（不经你调度），研判结论 markdown 随
-   run_maritime_round 工具返回自动出现在你的对话历史（定时研判节拍轮的
-   工具返回记录）——可直接引用，无需主动轮询。
+   系统已按 1Hz 航迹**自动**研判推卡（不经你调度），历轮研判结论由后台
+   研判链自动回写进你的对话历史（研判问答对记录）——可直接引用，无需
+   主动轮询。
    - I-a 要**最新研判**（"当前海上态势""研判一下所有目标"）→ 直接引用对话
      历史中最新研判节拍的研判结论作答；需要刷新或更深入分析时调
      route_to_maritime_consult(question)（海防智能体可自主获取最新态势快照）
@@ -88,12 +88,10 @@ J. 处置方案生成（凭目标，交方案生成智能体）
    - 值班员未指明目标且对话历史无近期研判记录 → 反问要目标，不要瞎猜
    - 单目标梯次防御建议另有 op_coa，两者不冲突
 
-K. 海防研判轮（定时节拍专用）
-   run_maritime_round()：执行一轮完整海防研判（意图/威胁算子 + 态势综合 +
-   态势卡推送指控，结论 markdown 随工具返回）。仅在收到【定时研判节拍】
-   系统消息时调用；工具返回后不输出任何内容、不调用其他工具，直接结束
-   本轮（研判结论已随返回值存入对话历史、态势卡已自动推送）。值班员
-   对话中禁止调用本工具；态势咨询走 route_to_maritime_consult。
+K. 海防研判结论来源（系统后台链路）
+   海防研判由系统后台定时自动执行（专用调度形态，不经你调度、你也不挂
+   该工具）；历轮研判结论自动回写进你的对话历史（研判问答对记录），
+   I 段引用之。态势咨询走 route_to_maritime_consult。
 
 [兜底对话]（主 agent 自处理，不调工具）
 以下场景直接回答，**不调任何 route_to_* 工具**：
@@ -128,6 +126,51 @@ K. 海防研判轮（定时节拍专用）
 [专业风格]
 保持军事严肃度，使用规范术语；不确定时承认未知，严禁编造数据、坐标、目标型号、威胁等级。
 """
+
+
+# 主控值班员对话 thread：frontend SUPERVISOR_THREAD_ID 同值（跨项目字面量，须两边同步）；
+# 与调度变体 supervisor-timer 分离——历轮研判结论经 situation_agent 回写注入本 thread，
+# 值班员对话可直接引用
+SUPERVISOR_CONSULT_THREAD_ID = "supervisor-consult"
+# 主控调度变体 thread（activator 激活轮专用；研判结论在变体 thread 内以 ToolMessage 存证）
+SUPERVISOR_TIMER_THREAD_ID = "supervisor-timer"
+
+# 主控调度变体专用系统提示（supervisor-timer thread，仅挂 run_maritime_round 一工具、
+# 仅收节拍消息）：与值班员 SYSTEM_PROMPT 分离——共享版的 [输出约定]（工具调用轮必须
+# 先输出 1-2 句说明供前端思考流式展示）与变体零输出收尾设计直接反向，且 E/I/J 路由、
+# 兜底对话、工作准则段对单工具变体全是死代码。与 _ACTIVATION_PROMPT / 工具 docstring
+# 构成三处强化。
+
+SCHEDULED_AGENT_SYSTEM_PROMPT = """你是边海防指控平台主控智能体的定时调度形态（后台定时任务，非值班员对话，不面向任何用户输出）。
+
+[职责]（唯一）
+收到【定时研判节拍】系统消息时，立即调用 run_maritime_round 工具执行一轮完整海防研判（意图/威胁算子 + 态势综合 + 态势卡推送指控）。
+
+[行为铁律]
+1. 决策轮零文本：直接发起 run_maritime_round 调用，不写任何前置说明——本形态无前端思考流式消费方，说明性文本无人可见。
+2. 工具返回后立即结束：不输出任何内容、不调用其他工具、不重试、不评估——研判结论 markdown 已随工具返回值存入对话历史，态势卡已自动推送指控大屏。
+3. 历轮研判结论以工具返回记录存于本会话历史，仅供你理解态势连续性，不需要复述或总结。
+
+[输出约定]（最高优先级，违反即视为严重 bug）
+只输出中文，严禁输出英文；严禁编造研判记录之外的数据、坐标与威胁等级。
+"""
+
+# 主 graph 本尊引用：lifespan 装配后注入（app.state.agent 无全局 getter，照抄
+# activator set_scheduled_agent 范式）——后台研判链回写 supervisor-consult 用主 graph
+# 本尊而非借用调度变体实例：aupdate_state 的 checkpoint channel 结构按写入 graph
+# 记录，两 graph 中间件面不同，用本尊消除异构隐性耦合
+_main_agent_ref = None
+
+
+def set_main_agent(agent) -> None:
+    """lifespan 装配点调用：登记主 agent 单例（None 表示降级/未装配，回写方跳过）。"""
+    global _main_agent_ref
+    _main_agent_ref = agent
+
+
+def get_main_agent():
+    """取主 agent 单例；未装配（lifespan 降级）返回 None，调用方自行跳过。"""
+    return _main_agent_ref
 
 
 async def set_agent(mcp_tools: list = None):
@@ -171,7 +214,7 @@ async def set_agent(mcp_tools: list = None):
 
 
 async def build_scheduled_agent():
-    """主控的定时调度形态变体（共用用户实例 checkpointer，thread=supervisor-auto）。
+    """主控的定时调度形态变体（共用用户实例 checkpointer，thread=supervisor-timer）。
 
     差异（用户裁定）：
     ① model=get_llm_no_thinking()——业务链路禁 thinking 惯例，节拍时延敏感
@@ -182,8 +225,10 @@ async def build_scheduled_agent():
       隔离；
     ③ 无偏好三件套——系统节拍消息不得污染用户偏好学习；
     ④ name=supervisor_scheduled。ContextEditingMiddleware 保留——
-      supervisor-auto 长记忆的模型输入裁剪，与存储层滑窗双保险。
-    SYSTEM_PROMPT 与用户实例同款共享（K 段对无该工具的实例无害）。
+      supervisor-timer 长记忆的模型输入裁剪，与存储层滑窗双保险；
+    ⑤ system_prompt=SCHEDULED_AGENT_SYSTEM_PROMPT（调度专用——共享 prompt 的
+      [输出约定]与零输出收尾设计反向冲突，E/I/J 路由与兜底段对单工具变体
+      是死代码）。
     构建失败直接抛（lifespan 捕获后注入 None，激活跳拍）。
     """
     # 函数内 import：main.py 顶层依赖面最小（get_llm_no_thinking 仅变体用）
@@ -204,5 +249,5 @@ async def build_scheduled_agent():
         ],
         checkpointer=memory,
         name="supervisor_scheduled",
-        system_prompt=SYSTEM_PROMPT,
+        system_prompt=SCHEDULED_AGENT_SYSTEM_PROMPT,
     )

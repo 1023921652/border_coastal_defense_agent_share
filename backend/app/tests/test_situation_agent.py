@@ -1,6 +1,7 @@
 """态势分析智能体（situation_agent 包）单测：pydantic 契约（schema 进
 prompt + model_validate）/ 解析防御 / 降级不抛 / consult 记忆注入（消息对
-格式 + 降级轮不注入 + 失败不阻塞）/ situation_agent trace span / 单例缓存。
+格式 + 降级轮不注入 + 失败不阻塞）/ supervisor-consult 会话注入（双 thread
+分离透出，镜像 consult 范式）/ situation_agent trace span / 单例缓存。
 纯内存（FakeAgent monkeypatch，不触 Redis/LLM）。"""
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage
 from pydantic import ValidationError
 
+from app.agent import main as main_agent_mod
 from app.agent.subagent.maritime import agent as maritime_agent_mod
 from app.agent.subagent.situation_agent import agent as sit
 from app.agent.subagent.situation_agent.prompts import SITUATION_AGENT_SYSTEM_PROMPT
@@ -138,13 +140,15 @@ async def _reset():
 
 @pytest.fixture
 def _no_writeback(monkeypatch):
-    """TestAinvoke / TestTraceSpan 等只关心研判本体的用例隔离注入
-    （防真构建 consult 实例触 Redis）——注入本体在 TestWritebackToConsult 测。"""
+    """TestAinvoke / TestTraceSpan 等只关心研判本体的用例隔离双回写
+    （防真构建 consult 实例触 Redis / 主控 get_main_agent 旁路）——注入本体
+    在 TestWritebackToConsult / TestWritebackToSupervisor 测。"""
 
     async def noop(user_text: str, ai_text: str) -> None:
         pass
 
     monkeypatch.setattr(sit, "_writeback_to_consult", noop)
+    monkeypatch.setattr(sit, "_writeback_to_supervisor", noop)
 
 
 def _human_text(agent: FakeAgent) -> str:
@@ -535,6 +539,118 @@ class TestWritebackToConsult:
         assert isinstance(inject_msgs[0], HumanMessage)
         assert all(isinstance(m, RemoveMessage) for m in prune_msgs)
         assert len(prune_msgs) == 10  # 50-40
+
+
+# ============ supervisor 会话注入（双 thread 分离透出） ============
+
+
+def _stub_main_agent(monkeypatch, main):
+    """sit._writeback_to_supervisor 函数内延迟 import app.agent.main 的
+    get_main_agent——打桩模块级 _main_agent_ref（monkeypatch 自动恢复，
+    防跨用例污染单例引用）。"""
+    monkeypatch.setattr(main_agent_mod, "_main_agent_ref", main)
+
+
+class TestWritebackToSupervisor:
+    async def test_success_injects_message_pair(self, monkeypatch):
+        """成功轮把 (当轮材料 Human, LLM 原始 JSON AI) 对经主 graph 本尊
+        aupdate_state 注入 supervisor-consult（as_node="model"），内容与
+        consult 回写同源。"""
+        consult = FakeAgent()
+        _stub_consult(monkeypatch, consult)
+        main = FakeAgent(state_messages=[])
+        _stub_main_agent(monkeypatch, main)
+        agent = FakeAgent(reply_text=_CARD_JSON)
+        _stub_situation_agent(monkeypatch, agent)
+        r = await sit.ainvoke_situation_agent(_MATRIX, _SYNTHESIS)
+        assert r is not None
+        assert len(main.updates) == 1
+        cfg, values, as_node = main.updates[0]
+        msgs = values["messages"]
+        assert len(msgs) == 2
+        assert isinstance(msgs[0], HumanMessage) and isinstance(msgs[1], AIMessage)
+        assert msgs[0].content == _human_text(agent)
+        assert msgs[1].content == _CARD_JSON
+        assert as_node == "model"
+        # 主控侧 thread = supervisor-consult（tenant 三元组显式进 config）
+        assert cfg["configurable"]["thread_id"] == "supervisor-consult"
+        assert cfg["configurable"]["tenant_id"] > 0
+        assert cfg["configurable"]["user_id"] > 0
+
+    async def test_none_agent_skips(self, monkeypatch):
+        """主控未装配（lifespan 降级 get_main_agent → None）→ 跳过不抛，
+        研判照常返回。"""
+        consult = FakeAgent()
+        _stub_consult(monkeypatch, consult)
+        _stub_main_agent(monkeypatch, None)
+        agent = FakeAgent(reply_text=_CARD_JSON)
+        _stub_situation_agent(monkeypatch, agent)
+        r = await sit.ainvoke_situation_agent(_MATRIX, _SYNTHESIS)
+        assert r is not None
+
+    async def test_get_main_agent_failure_does_not_block(self, monkeypatch):
+        """装配链异常（get_main_agent 调用抛错）仅 WARN——旁路增强铁律，
+        研判结果照常返回。"""
+        consult = FakeAgent()
+        _stub_consult(monkeypatch, consult)
+
+        def boom():
+            raise RuntimeError("装配链异常")
+
+        monkeypatch.setattr(main_agent_mod, "get_main_agent", boom)
+        agent = FakeAgent(reply_text=_CARD_JSON)
+        _stub_situation_agent(monkeypatch, agent)
+        r = await sit.ainvoke_situation_agent(_MATRIX, _SYNTHESIS)
+        assert r is not None
+
+    async def test_inject_failure_does_not_block(self, monkeypatch):
+        """主控 checkpoint 写入失败仅 WARN——研判已成功，结果照常返回。"""
+        consult = FakeAgent()
+        _stub_consult(monkeypatch, consult)
+
+        class BoomMain(FakeAgent):
+            async def aupdate_state(self, config, values, as_node):
+                raise RuntimeError("主控 checkpoint 写入失败")
+
+        _stub_main_agent(monkeypatch, BoomMain(state_messages=[]))
+        agent = FakeAgent(reply_text=_CARD_JSON)
+        _stub_situation_agent(monkeypatch, agent)
+        r = await sit.ainvoke_situation_agent(_MATRIX, _SYNTHESIS)
+        assert r is not None
+
+    async def test_degraded_round_not_injected(self, monkeypatch):
+        """降级轮（解析失败）双回写均不触发——防坏输出污染主控会话。"""
+        consult = FakeAgent()
+        _stub_consult(monkeypatch, consult)
+        main = FakeAgent()
+        _stub_main_agent(monkeypatch, main)
+        agent = FakeAgent(reply_text="随便聊聊")
+        _stub_situation_agent(monkeypatch, agent)
+        assert await sit.ainvoke_situation_agent(_MATRIX, _SYNTHESIS) is None
+        assert consult.updates == [] and main.updates == []
+
+    async def test_prune_after_inject(self, monkeypatch):
+        """注入后 supervisor-consult 侧滑窗被调（limit=60，与值班员对话轮
+        共享）：state 超限时补一条 RemoveMessage 更新按完整轮删。"""
+        consult = FakeAgent()
+        _stub_consult(monkeypatch, consult)
+        msgs = []
+        for i in range(40):  # 80 条 > 上限 60 → 删 10 轮对话对
+            msgs.extend((HumanMessage(content=f"q{i}", id=f"h{i}"),
+                         AIMessage(content=f"a{i}", id=f"ai{i}")))
+        main = FakeAgent(state_messages=msgs)
+        _stub_main_agent(monkeypatch, main)
+        agent = FakeAgent(reply_text=_CARD_JSON)
+        _stub_situation_agent(monkeypatch, agent)
+        r = await sit.ainvoke_situation_agent(_MATRIX, _SYNTHESIS)
+        assert r is not None
+        # 第一次 = 注入消息对；第二次 = 滑窗按完整轮删
+        assert len(main.updates) == 2
+        inject_msgs = main.updates[0][1]["messages"]
+        prune_msgs = main.updates[1][1]["messages"]
+        assert isinstance(inject_msgs[0], HumanMessage)
+        assert all(isinstance(m, RemoveMessage) for m in prune_msgs)
+        assert len(prune_msgs) == 20  # 80-60
 
 
 # ============ 截断 / 单例缓存 ============

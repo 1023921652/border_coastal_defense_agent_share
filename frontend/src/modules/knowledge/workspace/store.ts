@@ -1,6 +1,6 @@
 // 工作空间 Pinia store
 // 管理：
-// - 当前 tab（knowledge / models）
+// - 当前 tab（四值；当前仅暴露 knowledge/shortcuts——preferences/models 入口已隐藏，代码保留）
 // - 三层导航（categories / category_detail / folder_detail）
 // - 列表数据 + loading 状态
 // - 全屏预览（previewOpen / previewIndex）

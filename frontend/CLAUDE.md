@@ -53,7 +53,9 @@ src/
     │   │                   #   增删改，读写 core sidebar store，PUT 成功侧边栏立即生效）/
     │   │                   #   preferences 用户偏好画像（PreferencesPanel：展示/编辑/应用，
     │   │                   #   GET/PUT /v1/user-preferences，md 渲染用组件内 html:false 实例
-    │   │                   #   ——用户可编辑文本禁 HTML）/ models 模型用量）
+    │   │                   #   ——用户可编辑文本禁 HTML）/ models 模型用量。
+    │   │                   #   ★ preferences/models 两 tab 入口已按需求隐藏（代码保留，
+    │   │                   #   恢复 = TabBar.vue 的 tabs 数组解注释））
     │   └── document/       # ★ 子模块：解析/上传弹窗（store + DocumentDialog 等）
     ├── settings/           # SettingsPanel/Toggle
     │   └── theme/          # ★ 子模块：外观主题（schema/color/integrity/api/store + ThemePanel）
@@ -116,7 +118,7 @@ npm run test:watch       # vitest watch 模式
 
 - **反代规则**（`vite.config.ts`）：`/v1` 与 `/api` 都反代到 `http://localhost:8000`。chat 走 `/v1/...`，voice 走 `/api/v3/...`，knowledge 走 `/v1/mineru_rag/*`，notifications 走 `/v1/notifications/*`
 - **认证**：JWT Bearer。`core/http/client.ts` 请求拦截器经 `getAuthContext().getAccessToken()` 取 token（跳过 `/v1/auth/login` 与 `/v1/auth/refresh`）；SSE 路径在 `core/http/sse.ts` 同样注入。401 → `getAuthContext().onUnauthorized()`（app/bootstrap 注册的真实实现 = setLastAuthError + clearAuth）。access token 内存态，refresh token 持久化到 `localStorage['v3_refresh_token']`
-- **多轮 thread_id**：`X-Thread-Id` header，值 = `auth.user.user_id`；注入点 `modules/chat/api/chat.ts`（`threadIdOrThrow` 经 auth-context，未登录抛 ApiError）。持久化 namespace `v3_chat_<user_id>`，IndexedDB 图片前缀 `img_<user_id>_`
+- **多轮 thread_id**：`X-Thread-Id` header，值 = `supervisor-consult`（`auth store SUPERVISOR_THREAD_ID` 常量——主控值班员对话 thread，与 backend `app/agent/main.py::SUPERVISOR_CONSULT_THREAD_ID` 同值跨项目同步，和调度变体 supervisor-timer 彻底分离互不读写；backend 研判链每轮把研判结论问答对回写进本 thread，值班员对话可直接引用；未登录 threadId 仍为空，`threadIdOrThrow` 抛 ApiError）。注入点 `modules/chat/api/chat.ts`。持久化 namespace `v3_chat_supervisor-consult`，IndexedDB 图片前缀 `img_supervisor-consult_`
 - **错误格式**：`/v1/auth/*` 返 `{"detail":{code,message}}`；`/v1/chat/*` 返 OpenAI `{"error":{...}}`；`core/errors/apiError.ts::fromAxiosError` 标准化为 `ApiError` 子类
 
 ## 架构要点

@@ -1,0 +1,8 @@
+{"id": 1, "message_uuid": "2034e87f-c2d6-48a4-9462-a035ad47c91c", "role": "user", "content_text": "现在几点了", "created_at": "2026-11-26T13:18:00.707304"}
+{"id": 2, "message_uuid": "lc_run--01a21649-fcd2-72c0-af86-9eacd1530d43", "role": "assistant", "content_text": "查询当前时间，先取系统时间。\n\n", "created_at": "2026-11-26T13:18:00.791731"}
+{"id": 3, "message_uuid": "28a29b85-2917-45eb-9f33-3260bb7beace", "role": "tool", "content_text": "当前系统时间：\n- beijing: 2026-11-26 13:17:59 CST (UTC+8)\n- iso_utc: 2026-11-26T05:17:59.382808+00:00\n- unix_ts: 1795670279", "created_at": "2026-11-26T13:18:00.881502"}
+{"id": 4, "message_uuid": "lc_run--01a2164a-04ed-7ef0-a7c9-3de007dbd12c", "role": "assistant", "content_text": "当前北京时间：**2026年11月26日 13:17:59**（星期四）。", "created_at": "2026-11-26T13:18:01.008683"}
+{"id": 5, "message_uuid": "e072da87-a1ce-48dd-bfb1-9ae4f2326bb0", "role": "user", "content_text": "现在几点了", "created_at": "2026-11-26T13:18:24.951601"}
+{"id": 6, "message_uuid": "lc_run--01a2164a-5d28-7b20-866b-3c45c71c9712", "role": "assistant", "content_text": "现在为您获取系统时间", "created_at": "2026-11-26T13:18:25.024255"}
+{"id": 7, "message_uuid": "2e2920b9-72eb-4147-8713-605c86b83db6", "role": "tool", "content_text": "当前系统时间：\n- beijing: 2026-11-26 13:18:23 CST (UTC+8)\n- iso_utc: 2026-11-26T05:18:23.401808+00:00\n- unix_ts: 1795670303", "created_at": "2026-11-26T13:18:25.133349"}
+{"id": 8, "message_uuid": "lc_run--01a2164a-62b9-7df3-8dfb-f56d813c3e45", "role": "assistant", "content_text": "当前系统时间：**2026年11月26日 13:18:23（北京时间，UTC+8）**。", "created_at": "2026-11-26T13:18:25.217714"}

@@ -406,7 +406,8 @@ class Settings(BaseSettings):
 
     # ============ 算子服务 operator（独立 FastAPI 项目 :8005）============
     # 四算子：意图识别 / 威胁评估 / 态势综合（真实 LLM）+ 方案生成（规则模板）
-    operator_base_url: str = "http://localhost:8005"
+    # operator_base_url: str = "http://localhost:8005"
+    operator_base_url: str = "http://192.168.139.47:8000"
     operator_connect_timeout_sec: float = 3.0   # 连不上快速失败（算子挂了单目标降级）
     operator_request_timeout_sec: float = 30.0  # read 放宽：算子内部还要调 LLM
     operator_max_retries: int = 2
@@ -433,8 +434,9 @@ class Settings(BaseSettings):
     tracks_push_fresh_sec: float = 5.0
     # 单拍主控激活墙钟（秒）：变体决策 ~1.5s + 工具内研判（图墙钟 180s）+ 收尾
     tracks_supervisor_activation_timeout_sec: float = 240.0
-    # supervisor-auto 主控记忆滑窗上限（每拍激活 3~5 条：节拍 Human + 工具
-    # 返回 ToolMessage + 收尾 AI；无界累积拖慢全量加载；≈8 拍记忆）
+    # 主控记忆滑窗上限：supervisor-timer（每拍激活 3~5 条：节拍 Human + 工具
+    # 返回 ToolMessage + 收尾 AI）与 supervisor-consult（研判回写每轮 2 条 +
+    # 值班员对话轮）双 thread 共用本上限；无界累积拖慢全量加载；≈8 拍记忆
     tracks_supervisor_memory_max_messages: int = 60
     # 系统 AuthContext 身份（后台自动激活不走 JWT 链；token 用量记到该用户名下）
     tracks_system_tenant_id: int = 1

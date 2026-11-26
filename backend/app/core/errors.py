@@ -100,6 +100,7 @@ def _sanitize_validation_errors(errors: list[dict]) -> list[dict]:
 
 
 def register_exception_handlers(app: FastAPI) -> None:
+    # 显式抛出的 HTTP 异常
     @app.exception_handler(StarletteHTTPException)
     async def http_exception_handler(request: Request, exc: StarletteHTTPException):
         # FastAPI 的 HTTPException 是 StarletteHTTPException 的子类，一并覆盖
@@ -115,10 +116,12 @@ def register_exception_handlers(app: FastAPI) -> None:
             )
         # 非 /v1/ 路径走 FastAPI 默认格式 {"detail": ...}
         return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
-
+    # 参数校验失败（422）
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(request: Request, exc: RequestValidationError):
         clean_errors = _sanitize_validation_errors(exc.errors())
+        # 指控发来的原始请求体，调试使用
+        body = exc.body
         if is_envelope_path(request.url.path):
             return _envelope_error(
                 422,
@@ -135,7 +138,7 @@ def register_exception_handlers(app: FastAPI) -> None:
             )
         # 非 /v1/ 走 FastAPI 默认 422 格式
         return JSONResponse(status_code=422, content={"detail": clean_errors})
-
+    # 未捕获异常兜底（500）
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(request: Request, exc: Exception):
         logger.exception("unhandled exception on %s", request.url.path)

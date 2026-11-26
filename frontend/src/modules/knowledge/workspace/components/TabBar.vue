@@ -25,11 +25,13 @@ interface TabDef {
   disabled?: boolean
 }
 
+// 2026-11 需求裁定：「用户偏好」「token统计」仅隐藏入口，功能代码全部保留
+// （组件/API/类型/分支渲染不动）——恢复时解注释下面两行即可。
 const tabs: TabDef[] = [
   { id: 'knowledge', label: '知识库' },
   { id: 'shortcuts', label: '快捷访问' },
-  { id: 'preferences', label: '用户偏好' },
-  { id: 'models', label: 'token统计' },
+  // { id: 'preferences', label: '用户偏好' },
+  // { id: 'models', label: 'token统计' },
 ]
 
 // 避免 noUnusedParameters：用 void 标记

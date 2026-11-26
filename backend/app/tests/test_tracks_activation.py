@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from app.agent.main import SYSTEM_PROMPT
+from app.agent.main import SCHEDULED_AGENT_SYSTEM_PROMPT
 from app.agent.subagent.maritime import service as maritime_svc
 from app.agent.subagent.maritime.exceptions import (
     MaritimeNoDataError,
@@ -255,7 +255,7 @@ class TestSupervisorActivation:
         assert "run_maritime_round" in msgs[0].content
         assert "不要输出任何内容" in msgs[0].content
         cfg = agent.config_seen
-        assert cfg["configurable"]["thread_id"] == "supervisor-auto"
+        assert cfg["configurable"]["thread_id"] == "supervisor-timer"
         assert cfg["configurable"]["tenant_id"] > 0
         assert cfg["configurable"]["user_id"] > 0
         assert cfg["callbacks"] == []
@@ -287,7 +287,7 @@ class TestSupervisorActivation:
         assert span["agent"] == "supervisor" and span["stage_no"] == 1
         # 对话面 flat 五消息键 + 元属性（详情 JSON 顶层键，「其他字段不显示」）
         flat = span["flat"]
-        assert flat["SystemMessage"] == SYSTEM_PROMPT  # 主控系统提示原文
+        assert flat["SystemMessage"] == SCHEDULED_AGENT_SYSTEM_PROMPT  # 调度变体专用系统提示原文
         assert "定时研判节拍" in flat["HumanMessage"]
         assert "run_maritime_round" in flat["HumanMessage"]
         assert flat["AIMessageToolCall"] == {  # 决策轮发起的工具调用
@@ -296,7 +296,7 @@ class TestSupervisorActivation:
         assert "本轮海防研判完成" in flat["ToolMessage"]
         assert flat["AIMessage"] is None  # 收尾被激活指令压制（空 AIMessage）
         assert flat["trigger"] == "timer"
-        assert flat["thread_id"] == "supervisor-auto"
+        assert flat["thread_id"] == "supervisor-timer"
         # 键序锁：构造序即对话时序显示序（MySQL JSON 列会重排，读侧
         # aspan_detail 按 _DETAIL_KEY_ORDER 恢复——此处锁写侧源头序）
         assert list(flat.keys()) == [
@@ -363,11 +363,11 @@ class TestSupervisorActivation:
         assert flat["ToolMessage"] is None and flat["AIMessage"] is None
         assert flat["AIMessageToolCall"] is None  # 未走到决策轮即炸
         # 系统提示与激活指令仍在（失败也可审计当时发了什么）
-        assert flat["SystemMessage"] == SYSTEM_PROMPT
+        assert flat["SystemMessage"] == SCHEDULED_AGENT_SYSTEM_PROMPT
         assert "定时研判节拍" in flat["HumanMessage"]
 
     async def test_memory_pruned_after_activation(self):
-        """激活成功后 supervisor-auto 滑窗：80 条 → 删 20 条（10 轮对话对）。"""
+        """激活成功后 supervisor-timer 滑窗：80 条 → 删 20 条（10 轮对话对）。"""
         msgs = []
         for i in range(40):
             msgs.extend((HumanMessage(content=f"q{i}", id=f"h{i}"),

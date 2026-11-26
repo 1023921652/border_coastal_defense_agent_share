@@ -175,13 +175,13 @@ def test_build_payload_flat_flattens_with_error():
     payload = recorder._build_payload({
         "flat": {"SystemMessage": "sys", "HumanMessage": "hi",
                  "ToolMessage": "md", "AIMessage": None,
-                 "trigger": "timer", "thread_id": "supervisor-auto"},
+                 "trigger": "timer", "thread_id": "supervisor-timer"},
         "error_text": "RuntimeError: x",
     })
     assert payload == {
         "SystemMessage": "sys", "HumanMessage": "hi",
         "ToolMessage": "md", "AIMessage": None,
-        "trigger": "timer", "thread_id": "supervisor-auto",
+        "trigger": "timer", "thread_id": "supervisor-timer",
         "error": "RuntimeError: x",
     }
 
@@ -206,7 +206,7 @@ async def test_aspan_detail_drops_summary_keys(monkeypatch):
         target_id=None, task_id=None, ok=True, duration_ms=1234,
         error_text=None,
         # 乱序：模拟 MySQL「键长升序」重排后的读出形态
-        payload_json={"trigger": "timer", "AIMessage": None, "thread_id": "supervisor-auto",
+        payload_json={"trigger": "timer", "AIMessage": None, "thread_id": "supervisor-timer",
                       "ToolMessage": "md", "HumanMessage": "hi", "SystemMessage": "sys",
                       "AIMessageToolCall": {"name": "run_maritime_round", "args": {}},
                       "error": "RuntimeError: x"},

@@ -440,6 +440,62 @@ async def _writeback_to_consult(user_text: str, ai_text: str) -> None:
                        exc_info=True)
 
 
+_SUPERVISOR_WRITEBACK_TIMEOUT_SEC = 10.0
+
+
+async def _writeback_to_supervisor(user_text: str, ai_text: str) -> None:
+    """研判结论注入主控值班员对话（supervisor-consult thread，镜像 consult 版）。
+
+    主控双 thread 分离（用户裁定）后，值班员对话（supervisor-consult）不再与
+    调度变体（supervisor-timer）共用 checkpoint——研判结论经本函数以问答对
+    显式回写进 supervisor-consult，值班员提问「刚才研判结论」可直接引用。
+    用主 graph 本尊（get_main_agent，lifespan 装配后注入）而非借用调度变体
+    实例：aupdate_state 的 checkpoint channel 结构按写入 graph 记录，两 graph
+    中间件面不同，用本尊消除异构隐性耦合。滑窗与值班员对话共享
+    tracks_supervisor_memory_max_messages（研判注入每轮 2 条 + 对话轮同窗
+    按完整轮裁剪）。任何失败仅 WARN——旁路增强，绝不反向阻塞研判返回。
+    """
+    try:
+        # 延迟 import：主控常量/单例 getter 在 app.agent.main（其顶层依赖
+        # 面大，函数内 import 与 consult 版同款断耦合）
+        from app.agent.main import SUPERVISOR_CONSULT_THREAD_ID, get_main_agent
+
+        main = get_main_agent()
+        if main is None:  # 主控未装配（lifespan 降级）——跳过不抛
+            logger.info("[situation-agent] 主控实例未装配，跳过 supervisor 回写")
+            return
+        config = {
+            "configurable": {
+                "thread_id": SUPERVISOR_CONSULT_THREAD_ID,
+                # 后台 task 无租户上下文铁律：显式带系统租户三元组
+                "tenant_id": settings.tracks_system_tenant_id,
+                "user_id": settings.tracks_system_user_id,
+                "scopes": [],
+            },
+            "recursion_limit": 8,
+        }
+        await asyncio.wait_for(
+            main.aupdate_state(
+                config,
+                {"messages": [
+                    HumanMessage(content=user_text),
+                    AIMessage(content=ai_text),
+                ]},
+                as_node=model_node_name(main),
+            ),
+            timeout=_SUPERVISOR_WRITEBACK_TIMEOUT_SEC,
+        )
+        await prune_thread_memory(
+            main, SUPERVISOR_CONSULT_THREAD_ID,
+            limit=settings.tracks_supervisor_memory_max_messages,
+        )
+        logger.info("[situation-agent] 研判结论已注入 supervisor 会话（%s）",
+                    SUPERVISOR_CONSULT_THREAD_ID)
+    except Exception:  # noqa: BLE001 —— 旁路增强：失败仅 WARN，绝不影响研判主链路
+        logger.warning("[situation-agent] 注入 supervisor 会话失败（研判不受影响）",
+                       exc_info=True)
+
+
 async def ainvoke_situation_agent(
     matrix: dict,
     synthesis: dict,
@@ -452,7 +508,9 @@ async def ainvoke_situation_agent(
     中的历轮矩阵与研判结论）与当轮态势对比产出；记忆中无历史（首轮/Redis
     故障无 checkpointer）时按 prompt 铁律只输出【全局态势】段，自然降级。
     成功轮额外把 (user 原文, LLM 原始输出) 对注入 consult 记忆（见
-    _writeback_to_consult）。任何异常（构建/LLM/超时/结构化失败）→ None
+    _writeback_to_consult）+ supervisor-consult 会话（见
+    _writeback_to_supervisor，值班员对话直接引用历轮研判结论）。
+    任何异常（构建/LLM/超时/结构化失败）→ None
     （不抛），调用方 headline 走模板降级、aiAssess 置 None，card 必推。
     """
     ts = now_bj_aware().strftime("%H:%M:%S")
@@ -535,7 +593,10 @@ async def ainvoke_situation_agent(
     _record(True, response={"headline": parsed["headline"],
                             "synthesis_text": parsed["synthesis_text"]},
             ai_text=raw_ai_text)
-    # consult 记忆增强（失败仅 WARN）+ 自身记忆滑窗
+    # consult 记忆增强 + supervisor-consult 会话注入（旁路，失败均仅 WARN）
+    # + 自身记忆滑窗；双回写串行超时上界 10+10s < analyze_node 45s 预算
     await _writeback_to_consult(user, raw_ai_text)
+    await _writeback_to_supervisor(user, raw_ai_text)
+
     await prune_thread_memory(agent, SITUATION_AGENT_THREAD_ID)
     return parsed

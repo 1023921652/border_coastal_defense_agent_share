@@ -9,7 +9,9 @@ import type {
   OpenAIStreamChunk,
 } from '@/modules/chat/types'
 
-// thread_id 由客户端显式注入 X-Thread-Id header，值 = auth.user.user_id（每用户独立 checkpoint）
+// thread_id 由客户端显式注入 X-Thread-Id header，值 = supervisor-consult
+// （auth store SUPERVISOR_THREAD_ID——主控值班员对话 thread，与调度变体
+// supervisor-timer 分离；研判结论经 situation_agent 回写注入本 thread）
 // 注意：路径无 /api 前缀，后端 OpenAI 路由原生是 /v1/...；vite 反代单独配了 /v1 规则
 const THREAD_ID_HEADER = 'X-Thread-Id'
 
