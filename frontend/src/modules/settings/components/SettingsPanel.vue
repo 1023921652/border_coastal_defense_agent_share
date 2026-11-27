@@ -96,7 +96,7 @@ watch(
 onErrorCaptured((err) => {
   console.error('[SettingsPanel] child threw:', err)
   panelError.value = true
-  // 返 false 阻止错误继续向上冒泡（防 App.vue 全局 onErrorCaptured 把整页换 LoginView）
+  // 返 false 阻止错误继续向上冒泡（防上层错误边界把整页切到未认证态）
   return false
 })
 </script>

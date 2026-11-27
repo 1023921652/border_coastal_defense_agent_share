@@ -1,8 +1,11 @@
-// 认证 store：token 管理 + 两步式登录 + 自动续期 + 多 tab 同步
+// 认证 store：token 管理 + 固定账号自动登录 + 自动续期 + 多 tab 同步
 // access token 内存态（XSS 暴露面最小），refresh token localStorage（7 天免重登）
+// 登录/选企业页已删（演示形态）：凭据进 .env（config.autoLogin*），UI 无登录入口
 import { defineStore, acceptHMRUpdate } from 'pinia'
 import * as authApi from './api'
 import { decodeJwt } from './jwt'
+import { config } from '@/core/config'
+import { ApiError, RateLimitError, friendlyMessage } from '@/core/errors/apiError'
 import type {
   TokenOut,
   EnterpriseBrief,
@@ -19,6 +22,25 @@ const REFRESH_KEY = 'v3_refresh_token'
  * 跨项目无共享机制，须与 backend 侧字面量同步修改。
  */
 export const SUPERVISOR_THREAD_ID = 'supervisor-consult'
+
+/** 自动登录失败文案（模块级纯函数）：http 拦截器已把错误标准化为 ApiError；
+ * login() 空企业列表抛的是带 code 的原生 Error（不经过 axios） */
+function explainAutoLoginError(e: unknown): string {
+  if (e instanceof ApiError) {
+    if (e.code === 'invalid_credentials') {
+      return '自动登录失败：用户名或密码错误，请检查 .env 的 VITE_AUTO_LOGIN_USERNAME / VITE_AUTO_LOGIN_PASSWORD'
+    }
+    if (e.status === 429 || e instanceof RateLimitError) {
+      // backend login 族端点限流 20 次/分钟（slowapi 429）
+      return '自动登录失败：触发登录接口限流，请稍后点击重试'
+    }
+    return `自动登录失败：${friendlyMessage(e)}`
+  }
+  if ((e as Error & { code?: string })?.code === 'no_enterprise') {
+    return '自动登录失败：账号未加入任何企业，请联系管理员'
+  }
+  return '自动登录失败：未知错误，请重试'
+}
 
 interface AuthUser {
   user_id: number
@@ -46,6 +68,10 @@ interface AuthState {
   pendingPassword: string
   // 全局认证错误（用于 UI 全局 ElMessage 提示）
   lastAuthError: string | null
+  // 自动登录门状态（app/components/AutoLoginGate 消费；与 lastAuthError 分离——
+  // 后者被 App.vue watch 消费后即清零，门需要常驻错误供「重试」态展示）
+  autoLoginPending: boolean
+  autoLoginError: string | null
 }
 
 export const useAuthStore = defineStore('auth', {
@@ -61,6 +87,8 @@ export const useAuthStore = defineStore('auth', {
     pendingIdentifier: '',
     pendingPassword: '',
     lastAuthError: null,
+    autoLoginPending: false,
+    autoLoginError: null,
   }),
   getters: {
     isAuthed: (s) => !!(s.accessToken && s.accessExpiresAt > Date.now()),
@@ -103,17 +131,45 @@ export const useAuthStore = defineStore('auth', {
       // 主题加载由 app/bootstrap.ts::installSessionWatcher 监听 isAuthed 翻转统一触发
     },
 
-    /** 启动时调用：有 refresh token 则续期，失败静默清理 */
+    /** 启动时调用：embed token 已认证则直接返回；否则 refresh 续期，
+     * 失败/无 refresh 落固定账号自动登录（登录页已删，UI 无人工登录入口） */
     async tryAutoLogin(): Promise<void> {
-      if (!this.refreshToken) return
+      if (this.isAuthed) return  // embed 宿主注入的 token（无 refresh，过期由宿主重发）
+      if (this.refreshToken) {
+        try {
+          const tokenOut = await authApi.refresh({ refresh_token: this.refreshToken })
+          this.applyTokens(tokenOut, undefined)
+          // JWT payload 不含 username / enterprise_name，需单独拉 /me 补全显示字段
+          // 失败仅 warn：access token 仍可调 API，UI fallback 显示「未命名」但不强制 logout
+          await this.fetchMe()
+          return
+        } catch {
+          this.clearAuth()
+        }
+      }
+      await this.autoLogin()
+    },
+
+    /** 固定账号自动登录（演示形态）：step1 拿企业列表 → 取第一家企业 → step2。
+     * 失败写 autoLoginError 落门组件错误态（人工点重试，不自动重试——
+     * login 族端点限流 20 次/分钟，连打会 429 风暴） */
+    async autoLogin(): Promise<void> {
+      this.autoLoginError = null
+      const identifier = config.autoLoginUsername
+      const password = config.autoLoginPassword
+      if (!identifier || !password) {
+        this.autoLoginError = '未配置自动登录凭据（VITE_AUTO_LOGIN_USERNAME / VITE_AUTO_LOGIN_PASSWORD），请联系管理员'
+        return
+      }
+      this.autoLoginPending = true
       try {
-        const tokenOut = await authApi.refresh({ refresh_token: this.refreshToken })
-        this.applyTokens(tokenOut, undefined)
-        // JWT payload 不含 username / enterprise_name，需单独拉 /me 补全显示字段
-        // 失败仅 warn：access token 仍可调 API，UI fallback 显示「未命名」但不强制 logout
-        await this.fetchMe()
-      } catch {
-        this.clearAuth()
+        await this.login(identifier, password)
+        // admin 由 bootstrap 创建通常单企业；多企业取第一家（与 oauth 未指定企业取法一致）
+        await this.loginEnterprise(this.pendingEnterprises[0].id)
+      } catch (e) {
+        this.autoLoginError = explainAutoLoginError(e)
+      } finally {
+        this.autoLoginPending = false
       }
     },
 
@@ -136,19 +192,6 @@ export const useAuthStore = defineStore('auth', {
       } catch (e) {
         // 非致命：access token 仍有效，仅顶部 banner 显示信息缺失
         console.warn('[auth] fetchMe failed (non-fatal):', e)
-      }
-    },
-
-    /** logout：通知后端 + 清本地（失败静默） */
-    async logout(): Promise<void> {
-      try {
-        if (this.refreshToken) {
-          await authApi.logout({ refresh_token: this.refreshToken })
-        }
-      } catch {
-        // 后端失败不阻塞本地清理
-      } finally {
-        this.clearAuth()
       }
     },
 

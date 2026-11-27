@@ -129,46 +129,49 @@ onUnmounted(() => {
           class="alert-ticker"
           :title="alertList.join('\n')"
         >
-          <i
-            class="alert-ticker__icon"
-            :style="{ color: alertColor(alertList[alertIndex] ?? '') }"
-            >⚠</i
-          >
           <Transition name="ticker-slide" mode="out-in">
-            <span
-              :key="alertIndex"
-              class="alert-ticker__text"
-              :style="{ color: alertColor(alertList[alertIndex] ?? '') }"
-            >
-              {{ alertList[alertIndex] }}
+            <span :key="alertIndex" class="alert-ticker__row">
+              <i
+                class="alert-ticker__icon"
+                :style="{ color: alertColor(alertList[alertIndex] ?? '') }"
+                >⚠</i
+              >
+              <span
+                class="alert-ticker__text"
+                :style="{ color: alertColor(alertList[alertIndex] ?? '') }"
+              >
+                {{ alertList[alertIndex] }}
+              </span>
+              <b
+                v-if="alertList.length > 1"
+                class="alert-ticker__count num"
+                :style="{ color: alertColor(alertList[alertIndex] ?? '') }"
+              >
+                {{ alertIndex + 1 }}/{{ alertList.length }}
+              </b>
             </span>
           </Transition>
-          <b
-            v-if="alertList.length > 1"
-            class="alert-ticker__count num"
-            :style="{ color: alertColor(alertList[alertIndex] ?? '') }"
-          >
-            {{ alertIndex + 1 }}/{{ alertList.length }}
-          </b>
         </span>
         <span v-else class="no-alert">✓ 当前无告警</span>
       </template>
       <span v-else class="waiting">等待态势推送…</span>
     </div>
 
-    <div class="meta">
-      <button class="trace-btn" type="button" @click="emit('open-trace')">
-        链路追踪
-      </button>
-      <span
-        class="lamp"
-        :class="{ 'lamp--pulse': statusMeta.pulse }"
-        :style="{ background: statusMeta.color }"
-      ></span>
-      <span class="meta__text">{{ statusMeta.label }}</span>
-    </div>
+    <div class="top__right">
+      <div class="meta">
+        <button class="trace-btn" type="button" @click="emit('open-trace')">
+          链路追踪
+        </button>
+        <span
+          class="lamp"
+          :class="{ 'lamp--pulse': statusMeta.pulse }"
+          :style="{ background: statusMeta.color }"
+        ></span>
+        <span class="meta__text">{{ statusMeta.label }}</span>
+      </div>
 
-    <div class="clock num">{{ clock }}</div>
+      <div class="clock num">{{ clock }}</div>
+    </div>
   </header>
 </template>
 
@@ -187,7 +190,8 @@ onUnmounted(() => {
 
 .logo {
   display: flex;
-  flex-shrink: 0;
+  /* 左右两区等宽弹性（flex-basis 0 对称）：中段 situation 锚定页面几何中心 */
+  flex: 1 1 0;
   flex-direction: column;
   line-height: 1.25;
 }
@@ -200,23 +204,44 @@ onUnmounted(() => {
 
 .situation {
   display: flex;
-  flex: 1;
+  /* 内容自适应宽（原 flex:1 吃满剩余空间）——由左右等宽区精确安置在页面中心；
+   * 空间紧张时优先收缩（min-width:0 + 内部 ellipsis 兜底） */
+  flex: 0 1 auto;
   gap: 10px;
   align-items: center;
   justify-content: center;
   min-width: 0;
 }
 
-/* 综合态势告警上下翻转轮播（无底纯文字大字播报，独占态势区居中；
- *  perspective 供子元素 rotateX 翻转立体感；限宽防挤右区） */
+/* 右侧组（meta + clock 归组）：与左区 logo 等宽弹性，内容右对齐 */
+.top__right {
+  display: flex;
+  flex: 1 1 0;
+  gap: 14px;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+/* 综合态势告警上下翻转轮播外框（无底纯文字大字播报，独占态势区居中；
+ *  perspective 供翻牌单元 rotateX 立体感；组内居中，长文本挤压 ellipsis
+ *  防挤两侧） */
 .alert-ticker {
   display: flex;
-  flex: 0 1 60%;
-  gap: 6px;
+  flex: 0 1 auto;
   align-items: center;
+  justify-content: center;
   min-width: 0;
   overflow: hidden;
   perspective: 400px;
+}
+
+/* 翻牌单元：图标+文字+计数一行整体翻转（Transition :key 挂本元素）——
+ *  min-width: 0 解除 flex 子收缩钳制，保长文本 ellipsis 链 */
+.alert-ticker__row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  min-width: 0;
 }
 
 /* 颜色唯一来源走 alertColor()（按告警级别前缀动态着色） */

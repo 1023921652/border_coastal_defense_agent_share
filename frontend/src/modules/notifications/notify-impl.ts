@@ -34,7 +34,7 @@ function notify(method: NotifyMethod, message: string, opts: NotifyOptions = {})
     console.warn(`[notify] 调用方未提供业务码，落库为 ${code}：`, message)
   }
 
-  // 未登录（LoginView 失败提示等）→ 跳过 POST，直接本地浮窗（duration 按 severity）
+  // 未登录（自动登录门错误提示等）→ 跳过 POST，直接本地浮窗（duration 按 severity）
   if (!getAuthContext().getAccessToken()) {
     popLocal(method, title, message, localDuration)
     return

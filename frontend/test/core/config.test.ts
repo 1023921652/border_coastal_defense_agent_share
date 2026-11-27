@@ -70,4 +70,19 @@ describe('config 单例解析', () => {
     expect(warnSpy).toHaveBeenCalledTimes(3)
     warnSpy.mockRestore()
   })
+
+  it('自动登录凭据：VITE_AUTO_LOGIN_USERNAME/PASSWORD 读入；缺省空串（功能关闭）', async () => {
+    vi.stubEnv('VITE_AUTO_LOGIN_USERNAME', 'admin')
+    vi.stubEnv('VITE_AUTO_LOGIN_PASSWORD', 'admin123')
+    const config = await loadConfigFresh()
+    expect(config.autoLoginUsername).toBe('admin')
+    expect(config.autoLoginPassword).toBe('admin123')
+    // 缺省分支须显式 stub 空串：vitest 会加载仓库 .env（含演示凭据），
+    // unstub 后 import.meta.env 仍读到 admin，测不到真正「未设置」态
+    vi.stubEnv('VITE_AUTO_LOGIN_USERNAME', '')
+    vi.stubEnv('VITE_AUTO_LOGIN_PASSWORD', '')
+    const def = await loadConfigFresh()
+    expect(def.autoLoginUsername).toBe('')
+    expect(def.autoLoginPassword).toBe('')
+  })
 })

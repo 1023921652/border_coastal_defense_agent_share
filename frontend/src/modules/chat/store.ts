@@ -823,7 +823,7 @@ export const useChatStore = defineStore('chat', {
       const settings = useSettingsStore()
       await this.purgeExpired()
       const scope = currentScope()
-      if (!scope) return // 未登录：App.vue 已 v-if 切到 LoginView，此处防御
+      if (!scope) return // 未登录：App.vue 已 v-if 切到自动登录门，此处防御
       // 一次性迁移：旧 v3_chat_<tenant> → v3_chat_<userId>
       await this.migrateLegacyScope(settings.tenant, scope)
 

@@ -22,6 +22,9 @@ export interface AppConfig {
   readonly uploadMaxDocMb: number
   /** SSE 流式超时毫秒数 */
   readonly sseTimeoutMs: number
+  /** 自动登录账号（登录页已删的演示形态）：空 = 功能关闭（SPA 停自动登录错误态，embed 无 token 时面板空转）。VITE_ 前缀会打进 bundle，仅限演示环境使用 */
+  readonly autoLoginUsername: string
+  readonly autoLoginPassword: string
 }
 
 const env = import.meta.env as ImportMetaEnv
@@ -74,8 +77,19 @@ function loadConfig(): AppConfig {
     uploadMaxImageMb: parseIntRange('VITE_UPLOAD_MAX_IMAGE_MB', 10, 1, 100),
     uploadMaxDocMb: parseIntRange('VITE_UPLOAD_MAX_DOC_MB', 50, 1, 500),
     sseTimeoutMs: parseIntRange('VITE_SSE_TIMEOUT_MS', 60_000, 1_000, 600_000),
+    autoLoginUsername: parseString('VITE_AUTO_LOGIN_USERNAME', ''),
+    autoLoginPassword: parseString('VITE_AUTO_LOGIN_PASSWORD', ''),
   }
 }
 
 /** 模块加载时解析一次（单例语义，对应后端 settings 实例） */
 export const config: Readonly<AppConfig> = loadConfig()
+
+// 自动登录凭据缺失是「功能关闭」而非非法值（不 throw）；但登录页已删，
+// SPA 缺凭据将停在自动登录错误态——DEV/PROD 提示一次（TEST 静默防测试噪音）
+if (!import.meta.env.TEST && !config.autoLoginUsername && !config.autoLoginPassword) {
+  console.warn(
+    '[config] 未配置 VITE_AUTO_LOGIN_USERNAME / VITE_AUTO_LOGIN_PASSWORD 自动登录凭据：' +
+      'SPA 启动将停留在自动登录错误态（embed 未注入 token 时面板空转）',
+  )
+}

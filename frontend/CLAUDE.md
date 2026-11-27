@@ -45,7 +45,7 @@ src/
 │       # 与 sidebarWidth 同语义——照 primaryColor「持久化载体在 core settings + 联动方
 │       # 调 action」范式）。
 └── modules/       # 业务域（跨树零 import —— 架构测试守护）
-    ├── auth/               # api.ts store.ts jwt.ts types.ts LoginView.vue
+    ├── auth/               # api.ts store.ts jwt.ts types.ts（登录页已删：固定账号自动登录形态）
     ├── chat/               # api/{chat,voice,history}.ts store.ts types.ts imageStore.ts
     │   │                   # components/{ChatView,MessageList,MessageItem,InputBar,...}.vue
     │   │                   # composables/{useVoice,useScreenshot,useMarkdown,useFileUpload}.ts
@@ -82,11 +82,11 @@ src/
 ### 装配序（`app/bootstrap.ts::bootstrapApp`，SPA/embed 共用）
 
 `bootstrapApp(opts)` 须在 **setup 顶层同步调用**（子组件 Panel 的 onMounted 早于父组件，auth-context 注册必须先于其网络请求）：
-① settings 应用（baseURL 优先级：embed opts > localStorage > config）→ ② `installAuthContext` → ③ `installNotifications`（增强通知）→ ④ `installSessionWatcher`（watch `isAuthed` 翻转：true→拉主题+chat.initPersistence（幂等护栏）；false→重置主题。覆盖登录/登出/401/多 tab 全路径，auth store 因此零跨域依赖）→ ⑤ embed 注入（primaryColor / token）→ ⑥ `tryAutoLogin`（fire-and-forget）
+① settings 应用（baseURL 优先级：embed opts > localStorage > config）→ ② `installAuthContext` → ③ `installNotifications`（增强通知）→ ④ `installSessionWatcher`（watch `isAuthed` 翻转：true→拉主题+chat.initPersistence（幂等护栏）；false→重置主题。覆盖登录/登出/401/多 tab 全路径，auth store 因此零跨域依赖）→ ⑤ embed 注入（primaryColor / token）→ ⑥ `tryAutoLogin`（refresh 续期，失败后固定账号 `autoLogin()`，fire-and-forget）
 
 ### 统一配置入口（`core/config.ts`，镜像 backend pydantic-settings）
 
-`.env`（gitignore）+ `.env.example`（7 变量中文注释）→ `config: Readonly<AppConfig>` 模块加载时解析一次。**DEV 非法值 throw（启动即失败）/ PROD+TEST warn + 回退默认**；测试见 `test/core/config.test.ts`：
+`.env`（gitignore）+ `.env.example`（9 变量中文注释）→ `config: Readonly<AppConfig>` 模块加载时解析一次。**DEV 非法值 throw（启动即失败）/ PROD+TEST warn + 回退默认**；测试见 `test/core/config.test.ts`：
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
@@ -97,6 +97,8 @@ src/
 | `VITE_UPLOAD_MAX_IMAGE_MB` | `10` | 图片上限 [1,100] |
 | `VITE_UPLOAD_MAX_DOC_MB` | `50` | 文档上限 [1,500] |
 | `VITE_SSE_TIMEOUT_MS` | `60000` | SSE 超时 [1000,600000] |
+| `VITE_AUTO_LOGIN_USERNAME` | `''` | 自动登录账号（VITE_ 前缀打进 bundle，仅限演示环境） |
+| `VITE_AUTO_LOGIN_PASSWORD` | `''` | 自动登录密码；两变量空 = 功能关闭 |
 
 「编译期配置（.env）vs 运行期状态（embed opts / localStorage / UI）」二分：运行时可变项走 `core/stores/settings`，初始值吃 `config.*`。
 
@@ -121,7 +123,7 @@ npm run test:watch       # vitest watch 模式
 后端把 LangChain Agent 包装成 **OpenAI 标准 `/v1/chat/completions`**（详见上级 `backend/CLAUDE.md`），前端按 OpenAI SDK 协议对接。
 
 - **反代规则**（`vite.config.ts`）：`/v1` 与 `/api` 都反代到 `http://localhost:8000`。chat 走 `/v1/...`，voice 走 `/api/v3/...`，knowledge 走 `/v1/mineru_rag/*`，notifications 走 `/v1/notifications/*`
-- **认证**：JWT Bearer。`core/http/client.ts` 请求拦截器经 `getAuthContext().getAccessToken()` 取 token（跳过 `/v1/auth/login` 与 `/v1/auth/refresh`）；SSE 路径在 `core/http/sse.ts` 同样注入。401 → `getAuthContext().onUnauthorized()`（app/bootstrap 注册的真实实现 = setLastAuthError + clearAuth）。access token 内存态，refresh token 持久化到 `localStorage['v3_refresh_token']`
+- **认证**：JWT Bearer。`core/http/client.ts` 请求拦截器经 `getAuthContext().getAccessToken()` 取 token（跳过 `/v1/auth/login` 与 `/v1/auth/refresh`）；SSE 路径在 `core/http/sse.ts` 同样注入。401 → `getAuthContext().onUnauthorized()`（app/bootstrap 注册的真实实现 = setLastAuthError + clearAuth + **自动重登恰一次**，见「认证状态机」）。access token 内存态，refresh token 持久化到 `localStorage['v3_refresh_token']`
 - **多轮 thread_id**：`X-Thread-Id` header，值 = `supervisor-consult`（`auth store SUPERVISOR_THREAD_ID` 常量——主控值班员对话 thread，与 backend `app/agent/main.py::SUPERVISOR_CONSULT_THREAD_ID` 同值跨项目同步，和调度变体 supervisor-timer 彻底分离互不读写；backend 研判链每轮把研判结论问答对回写进本 thread，值班员对话可直接引用；未登录 threadId 仍为空，`threadIdOrThrow` 抛 ApiError）。注入点 `modules/chat/api/chat.ts`。持久化 namespace `v3_chat_supervisor-consult`，IndexedDB 图片前缀 `img_supervisor-consult_`
 - **错误格式**：`/v1/auth/*` 返 `{"detail":{code,message}}`；`/v1/chat/*` 返 OpenAI `{"error":{...}}`；`core/errors/apiError.ts::fromAxiosError` 标准化为 `ApiError` 子类
 
@@ -129,7 +131,7 @@ npm run test:watch       # vitest watch 模式
 
 ### 认证状态机（`modules/auth/` + `app/App.vue`）
 
-两步式登录（**非 vue-router**，`auth.view` + `auth.isAuthed` 在 App.vue `v-if` 切换）：Step1 login(identifier) → 企业列表；Step2 loginEnterprise(enterprise_id) → applyTokens；dev 一键 bootstrap（admin/admin123/acme，LoginView.vue::handleBootstrap）。启动 `tryAutoLogin()` refresh 续期；运行期 401 走 auth-context；全局错误 App.vue watch(lastAuthError)；多 tab storage event 同步登出。auth store **零跨域依赖**（主题加载/重置、聊天历史初始化全部由 `installSessionWatcher` 的 isAuthed 翻转接管）。
+**两步登录 UI 已删（LoginView 退役），固定账号自动登录演示形态**：凭据 `.env` 的 `VITE_AUTO_LOGIN_USERNAME/PASSWORD`（VITE_ 前缀会打进 bundle，仅限演示环境）→ 启动 `tryAutoLogin()`：isAuthed 已真（embed token 注入优先，注入成功即跳过）直接返回；否则 refresh 续期，失败/无 refresh 后 `auth.autoLogin()`（Step1 login(identifier) → `enterprises[0]` 多企业取第一家 → Step2 loginEnterprise → applyTokens）。**401 自动重登恰一次**：`onUnauthorized` 清态后 fire-and-forget `autoLogin()`；失败不自动重试（login 族端点限流 20 次/分钟防 429 风暴），落 `AutoLoginGate` 错误态人工点「重试」。未登录态由 `app/components/AutoLoginGate.vue` 门组件渲染（pending 全屏 loading / 失败错误 + 重试按钮；`autoLoginError` 与 `lastAuthError` 分离——后者被 App.vue watch 消费即清零，门组件需常驻错误）。登出按钮随登录页删除；多 tab storage watch 防御性保留。auth store **零跨域依赖**（主题加载/重置、聊天历史初始化全部由 `installSessionWatcher` 的 isAuthed 翻转接管）。单测 `test/modules/auth/store.test.ts`。
 
 ### 通知网关（`core/notify.ts` 接口 + `modules/notifications/notify-impl.ts` 增强）
 

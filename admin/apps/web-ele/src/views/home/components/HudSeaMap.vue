@@ -6,7 +6,8 @@ import { ZONE_KIND_LABELS } from '../constants/insight';
 /**
  * V3 多目标态势海图（原生 canvas 自绘，绘制层次对齐原型）：径向渐变背景 →
  * 网格 → 旋转扫描线 → 警戒海域（想定 zones 多边形 + 基线折线）→ 尾迹 →
- * 目标标记（焦点亮/背景暗 + 十字脉冲 + ⚠ 告警）；点击最近目标置焦点。
+ * 目标标记（每目标仅最新航迹点：焦点亮/背景暗 + 十字脉冲）；点击最近目标
+ * 置焦点。
  *
  * 视角双模式：默认自动 fit（目标∪防区∪基线居中，满宽跨度上限 80km 防
  * 缩太小）；拖动/滚轮/缩放按钮任一操作进入用户接管模式（userView），
@@ -398,11 +399,23 @@ function drawTrails(ctx: CanvasRenderingContext2D) {
   }
 }
 
-/** 目标标记：焦点亮（大圆 + 十字 + 脉冲圈 + 双行标签）/ 背景暗（小圆 + 灰标签 + ⚠ 告警） */
+/** 目标标记（每目标仅最新航迹点）：焦点亮（大圆 + 十字 + 脉冲圈 + 双行标签）/
+ *  背景暗（小圆 + 灰标签）；历史点只留尾迹折线 */
 function drawMarkers(ctx: CanvasRenderingContext2D, now: number) {
   const dpr = window.devicePixelRatio || 1;
   screenPos.clear();
-  for (const t of props.tracks ?? []) {
+  // 每目标仅最新点画标记（uuid 标签/圆点/特效）：列表序旧→新，各 uuid 最后
+  // 出现的有效点即最新点（trailMap 追加序/尾迹渐亮方向同依赖此序）
+  const list = props.tracks ?? [];
+  const lastIdxByUuid = new Map<string, number>();
+  for (let i = 0; i < list.length; i++) {
+    const t = list[i];
+    if (t && Number.isFinite(t.longitude) && Number.isFinite(t.latitude)) {
+      lastIdxByUuid.set(t.uuid, i); // 后出现覆盖先出现 → 留下末次
+    }
+  }
+  for (let i = 0; i < list.length; i++) {
+    const t = list[i];
     if (
       !t ||
       !Number.isFinite(t.longitude) ||
@@ -410,28 +423,11 @@ function drawMarkers(ctx: CanvasRenderingContext2D, now: number) {
     ) {
       continue;
     }
+    if (lastIdxByUuid.get(t.uuid) !== i) continue; // 历史点：不画标记/不进命中表
     const { sx, sy } = kmToPx(lonToX(t.longitude), latToY(t.latitude));
     screenPos.set(t.uuid, { sx, sy });
     const isFocus = t.uuid === props.focusTid;
     const color = targetColor(t.uuid);
-
-    // 航向矢量（V1.0 契约 heading 已删——尾迹末两点推算，0°=北=屏上方向；仅焦点）
-    if (isFocus) {
-      const trail = trailMap.get(t.uuid);
-      const last = trail?.at(-1);
-      const prev = trail?.at(-2);
-      if (last && prev && (last.x !== prev.x || last.y !== prev.y)) {
-        const rad = Math.atan2(last.x - prev.x, last.y - prev.y);
-        ctx.strokeStyle = color;
-        ctx.globalAlpha = 0.7;
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(sx, sy);
-        ctx.lineTo(sx + Math.sin(rad) * 16, sy - Math.cos(rad) * 16);
-        ctx.stroke();
-        ctx.globalAlpha = 1;
-      }
-    }
 
     // 目标圆点（焦点 5px 实色 / 背景 3.4px 半透明）+ 敌我描边
     ctx.globalAlpha = isFocus ? 1 : 0.75;
@@ -492,7 +488,7 @@ function drawMarkers(ctx: CanvasRenderingContext2D, now: number) {
 function drawHudCorner(ctx: CanvasRenderingContext2D) {
   ctx.fillStyle = 'rgba(0, 229, 255, 0.75)';
   ctx.font = '11px monospace';
-  ctx.fillText(`目标 ${screenPos.size}`, 8, 16);
+  ctx.fillText(`共 ${screenPos.size} 目标`, 8, 16);
   ctx.fillStyle = 'rgba(122, 147, 176, 0.8)';
   const tickText = `TICK ${props.tick ?? 0}`;
   ctx.fillText(tickText, view.w - ctx.measureText(tickText).width - 8, view.h - 8);
@@ -779,7 +775,10 @@ onUnmounted(() => {
 .map-hint {
   position: absolute;
   top: 6px;
-  left: 8px;
+  /* 水平居中：内容宽度自适应的 absolute 元素平移自身半宽 */
+  left: 50%;
+  transform: translateX(-50%);
+  white-space: nowrap;
   font-size: 9.5px;
   letter-spacing: 1px;
   color: var(--txt-faint);

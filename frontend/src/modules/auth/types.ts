@@ -39,10 +39,6 @@ export interface RefreshRequest {
   refresh_token: string
 }
 
-export interface LogoutRequest {
-  refresh_token?: string
-}
-
 export interface MeRole {
   id: number
   name: string
@@ -65,13 +61,4 @@ export interface MeOut {
   enterprise_name: string
   roles: MeRole[]
   scopes: string[]
-}
-
-export interface BootstrapRequest {
-  username: string
-  email: string
-  password: string
-  phone?: string
-  enterprise_name: string
-  enterprise_slug: string  // 正则 ^[a-z0-9][a-z0-9-]*$
 }

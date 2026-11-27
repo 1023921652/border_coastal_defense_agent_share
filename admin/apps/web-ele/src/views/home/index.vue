@@ -219,6 +219,30 @@ const waitingData = computed(() => targets.value.length === 0);
   animation: insight-breathe 1.2s ease-in-out infinite;
 }
 
+/* 全页滚动条统一为 W3（HudShellPanel p-body）4px 青色样式：webkit 伪元素
+   无法跨 scoped 组件下发，挂根容器命名空间统一覆盖（含 TraceOverlay /
+   JsonTreeView / SupervisorPanel / OperatorLogWindow 内部滚动容器）；
+   Firefox 走标准 scrollbar-width/color 等效细条 */
+.insight-root ::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+
+.insight-root ::-webkit-scrollbar-thumb {
+  background: var(--cyan-dim);
+}
+
+.insight-root ::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* Firefox 等效（scrollbar-width 不继承，须逐元素下发；scrollbar-color
+   随之一并置齐） */
+.insight-root * {
+  scrollbar-width: thin;
+  scrollbar-color: var(--cyan-dim) transparent;
+}
+
 @keyframes insight-breathe {
   50% {
     opacity: 0.35;
@@ -306,10 +330,11 @@ const waitingData = computed(() => targets.value.length === 0);
   grid-template-rows: minmax(0, 1fr);
 }
 
-/* W1 面板：纵向堆叠（统计条+矩阵+播报+垂直任务流水）常规 36dvh≈340px 封顶，
-   矮窗降至 220px 下限（矩阵/任务流水各自内部滚动） */
+/* 中心列垂向 2:1：海图占 2、主控调度占 1。W1 保 180px 下限——极矮窗下
+   比例让位于可用性（矩阵/任务流水各自内部滚动），此时海图 minmax(0,2fr)
+   相应收缩；常规窗口严格 2:1 */
 .col--center {
-  grid-template-rows: minmax(0, 1fr) clamp(220px, 36dvh, 340px);
+  grid-template-rows: minmax(0, 2fr) minmax(180px, 1fr);
 }
 
 .footer {
