@@ -29,9 +29,14 @@ logger = logging.getLogger(__name__)
 _INTERFACE_AGENTS = ("operator", "c2")
 
 # L1 根摘要优先 span（元组顺序即优先级）：轮次根承载链路结论（研判 sid /
-# 方案 / 简报摘要）；轮首叙事 span（supervisor_dispatch）与内部环节 span
-# 不进列表——它们会抢走 first_id 但不能代表链路结论，miss 时仍走 first_id 兜底
-_ROOT_INTERFACES: tuple[str, ...] = ("maritime_round", "coa_round", "report_round")
+# 方案 / 简报摘要 / 主控咨询问答）；轮首叙事 span（supervisor_dispatch）与
+# 内部环节 span 不进列表——它们会抢走 first_id 但不能代表链路结论，miss 时
+# 仍走 first_id 兜底。supervisor_consult 放最前：consult 轮内值班员调
+# route_to_coa 会产 coa_round span（落同 trace），根摘要须取轮根而非被它
+# 内嵌的子链路根
+_ROOT_INTERFACES: tuple[str, ...] = (
+    "supervisor_consult", "maritime_round", "coa_round", "report_round",
+)
 
 # 详情 payload 对话面键序（= 前端 JsonTreeView 显示序）。MySQL JSON 列按
 # 「键长升序、同长字典序」重排对象成员——写侧 dict 构造序读出必乱，读侧

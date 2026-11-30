@@ -37,6 +37,8 @@ from app.chat.schemas import (
 from app.core.config import settings
 from app.core.tenant import with_tenant_context
 from app.chat.tool_labels import label_for
+from app.trace import context as trace_context
+from app.trace import recorder
 
 logger = logging.getLogger(__name__)
 
@@ -584,6 +586,46 @@ def _ui_action_payload(tool_name: str, args: dict) -> dict:
 
 
 # ==========================================
+# 主控咨询轮 trace（L1 链路追踪数据源）
+# ==========================================
+def _record_consult_root(
+    trace_id: str | None,
+    thread_id: str,
+    user_text: str,
+    assistant_text: str,
+    *,
+    ok: bool,
+    error: Exception | None,
+    duration_ms: float,
+) -> None:
+    """主控咨询轮次根 span（flat 对话面平铺：详情顶层 HumanMessage/AIMessage/
+    thread_id，键序命中 _DETAIL_KEY_ORDER 对话面叙事）。
+
+    trace_id 显式传参（照 activator finally 范式——记录时 contextvar 可能已
+    reset / generator 已进收尾帧）；record_span 纯内存永不抛（既有保证）。
+    中间过程工具 span 由 ToolTraceMiddleware 自动埋（contextvar 透传落同
+    trace），工具内部算子 span 经 operators._audit 同样自动挂本轮。
+    """
+    recorder.record_span(
+        interface="supervisor_consult",
+        name="主控咨询智能体轮次",
+        agent="supervisor",
+        stage_no=1,
+        trace_id=trace_id,
+        ok=ok,
+        duration_ms=duration_ms,
+        input_summary=user_text,
+        output_summary=assistant_text,
+        error=str(error) if error else None,
+        flat={
+            "HumanMessage": user_text or "",
+            "AIMessage": assistant_text or "",
+            "thread_id": thread_id,
+        },
+    )
+
+
+# ==========================================
 # 非流式入口
 # ==========================================
 async def nonstream_chat(
@@ -593,8 +635,35 @@ async def nonstream_chat(
     thread_id: str,
     ctx: AuthContext,
 ) -> ChatCompletionResponse:
-    async with usage_scope(user_id=ctx.user_id, tenant_id=ctx.tenant_id):
-        return await _nonstream_chat_inner(agent, llm, req, thread_id, ctx)
+    """非流式入口：usage_scope + 主控咨询 trace 上下文（轮次根 span 收尾记）。"""
+    t0 = time.monotonic()
+    trace_id = trace_context.new_trace_id("supervisor-consult")
+    token = trace_context.set_trace(trace_id)
+    try:
+        async with usage_scope(user_id=ctx.user_id, tenant_id=ctx.tenant_id):
+            resp = await _nonstream_chat_inner(agent, llm, req, thread_id, ctx)
+    except Exception as e:
+        _record_consult_root(
+            trace_id, thread_id,
+            content_to_text(req.messages[-1].content) if req.messages else "",
+            "", ok=False, error=e,
+            duration_ms=(time.monotonic() - t0) * 1000,
+        )
+        raise
+    finally:
+        # finally 先于 return 前的根 span 记录执行——成功路径记录时 contextvar
+        # 已 reset，故根 span 一律显式传 trace_id
+        trace_context.reset_trace(token)
+    user_text = content_to_text(req.messages[-1].content) if req.messages else ""
+    assistant_text = (
+        resp.choices[0].message.content if resp.choices else None
+    ) or ""
+    _record_consult_root(
+        trace_id, thread_id, user_text, assistant_text,
+        ok=True, error=None,
+        duration_ms=(time.monotonic() - t0) * 1000,
+    )
+    return resp
 
 
 async def _nonstream_chat_inner(
@@ -724,10 +793,19 @@ async def stream_chat(
 
     token 用量：外层 usage_scope 覆盖整个 generator 生命周期；客户端断开
     （aclose）时 finally 照记部分 usage（真实消耗）。
+
+    主控咨询 trace：入口 set 一次，同 task 全部 await 链（agent 工具 →
+    工具内部算子 httpx）自动透传——轮根 span 在 inner 尾部记（LLM 错误
+    路径也必经），此处只管上下文生命周期（aclose 断开路径同样清理）。
     """
-    async with usage_scope(user_id=ctx.user_id, tenant_id=ctx.tenant_id):
-        async for chunk in _stream_chat_inner(agent, llm, req, thread_id, ctx):
-            yield chunk
+    trace_id = trace_context.new_trace_id("supervisor-consult")
+    token = trace_context.set_trace(trace_id)
+    try:
+        async with usage_scope(user_id=ctx.user_id, tenant_id=ctx.tenant_id):
+            async for chunk in _stream_chat_inner(agent, llm, req, thread_id, ctx):
+                yield chunk
+    finally:
+        trace_context.reset_trace(token)
 
 
 async def _stream_chat_inner(
@@ -737,12 +815,16 @@ async def _stream_chat_inner(
     thread_id: str,
     ctx: AuthContext,
 ) -> AsyncIterator[str]:
+    t0 = time.monotonic()  # 轮次根 span 计时（外层 trace 上下文由 stream_chat set）
     chunk_id = _gen_id()
     created = int(time.time())
     model = req.model
     first = True
     # 累计 assistant 文本用于结束后写会话索引（_upsert_session_index）
     accumulated_parts: list[str] = []
+    # 轮次错误快照（三个 except 分支置入；尾部根 span ok 判定用——流式异常
+    # 均转 SSE error chunk 优雅收尾不 re-raise，err 是唯一失败证据）
+    stream_err: Exception | None = None
     # thinking 协议状态（flag 关闭时完全回退旧行为：无 thinking 字段）
     thinking_on = settings.chat_thinking_stream_enabled
     thinking_sent = 0  # 已推 thinking 字符数（总量硬截断计数器）
@@ -922,6 +1004,7 @@ async def _stream_chat_inner(
                     yield f"data: {_stream_payload(chunk_id, created, model, delta, None)}\n\n"
     except TenantContextMissingError as e:
         # 系统级 bug：with_tenant_context 已包裹仍抛 → 上下文丢失
+        stream_err = RuntimeError("internal context error")
         logger.exception(
             "[stream] tenant ctx missing after wrap (system bug): %s", e
         )
@@ -930,10 +1013,12 @@ async def _stream_chat_inner(
             RuntimeError("internal context error"),
         )
     except openai.APIError as e:
+        stream_err = e
         logger.warning("stream_chat LLM error: %s", _openai_error_detail(e))
         yield _stream_error_chunk(chunk_id, created, model, first, e)
     except Exception as e:
         # 兜底：LangChain 偶尔会把底层异常包成自定义类型，仍走优雅收尾
+        stream_err = e
         logger.exception("stream_chat unexpected error")
         yield _stream_error_chunk(chunk_id, created, model, first, e)
 
@@ -942,6 +1027,14 @@ async def _stream_chat_inner(
     # contextvar 在 create_task 时自动拷贝，tenant_id 透传到 repository 无问题
     user_text = content_to_text(req.messages[-1].content) if req.messages else ""
     assistant_text = "".join(accumulated_parts)
+    # 轮次根 span（此处成功/LLM 错误路径均必经——except 转优雅收尾不 re-raise；
+    # aclose 客户端断开路径 GeneratorExit 直接冒出不落此行，属半途而废轮，
+    # 已记的工具 span 落 trace、根 span 缺席 = L1 轮未完语义，自然成立）
+    _record_consult_root(
+        trace_context.current_trace(), thread_id, user_text, assistant_text,
+        ok=stream_err is None, error=stream_err,
+        duration_ms=(time.monotonic() - t0) * 1000,
+    )
     _track_bg_task(asyncio.create_task(_deferred_persist(
         agent=agent, thread_id=thread_id, ctx=ctx,
         user_text=user_text, assistant_text=assistant_text,

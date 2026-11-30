@@ -65,6 +65,21 @@ export const IFF_LABELS: Record<string, string> = {
 export const OPERATOR_LABELS: Record<string, string> = {
   supervisor_activation: '周期激活主控智能体',
   supervisor_dispatch: '调度海防研判智能体',
+  // 主控咨询轮（backend ToolTraceMiddleware 埋点：interface=工具名 +
+  // supervisor_consult 轮根，与 middleware/tool_trace.py 的 _TOOL_TITLES
+  // 双端镜像，改名须两侧同步）
+  supervisor_consult: '主控咨询轮次',
+  route_to_maritime_consult: '咨询海防智能体',
+  route_to_coa: '生成处置方案',
+  route_to_rag_search: '检索知识库',
+  route_to_weather: '查询气象',
+  op_coa: '处置方案算子直调',
+  get_current_time: '查询当前时间',
+  ui_open_panel: '打开面板',
+  ui_close_panel: '关闭面板',
+  ui_toggle_maximize: '切换最大化',
+  ui_minimize_panel: '最小化面板',
+  ui_toggle_sidebar: '切换侧边栏',
   scenario_context: '想定上下文拉取',
   assess_intent: '意图研判',
   evaluate_threat: '威胁评估',

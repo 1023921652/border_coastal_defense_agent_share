@@ -36,6 +36,7 @@ from app.agent.middleware import (
     ModelRetryMiddleware,
     OrphanToolCallSanitizerMiddleware,
     ToolErrorMiddleware,
+    ToolTraceMiddleware,
 )
 from app.agent.middleware.tool_error import ToolErrorContext, _default_on_error
 from app.agent.tool._shared.exceptions import TenantContextMissingError
@@ -413,9 +414,9 @@ async def test_tenant_missing_interrupts_graph_end_to_end():
 # C. 装配守护：main + 5 个 LLM subagent
 # ==========================================
 async def test_main_agent_mounts_tool_error_outermost(monkeypatch):
-    """main agent：完整 7 元素类型序（顺序敏感，first=outermost）。
+    """main agent：完整 8 元素类型序（顺序敏感，first=outermost）。
 
-    [ToolError, ModelCallLimit, Orphan, PreferenceInjection,
+    [ToolError, ToolTrace, ModelCallLimit, Orphan, PreferenceInjection,
      PreferenceSummarization, ContextEditing, ModelRetry]
     """
     import app.agent.main as main_mod
@@ -436,12 +437,14 @@ async def test_main_agent_mounts_tool_error_outermost(monkeypatch):
 
     mw = captured["middleware"]
     assert isinstance(mw[0], ToolErrorMiddleware)
-    assert isinstance(mw[1], ModelCallLimitMiddleware)
-    assert isinstance(mw[2], OrphanToolCallSanitizerMiddleware)
-    assert type(mw[3]).__name__ == "PreferenceInjectionMiddleware"
-    assert type(mw[4]).__name__ == "PreferenceSummarizationMiddleware"
-    assert isinstance(mw[5], ContextEditingMiddleware)
-    assert isinstance(mw[6], ModelRetryMiddleware)
+    assert isinstance(mw[1], ToolTraceMiddleware)
+    assert isinstance(mw[2], ModelCallLimitMiddleware)
+    assert isinstance(mw[3], OrphanToolCallSanitizerMiddleware)
+    assert type(mw[4]).__name__ == "PreferenceInjectionMiddleware"
+    assert type(mw[5]).__name__ == "PreferenceSummarizationMiddleware"
+    assert isinstance(mw[6], ContextEditingMiddleware)
+    assert isinstance(mw[7], ModelRetryMiddleware)
+    assert len(mw) == 8
     assert captured["name"] == "main_agent"
 
 

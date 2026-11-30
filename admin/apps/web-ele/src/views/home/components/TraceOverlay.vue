@@ -17,12 +17,13 @@ import {
 import JsonTreeView from './JsonTreeView.vue';
 
 /**
- * 链路追踪（L1 Trace）全链路透视覆盖层：指控推航迹 → 研判 → 算子 → 推卡 → 方案 →
- * 简报，每轮链路（trace）的全部 span 流水。
+ * 链路追踪（L1 Trace）全链路透视覆盖层：主控咨询（值班员对话）+ 指控推航迹 →
+ * 研判 → 算子 → 推卡 → 方案 → 简报，每轮链路（trace）的全部 span 流水。
  *
  * 数据三端点轻量轮询（5s）：traces 列表 + 选中链路 spans（span 数变化才
  * 重拉）；span 详情按需单查（payload_json 含 request/response/attributes
- * 原文）。左列为**两级嵌套管线树**（镜像 W1 任务层级）：根「主控智能体
+ * 原文）。左列为**两级嵌套管线树**（镜像 W1 任务层级）：「主控咨询智能体」
+ * 值班员对话轮居首（轮根 + 子智能体调用/本地工具两个第二层节点）；根「主控智能体
  * 调度」直属 activation/调度叶 + 嵌套海防研判、态势分析两个第二层节点
  * （缩进表达层级），Ⅳ~Ⅵ 方案/监控/复盘独立链路平铺其后；未匹配的
  * 轮次/收尾/拉取类 span 入尾部「链路支撑」节点不丢失。节点带状态徽章
@@ -155,7 +156,10 @@ const filteredSpans = computed(() => {
  *  判定基于全量 spans——不受过滤器影响，父节点不会因过滤提前「完成」 */
 const roundDone = computed(() =>
   spans.value.some(
-    (s) => s.interface === 'supervisor_activation' || s.interface === 'maritime_round',
+    (s) =>
+      s.interface === 'supervisor_activation' ||
+      s.interface === 'maritime_round' ||
+      s.interface === 'supervisor_consult',
   ),
 );
 
@@ -203,15 +207,50 @@ const HIDDEN_IFACES = new Set([
   'activate_situation_agent',
   'maritime_analyze',
   'maritime_round',
+  // 调度变体经 ToolTraceMiddleware 记的工具 span，与 service 层
+  // supervisor_dispatch 叙事 span 语义重复（同指「跑了一轮研判」）
+  'run_maritime_round',
 ]);
 
-/** 管线树结构（两级嵌套，镜像 W1 三层任务层级）：根「主控智能体调度」
- *  直属 activation/dispatch 叶 + 嵌套海防研判、态势分析两个第二层节点；
+/** 管线树结构（两级嵌套，镜像 W1 三层任务层级）：「主控咨询智能体」（值班员
+ *  对话轮，backend ToolTraceMiddleware 埋点 + supervisor_consult 轮根）居首，
+ *  下辖子智能体调用/本地工具两个第二层节点；根「主控智能体调度」直属
+ *  activation/dispatch 叶 + 嵌套海防研判、态势分析两个第二层节点；
  *  Ⅳ~Ⅵ 方案/监控/复盘独立链路平铺。Ⅴ 任务监控智能体暂无数据源恒
  *  idle 置灰，未来接入执行链路打点后自动点亮——节点恒渲染保结构稳定；
- *  想定拉取/激活叙事类 span 归尾部「链路支撑」other 桶不丢失
- *  （HIDDEN_IFACES 三项研判轮内部节点直接跳过不展示） */
+ *  想定拉取/激活叙事类 span 与 MCP 动态名工具归尾部「链路支撑」other
+ *  桶不丢失（HIDDEN_IFACES 研判轮内部冗余节点直接跳过不展示） */
 const PIPELINE_NODES = [
+  {
+    key: 'consult',
+    label: '主控咨询智能体',
+    leaves: ['supervisor_consult'],
+    children: [
+      {
+        key: 'consult-subagents',
+        label: '子智能体调用',
+        leaves: [
+          'route_to_maritime_consult',
+          'route_to_coa',
+          'route_to_rag_search',
+          'route_to_weather',
+          'op_coa',
+        ],
+      },
+      {
+        key: 'consult-local',
+        label: '本地工具',
+        leaves: [
+          'get_current_time',
+          'ui_open_panel',
+          'ui_close_panel',
+          'ui_toggle_maximize',
+          'ui_minimize_panel',
+          'ui_toggle_sidebar',
+        ],
+      },
+    ],
+  },
   {
     key: 'supervisor',
     label: '主控智能体调度',

@@ -19,6 +19,7 @@ from app.agent.middleware import (
     PreferenceInjectionMiddleware,
     PreferenceSummarizationMiddleware,
     ToolErrorMiddleware,
+    ToolTraceMiddleware,
 )
 from app.agent.state.main_state import CustomAgentState
 from app.agent.user_preferences import get_preference_store
@@ -192,7 +193,11 @@ async def set_agent(mcp_tools: list = None):
             # ToolErrorMiddleware 必须第一位（langchain 洋葱语义 first=outermost）：
             # 捕获内层一切工具异常（含 MCP 工具），降级为错误 ToolMessage，agent 不打断
             ToolErrorMiddleware(),
-            # ModelCallLimitMiddleware 第二位（before_model 独立 node 链首位）：
+            # ToolTraceMiddleware 紧跟 ToolError（awrap_tool_call 洋葱在其内层）：
+            # 工具异常先被本层记 ok=False span 后 re-raise，再由外层兜底降级——
+            # 放 ToolError 外层则只见降级后的正常返回、永远记不出失败
+            ToolTraceMiddleware(),
+            # ModelCallLimitMiddleware（before_model 独立 node 链首位）：
             # 超限 jump end 优先于偏好总结水位逻辑执行
             ModelCallLimitMiddleware(),
             OrphanToolCallSanitizerMiddleware(),
@@ -242,6 +247,10 @@ async def build_scheduled_agent():
         state_schema=CustomAgentState,
         middleware=[
             ToolErrorMiddleware(),
+            # 同主 agent：trace 埋点在 ToolError 内层（异常先留痕再兜底）。
+            # 变体的 run_maritime_round 工具 span 自动落 supervisor-activation
+            # trace（contextvar 合一），展示层与 supervisor_dispatch 叙事去重
+            ToolTraceMiddleware(),
             ModelCallLimitMiddleware(),
             OrphanToolCallSanitizerMiddleware(),
             ContextEditingMiddleware(),
