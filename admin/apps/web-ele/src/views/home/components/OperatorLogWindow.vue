@@ -1,4 +1,6 @@
 <script lang="ts" setup>
+import type { TraceLocate } from '../composables/useInsightFeed';
+
 import { computed, ref } from 'vue';
 
 import { OPERATOR_BADGE_COLORS, OPERATOR_LABELS } from '../constants/insight';
@@ -6,8 +8,8 @@ import { OPERATOR_BADGE_COLORS, OPERATOR_LABELS } from '../constants/insight';
 /**
  * V3 W7 智能体数据访问监控：接口调用审计表（算子 + c2 推拉全量）——
  * 接口徽章（算子橙紫绿 / c2 紫）+ 目标列色点联动 + 查询内容/耗时/状态 +
- * 全部/仅焦点过滤器；行点击（单目标条目）联动焦点；渲染上限 40 行
- * （后端 items 最新在前 ≤50）。
+ * 全部/仅焦点过滤器（窗口锁定时被接管：恒显锁定目标流水、过滤器禁用）；
+ * 行点击（单目标条目）联动焦点；渲染上限 40 行（后端 items 最新在前 ≤50）。
  */
 defineOptions({ name: 'OperatorLogWindow' });
 
@@ -15,10 +17,16 @@ const props = defineProps<{
   colorMap?: Map<string, string>;
   /** 焦点目标 id（仅焦点过滤器 + 行高亮） */
   focusTid?: null | string;
+  /** 窗口锁定目标 id（「1+N」混排：锁定接管过滤权，恒显该目标流水） */
+  lockTid?: null | string;
   log: InsightApi_OperatorLogItem[];
 }>();
 
-const emit = defineEmits<{ select: [tid: string] }>();
+const emit = defineEmits<{
+  /** 「查看」→ 链路追踪定位（spanId=seq 即 trace_spans 主键，精确直查） */
+  inspect: [loc: TraceLocate];
+  select: [tid: string];
+}>();
 
 type InsightApi_OperatorLogItem = import('#/api').InsightApi.OperatorLogItem;
 
@@ -44,8 +52,10 @@ type FilterId = (typeof FILTERS)[number]['id'];
 const filter = ref<FilterId>('all');
 
 const rows = computed(() => {
-  const base =
-    filter.value === 'focus' && props.focusTid
+  // 锁定接管过滤权：恒显锁定目标流水（过滤器禁用防状态歧义）
+  const base = props.lockTid
+    ? props.log.filter((i) => i.tid === props.lockTid)
+    : filter.value === 'focus' && props.focusTid
       ? props.log.filter((i) => i.tid === props.focusTid)
       : props.log;
   return base.slice(0, 40);
@@ -88,6 +98,8 @@ function tidColor(tid?: null | string): string {
           :key="f.id"
           class="w7__fbtn"
           :class="{ 'is-active': filter === f.id }"
+          :disabled="!!lockTid"
+          :title="lockTid ? `窗口已锁定 ${lockTid} · 过滤器接管中` : undefined"
           type="button"
           @click="filter = f.id"
         >
@@ -107,6 +119,7 @@ function tidColor(tid?: null | string): string {
             <th>查询内容</th>
             <th class="c-dur">耗时</th>
             <th class="c-ok">状态</th>
+            <th class="c-view">链路</th>
           </tr>
         </thead>
         <tbody>
@@ -164,6 +177,26 @@ function tidColor(tid?: null | string): string {
                 :title="item.error ?? ''"
               ></span>
             </td>
+            <td class="c-view">
+              <button
+                class="lk-view"
+                title="链路追踪查看 JSON"
+                type="button"
+                @click.stop="emit('inspect', { spanId: item.seq })"
+              >
+                <svg
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-linecap="round"
+                  stroke-width="2.2"
+                  viewBox="0 0 24 24"
+                >
+                  <circle cx="10.5" cy="10.5" r="6.5" />
+                  <path d="M15.5 15.5 21 21" />
+                </svg>
+                <i>查看</i>
+              </button>
+            </td>
           </tr>
         </tbody>
       </table>
@@ -211,6 +244,13 @@ function tidColor(tid?: null | string): string {
   color: var(--cyan);
   background: rgba(0, 229, 255, 0.1);
   border-color: rgba(0, 229, 255, 0.4);
+}
+
+/* 锁定接管期：过滤器禁用置灰（恒显锁定目标流水） */
+.w7__fbtn:disabled {
+  color: var(--txt-faint);
+  cursor: not-allowed;
+  opacity: 0.5;
 }
 
 .w7__count {
@@ -307,6 +347,12 @@ function tidColor(tid?: null | string): string {
 
 .c-ok {
   width: 22px;
+  text-align: center;
+}
+
+/* 链路查看列（「查看」按钮 → TraceOverlay 定位 span JSON） */
+.c-view {
+  width: 48px;
   text-align: center;
 }
 

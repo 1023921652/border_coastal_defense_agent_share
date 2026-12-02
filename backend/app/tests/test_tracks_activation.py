@@ -1,6 +1,7 @@
 """tracks 激活链单测：activator 定时器四道闸（开关 / worker 锁 / 近端推送
-活跃闸 / busy-lock 跳拍）/ 主控激活（变体 ainvoke 契约 + supervisor_activation
-span + 滑窗裁剪）/ 研判轮工具（run_maritime_round 三态文案，mock service）/
+活跃闸 / busy-lock 跳拍）/ 主控激活（变体 ainvoke 契约 + 激活开工
+supervisor_activation_start / 收尾 supervisor_activation 双 span + 滑窗
+裁剪）/ 研判轮工具（run_maritime_round 三态文案，mock service）/
 subscriber 坏包丢弃（不污染推送时间戳）/ 锁维护四态（active 续期降级、
 passive 接管、Redis 异常维持现状）。
 纯内存单测（mock ainvoke_maritime / fake agent，不触 MySQL/Redis/LLM）。"""
@@ -261,12 +262,15 @@ class TestSupervisorActivation:
         assert cfg["callbacks"] == []
 
     async def test_none_agent_skips(self):
-        """调度变体未装配（构建失败注入 None）→ 本拍跳过，不抛无 span。"""
+        """调度变体未装配（构建失败注入 None）→ 本拍跳过，不抛无 span
+        （激活开工与收尾两类 span 均无）。"""
         recorder.reset_for_test()
         try:
             await act_mod._activate_supervisor()
             assert not [s for s in recorder._BUFFER
                         if s["interface"] == "supervisor_activation"]
+            assert not [s for s in recorder._BUFFER
+                        if s["interface"] == "supervisor_activation_start"]
         finally:
             recorder.reset_for_test()
 
@@ -276,14 +280,29 @@ class TestSupervisorActivation:
         recorder.reset_for_test()
         try:
             await act_mod._activate_supervisor()
-            spans = [s for s in recorder._BUFFER
-                     if s["interface"] == "supervisor_activation"]
+            buffer = list(recorder._BUFFER)
         finally:
             recorder.reset_for_test()
-        assert len(spans) == 1
+        starts = [s for s in buffer
+                  if s["interface"] == "supervisor_activation_start"]
+        spans = [s for s in buffer if s["interface"] == "supervisor_activation"]
+        assert len(starts) == 1 and len(spans) == 1
+        # 激活开工叙事 span（LLM 调用前落库，轮首锚点=请求期即切新轮）：
+        # 同 trace、buffer 序在收尾 span 之前、瞬时动作 duration 0
+        start = starts[0]
         span = spans[0]
+        assert start["ok"] is True and start["duration_ms"] == 0.0
+        assert start["name"] == "激活主控调度智能体"
+        assert start["agent"] == "supervisor" and start["stage_no"] == 1
+        assert start["trace_id"] == span["trace_id"]
+        assert start["attributes"] == {
+            "trigger": "timer", "thread_id": "supervisor-timer",
+        }
+        assert start["output_summary"] == "调度变体 LLM 决策中"
+        assert "定时研判节拍" in start["input_summary"]
+        assert buffer.index(start) < buffer.index(span)
         assert span["ok"] is True
-        assert span["name"] == "定时激活主控智能体"
+        assert span["name"] == "周期性激活主控调度智能体"
         assert span["agent"] == "supervisor" and span["stage_no"] == 1
         # 对话面 flat 五消息键 + 元属性（详情 JSON 顶层键，「其他字段不显示」）
         flat = span["flat"]
@@ -350,10 +369,15 @@ class TestSupervisorActivation:
         recorder.reset_for_test()
         try:
             await act_mod._activate_supervisor()  # 不抛即过
-            spans = [s for s in recorder._BUFFER
-                     if s["interface"] == "supervisor_activation"]
+            buffer = list(recorder._BUFFER)
         finally:
             recorder.reset_for_test()
+        # start span 在 ainvoke 前已落（激活动作真实发生，锚点已切新轮、
+        # W1 Ⅰ hold 可见），LLM 失败由收尾 span ok=False 承载
+        starts = [s for s in buffer
+                  if s["interface"] == "supervisor_activation_start"]
+        assert len(starts) == 1 and starts[0]["ok"] is True
+        spans = [s for s in buffer if s["interface"] == "supervisor_activation"]
         assert spans and spans[-1]["ok"] is False
         assert spans[-1]["stage_no"] == 1
         # 失败详情：error 带异常类名+消息；对话面无输出两键 None

@@ -608,7 +608,7 @@ def _record_consult_root(
     """
     recorder.record_span(
         interface="supervisor_consult",
-        name="主控咨询智能体轮次",
+        name="主控咨询轮次",
         agent="supervisor",
         stage_no=1,
         trace_id=trace_id,
@@ -884,6 +884,13 @@ async def _stream_chat_inner(
                 ):
                     event_type = ev.get("event")
                     meta = ev.get("metadata") or {}
+                    # 后台 LLM 实例硬防线：token_plan_bg_llm（tags=
+                    # ["other_agent"]）的一切事件（含 on_chat_model_stream）
+                    # 一律丢弃——无论 lc_agent_name 判定如何，后台调用的
+                    # token 永进不了值班员 SSE 流（astream_events v2 事件
+                    # 顶层 tags = runnable 实例 tags + config tags 合并）
+                    if "other_agent" in (ev.get("tags") or ()):
+                        continue
                     is_main = meta.get("lc_agent_name") == "main_agent"
 
                     # 工具调用状态：仅渲染主 agent 挂载的 route_to_*（过滤

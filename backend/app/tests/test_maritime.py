@@ -304,7 +304,7 @@ class TestMaritimeGraph:
         try:
             await ainvoke_maritime()
             dispatch = _pick("supervisor_dispatch")
-            assert dispatch["name"] == "调度海防研判智能体"
+            assert dispatch["name"] == "调度海防研判graph"
             assert dispatch["agent"] == "supervisor" and dispatch["stage_no"] == 1
             assert sorted(dispatch["request"]["window_targets"]) == ["T-0", "T-1", "T-2"]
             assert dispatch["request"]["trigger"] == "timer"

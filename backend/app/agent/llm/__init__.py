@@ -74,21 +74,27 @@ def get_llm():
 
 
 def get_llm_no_thinking():
-    """禁 thinking 的 LLM 变体——业务调用点默认用它（子代理/RAG 工具/
-    偏好总结/task 直连；主控 get_llm() 保留 thinking 流式展示）。
+    """禁 thinking 的后台 LLM 变体——业务调用点默认用它（子代理/RAG 工具/
+    偏好总结/task 直连/调度变体；主控 get_llm() 保留 thinking 流式展示）。
 
-    token_plan deepseek-v4 系是 reasoning 模型，短结构化输出不需要长思考，
-    禁 thinking 后单次调用实测 13.7s→1.5s。bind 产生新 Runnable 不改基础
-    单例。其他 provider（dashscope/deepseek 官方）无此参数语义，原样返回。
-    bind 失败仅 WARN 回退基础单例：禁思考是提速优化而非正确性依赖，
-    构建链炸掉（maritime 降级无 AI 文案 / coa ⚠️）代价更高。
+    token_plan 下 bind 基座是 token_plan_bg_llm（后台非流式独立实例，
+    tags=["other_agent"]）——与主链流式实例 token_plan_llm 分离连接池，
+    隔离自建网关并发流的连接层串话面。deepseek-v4 系是 reasoning 模型，
+    短结构化输出不需要长思考，禁 thinking 后单次调用实测 13.7s→1.5s。
+    bind 产生新 Runnable 不改基础单例。其他 provider（dashscope/deepseek
+    官方）无独立后台实例语义，原样返回基础单例。bind/import 失败仅 WARN
+    回退基础单例：禁思考与实例隔离是加固优化而非正确性依赖，构建链炸掉
+    （maritime 降级无 AI 文案 / coa ⚠️）代价更高。
     """
     provider = settings.llm_provider.strip().lower()
-    llm = get_llm()
     if provider != "token_plan":
-        return llm
+        return get_llm()
     try:
-        return llm.bind(extra_body={"enable_thinking": False})
+        # 函数内延迟 import：与 registry 懒加载语义一致（非 token_plan
+        # 环境永不 import 本模块，test_lazy_import_isolation 守护）
+        from app.agent.llm.token_plan import token_plan_bg_llm
+
+        return token_plan_bg_llm.bind(extra_body={"enable_thinking": False})
     except Exception:
         logger.warning("[llm] 禁 thinking bind 失败，回退基础单例（慢但可用）", exc_info=True)
-        return llm
+        return get_llm()

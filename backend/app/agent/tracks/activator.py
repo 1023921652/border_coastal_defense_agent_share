@@ -200,8 +200,10 @@ async def _activate_supervisor() -> None:
     """激活主控调度变体：HumanMessage 指令 → run_maritime_round 工具 → 空输出收尾。
 
     整体耗时日志（成功 INFO / 失败 WARN 均带 elapsed——覆盖变体决策 + 工具内
-    研判全程）；supervisor_activation span 承载 L1「Ⅰ 主控智能体」阶段真实
-    duration 与对话面参数详情（flat 平铺五消息键，按真实对话时序）：
+    研判全程）；LLM 调用前先落 supervisor_activation_start 开工叙事 span
+    （duration 0，请求期即切新轮锚点，见 alatest_round_outputs）；
+    supervisor_activation span（finally 收尾）承载 L1「Ⅰ 主控智能体」阶段
+    真实 duration 与对话面参数详情（flat 平铺五消息键，按真实对话时序）：
     SystemMessage=调度变体系统提示 / HumanMessage=激活指令全文 /
     AIMessageToolCall=决策轮发起的工具调用 {name, args} / ToolMessage=
     研判轮工具返回的结论 md / AIMessage=变体收尾文本（压制时 None），
@@ -244,6 +246,19 @@ async def _activate_supervisor() -> None:
     trace_id = trace_context.new_trace_id("supervisor-activation")
     token = trace_context.set_trace(trace_id)
     prompt_text = _ACTIVATION_PROMPT.format(ts=ts)
+    # 激活开工叙事 span（LLM 调用前即落库）：请求期（秒级网络延迟）在 W1 矩阵
+    # 有即时表征——轮首锚点（alatest_round_outputs 优先取本 span）随本 span
+    # flush 即切新轮，Ⅰ 显「LLM 请求中」脉冲、Ⅱ graph 未开工恒灰，主控
+    # LLM 延迟真实可见（此前请求期 pipeline 锚上一轮满格绿、延迟零表征）。
+    # 瞬时叙事动作（duration 0，与 supervisor_dispatch 同范式）；ok 默认
+    # True——激活动作已真实发生，LLM 失败由收尾 supervisor_activation
+    # ok=False 承载
+    recorder.record_span(  # 纯内存永不抛
+        interface="supervisor_activation_start", name="激活主控调度智能体",
+        agent="supervisor", stage_no=1, trace_id=trace_id, duration_ms=0.0,
+        input_summary=prompt_text, output_summary="调度变体 LLM 决策中",
+        attributes={"trigger": "timer", "thread_id": thread_id},
+    )
     ok, note = True, "ok"
     err_text: str | None = None
     final: dict | None = None
@@ -279,7 +294,7 @@ async def _activate_supervisor() -> None:
         # 返回 md / 收尾 AI 文本（压制为常态）——键序即对话时序显示序
         ai_text, tool_text, tool_call = _activation_messages(final)
         recorder.record_span(  # 纯内存永不抛（既有保证）
-            interface="supervisor_activation", name="定时激活主控智能体",
+            interface="supervisor_activation", name="周期性激活主控调度智能体",
             agent="supervisor", stage_no=1, trace_id=trace_id, ok=ok,
             duration_ms=(time.monotonic() - t0) * 1000,
             input_summary=prompt_text,

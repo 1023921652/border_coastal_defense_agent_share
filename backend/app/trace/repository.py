@@ -264,12 +264,16 @@ async def aspans_by_trace(trace_id: str) -> list[dict]:
 async def alatest_round_outputs() -> Optional[dict]:
     """最新一轮研判全景（HUD W2/W3/威胁矩阵/W1 调度矩阵共用数据源）。
 
-    step1 最新 trace_id：锚点=轮首叙事 span（agent='supervisor' AND
-          interface='supervisor_dispatch'，图执行前落库且显式带 trace_id
-          必非空）——idx_agent_id(agent,id) 反序扫数行命中；轮首锚点让 W1
-          在轮开始 ~4s（flush 3s + 缓存/轮询）即切新轮、后续 span 逐个
-          到达逐个点亮（旧锚 maritime_round 轮尾落库，整轮 span 一次性
-          到达无法逐任务实时渲染）；
+    step1 最新 trace_id：锚点=轮首叙事 span，两段式（存量兼容）：优先
+          interface='supervisor_activation_start'（激活开工叙事 span，LLM
+          调用前落库——请求期即切新轮，W1 Ⅰ 显「LLM 请求中」脉冲、Ⅱ
+          graph 未开工恒灰，主控 LLM 秒级延迟真实可见）；查不到（存量旧轮
+          无 start span）回退 interface='supervisor_dispatch'（图执行前
+          落库且显式带 trace_id 必非空）。均 agent='supervisor' 且显式带
+          trace_id 必非空——idx_agent_id(agent,id) 反序扫数行命中；轮首
+          锚点让 W1 在轮开始 ~1s（flush 0.2s 去抖 + 缓存/轮询）即切新轮、
+          后续 span 逐个到达逐个点亮（旧锚 maritime_round 轮尾落库，整轮
+          span 一次性到达无法逐任务实时渲染）；
     step2 同轮全 span：idx_trace(trace_id,id) 命中。含 payload_json——
           一轮 ~2N+5 条中仅 intent/threat span payload 大（~10KB/条），
           ≈200KB/查询局域网可接受，保持查询简单不拆 SQL JSON_EXTRACT。
@@ -278,13 +282,26 @@ async def alatest_round_outputs() -> Optional[dict]:
       失败目标 span 无 response 键 → 跳过该 tid（前端空态语义自然保留）；
       agent_card：situation_agent span response（headline+synthesis_text）；
       spans：全轮流水摘要（W1 任务列表/矩阵/统计条数据源，无 payload）。
-    空窗轮（M_NO_DATA 提前抛、dispatch 不打）锚点不切，维持上一轮——
-    空轮无任务叙事，预期行为。无数据返 None（端点转空态）；SQL 错误抛
-    原异常由 caller try/except。
+    空窗轮（M_NO_DATA 提前抛、dispatch 不打）：start span 仍落库（激活已
+    开工）→ 锚点切到近空轮（仅 start+activation），W1 重置为待研判态
+    （Ⅰ LLM 请求中脉冲 / Ⅱ Ⅲ 门控 idle）——空轮叙事=激活即开工，预期
+    行为。无数据返 None（端点转空态）；SQL 错误抛原异常由 caller
+    try/except。
     """
     eid = settings.tracks_system_tenant_id
     async with async_session_factory() as s:
+        # 锚点两段式：优先激活开工 span（请求期即切新轮），存量旧轮无 start
+        # span 回退 dispatch（旧 trace 链路显示不退化）
         trace_id = await s.scalar(
+            select(TraceSpan.trace_id)
+            .where(
+                TraceSpan.agent == "supervisor",
+                TraceSpan.interface == "supervisor_activation_start",
+                TraceSpan.enterprise_id == eid,
+            )
+            .order_by(TraceSpan.id.desc())
+            .limit(1)
+        ) or await s.scalar(
             select(TraceSpan.trace_id)
             .where(
                 TraceSpan.agent == "supervisor",

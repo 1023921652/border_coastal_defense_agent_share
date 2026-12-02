@@ -1,4 +1,6 @@
 <script lang="ts" setup>
+import type { TraceLocate } from '../composables/useInsightFeed';
+
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
 import {
@@ -8,14 +10,16 @@ import {
   typeLabelOf,
 } from '../constants/insight';
 import HudShellPanel from './HudShellPanel.vue';
+import LockButton from './LockButton.vue';
 
 /**
- * V3 W3 威胁评估（数据源=威胁评估算子 evaluate_threat span 输出 + 历轮态势卡）：
+ * V3 W3 威胁评估（数据源=末次已知威胁算子输出，跨轮持久——轮切空窗保持
+ * 上次结果、新输出落库即更新，头部时刻与结果同源绑定 + 历轮态势卡）：
  * 焦点目标身份行（敌我色点 + uuid + 类型，与 W2 同款）+ 定级大字
  * （threatIndex×100 橙发光）+ 威胁指数环（conic 62px）+ 因子雷达（criteria
  * 四边形 canvas，原型参数复刻）+ 历史威胁时间线（situation_cards 历轮卡
  * 抽取，最新在前，定级跃变行高亮；默认折叠收起，summary 展示条数）。
- * 头部显示研判轮次时刻。
+ * 头部显示研判轮次时刻 + 锁按钮（「1+N」混排，与 W2 同款）。
  */
 defineOptions({ name: 'ThreatWindow' });
 
@@ -24,6 +28,10 @@ const props = defineProps<{
   historyMap?: Record<string, InsightApi_TargetHistoryItem[]>;
   /** 是否已有研判轮（pipeline 节非空） */
   hasRound?: boolean;
+  /** 是否已锁定目标（锁按钮高亮态） */
+  locked?: boolean;
+  /** 锁定目标 uuid（锁定态徽标；未锁 null） */
+  lockTid?: null | string;
   /** 威胁评估算子输出（焦点目标；null=该目标本轮无威胁算子输出） */
   result: InsightApi_ThreatSpanOut | null;
   /** 研判轮完成时刻（北京 ISO；算子轮标识） */
@@ -32,6 +40,12 @@ const props = defineProps<{
   target?: InsightApi_WindowTarget | null;
   /** 航迹窗口无目标——盖「等待数据接入」空态层（与 hasRound 语义正交） */
   waiting?: boolean;
+}>();
+
+const emit = defineEmits<{
+  /** 历史条目「查看」→ 链路追踪定位（iface+目标+ts 邻近匹配历轮 span） */
+  inspect: [loc: TraceLocate];
+  toggleLock: [];
 }>();
 type InsightApi_ThreatSpanOut = import('#/api').InsightApi.ThreatSpanOut;
 type InsightApi_WindowTarget = import('#/api').InsightApi.WindowTarget;
@@ -215,12 +229,21 @@ function fmtIdx(v: null | number | undefined): string {
     :empty="waiting"
     empty-text="等待数据接入"
   >
-    <template v-if="roundTime" #header-extra>
-      <span class="round-ts num" title="研判轮完成时刻">研判 {{ roundTime }}</span>
+    <template #header-extra>
+      <span v-if="roundTime" class="round-ts num" title="研判轮完成时刻">
+        研判 {{ roundTime }}
+      </span>
+      <LockButton
+        :disabled="waiting"
+        :lock-tid="lockTid"
+        :locked="locked"
+        @toggle="emit('toggleLock')"
+      />
     </template>
-    <!-- 结果 -->
+    <!-- 结果（有末次结果时即使无当轮 pipeline 也显示——防后端数据被清
+         而页面未刷新误报等待态） -->
     <div class="pane">
-      <div v-if="!hasRound" class="state-note">等待研判数据</div>
+      <div v-if="!hasRound && !result" class="state-note">等待研判数据</div>
 
       <template v-else>
         <!-- 焦点目标身份行（与 W2 同款：敌我色点 + mono uuid + 类型 + 敌我） -->
@@ -294,6 +317,30 @@ function fmtIdx(v: null | number | undefined): string {
               {{ h.threatLevelLabel ?? THREAT_LEVELS[h.threatLevel ?? '']?.label ?? '--' }}
             </span>
             <span class="hist__idx num">{{ fmtIdx(h.threatIndex) }}</span>
+            <button
+              class="lk-view"
+              title="链路追踪查看 JSON"
+              type="button"
+              @click.stop="
+                emit('inspect', {
+                  iface: 'evaluate_threat',
+                  targetId: target?.uuid,
+                  ts: h.ts ?? undefined,
+                })
+              "
+            >
+              <svg
+                fill="none"
+                stroke="currentColor"
+                stroke-linecap="round"
+                stroke-width="2.2"
+                viewBox="0 0 24 24"
+              >
+                <circle cx="10.5" cy="10.5" r="6.5" />
+                <path d="M15.5 15.5 21 21" />
+              </svg>
+              <i>查看</i>
+            </button>
           </div>
         </details>
         <p v-else class="mini-empty">暂无历史威胁记录</p>
@@ -385,6 +432,8 @@ function fmtIdx(v: null | number | undefined): string {
   display: flex;
   gap: 12px;
   align-items: center;
+  /* 与身份行分割线脱开：指数环（62px）顶贴 border-bottom 视觉重合，整块下移 */
+  margin-top: 10px;
 }
 
 .grade__num {
@@ -494,7 +543,7 @@ function fmtIdx(v: null | number | undefined): string {
 /* 历史威胁时间线：时刻 / 定级色点 / label / 指数 四列；跃变行红色高亮 */
 .hist {
   display: grid;
-  grid-template-columns: 64px 10px minmax(0, 1fr) auto;
+  grid-template-columns: 64px 10px minmax(0, 1fr) auto auto;
   gap: 8px;
   align-items: baseline;
   padding: 2.5px 6px;

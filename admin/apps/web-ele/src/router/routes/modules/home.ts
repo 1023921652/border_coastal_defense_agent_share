@@ -9,6 +9,7 @@ const routes: RouteRecordRaw[] = [
     name: 'Home',
     component: BasicLayout,
     meta: {
+      hideChildrenInMenu: true,
       icon: 'lucide:radar',
       title: '智能体透视',
     },

@@ -63,13 +63,14 @@ export const IFF_LABELS: Record<string, string> = {
  *  c2_push_situation 五键与 W1 任务树/用户层级措辞对应（意图/威胁逐目标行
  *  显示「{tid}意图研判」格式），改名须两侧同步） */
 export const OPERATOR_LABELS: Record<string, string> = {
-  supervisor_activation: '周期激活主控智能体',
-  supervisor_dispatch: '调度海防研判智能体',
+  supervisor_activation: '周期性激活主控调度智能体',
+  supervisor_activation_start: '激活主控调度智能体',
+  supervisor_dispatch: '调度海防研判graph',
   // 主控咨询轮（backend ToolTraceMiddleware 埋点：interface=工具名 +
   // supervisor_consult 轮根，与 middleware/tool_trace.py 的 _TOOL_TITLES
   // 双端镜像，改名须两侧同步）
   supervisor_consult: '主控咨询轮次',
-  route_to_maritime_consult: '咨询海防智能体',
+  route_to_maritime_consult: '海防咨询智能体',
   route_to_coa: '生成处置方案',
   route_to_rag_search: '检索知识库',
   route_to_weather: '查询气象',
@@ -132,7 +133,7 @@ export const OPERATOR_BADGE_COLORS: Record<string, string> = {
  *  该阶段叙事对应的智能体角色名） */
 export const STAGE_LABELS: Record<number, string> = {
   1: 'Ⅰ 主控智能体',
-  2: 'Ⅱ 海防研判智能体',
+  2: 'Ⅱ 海防研判graph',
   3: 'Ⅲ 态势分析智能体',
   4: 'Ⅳ 方案生成智能体',
   5: 'Ⅴ 任务监控智能体',

@@ -1,4 +1,6 @@
 <script lang="ts" setup>
+import type { TraceLocate } from '../composables/useInsightFeed';
+
 import { computed } from 'vue';
 
 import {
@@ -8,14 +10,17 @@ import {
   typeLabelOf,
 } from '../constants/insight';
 import HudShellPanel from './HudShellPanel.vue';
+import LockButton from './LockButton.vue';
 
 /**
- * V3 W2 意图研判（数据源=意图研判算子 assess_intent span 输出 + 历轮态势卡）：
+ * V3 W2 意图研判（数据源=末次已知意图算子输出，跨轮持久——轮切空窗保持
+ * 上次结果、新输出落库即更新，头部时刻与结果同源绑定 + 历轮态势卡）：
  * 焦点目标身份行（敌我色点 + uuid + 类型，窗口服务对象的实体标注）+
  * 信念条（betp 降序前三，top 橙/mid 青/low 灰，其余折叠）+ 历史意图时间线
  * （situation_cards 历轮卡抽取，最新在前，意图转变行高亮——跃变一眼可辨；
  * 默认折叠收起，summary 展示条数）。头部显示研判轮次时刻（算子轮 vs card
- * 实时滞后 ≤8s）。
+ * 实时滞后 ≤8s）+ 锁按钮（「1+N」混排：钉住当前焦点，全局焦点再切不
+ * 影响本窗口）。
  */
 defineOptions({ name: 'IntentWindow' });
 
@@ -24,6 +29,10 @@ const props = defineProps<{
   hasRound?: boolean;
   /** 历史意图（键=目标 uuid；overview target_history 节） */
   historyMap?: Record<string, InsightApi_TargetHistoryItem[]>;
+  /** 是否已锁定目标（锁按钮高亮态） */
+  locked?: boolean;
+  /** 锁定目标 uuid（锁定态徽标；未锁 null） */
+  lockTid?: null | string;
   /** 意图研判算子输出（焦点目标；null=该目标本轮无意图算子输出） */
   result: InsightApi_IntentSpanOut | null;
   /** 研判轮完成时刻（北京 ISO；算子轮标识） */
@@ -32,6 +41,12 @@ const props = defineProps<{
   target?: InsightApi_WindowTarget | null;
   /** 航迹窗口无目标——盖「等待数据接入」空态层（与 hasRound 语义正交） */
   waiting?: boolean;
+}>();
+
+const emit = defineEmits<{
+  /** 历史条目「查看」→ 链路追踪定位（iface+目标+ts 邻近匹配历轮 span） */
+  inspect: [loc: TraceLocate];
+  toggleLock: [];
 }>();
 type InsightApi_IntentSpanOut = import('#/api').InsightApi.IntentSpanOut;
 type InsightApi_WindowTarget = import('#/api').InsightApi.WindowTarget;
@@ -85,12 +100,21 @@ function isChange(i: number): boolean {
     :empty="waiting"
     empty-text="等待数据接入"
   >
-    <template v-if="roundTime" #header-extra>
-      <span class="round-ts num" title="研判轮完成时刻">研判 {{ roundTime }}</span>
+    <template #header-extra>
+      <span v-if="roundTime" class="round-ts num" title="研判轮完成时刻">
+        研判 {{ roundTime }}
+      </span>
+      <LockButton
+        :disabled="waiting"
+        :lock-tid="lockTid"
+        :locked="locked"
+        @toggle="emit('toggleLock')"
+      />
     </template>
-    <!-- 结果 -->
+    <!-- 结果（有末次结果时即使无当轮 pipeline 也显示——防后端数据被清
+         而页面未刷新误报等待态） -->
     <div class="pane">
-      <div v-if="!hasRound" class="state-note">等待研判数据</div>
+      <div v-if="!hasRound && !result" class="state-note">等待研判数据</div>
 
       <template v-else>
         <!-- 焦点目标身份行 -->
@@ -159,6 +183,30 @@ function isChange(i: number): boolean {
             <span class="hist__ts num">{{ (h.ts ?? '').slice(11, 19) || '--:--:--' }}</span>
             <span class="hist__label">{{ h.intentLabel ?? '--' }}</span>
             <span class="hist__conf num">置信 {{ fmtNum(h.intentConfidence) }}</span>
+            <button
+              class="lk-view"
+              title="链路追踪查看 JSON"
+              type="button"
+              @click.stop="
+                emit('inspect', {
+                  iface: 'assess_intent',
+                  targetId: target?.uuid,
+                  ts: h.ts ?? undefined,
+                })
+              "
+            >
+              <svg
+                fill="none"
+                stroke="currentColor"
+                stroke-linecap="round"
+                stroke-width="2.2"
+                viewBox="0 0 24 24"
+              >
+                <circle cx="10.5" cy="10.5" r="6.5" />
+                <path d="M15.5 15.5 21 21" />
+              </svg>
+              <i>查看</i>
+            </button>
           </div>
         </details>
         <p v-else class="mini-empty">暂无历史研判记录</p>
@@ -346,7 +394,7 @@ function isChange(i: number): boolean {
 /* 历史意图时间线：时刻 / label / 置信 三列；转变行橙色高亮 */
 .hist {
   display: grid;
-  grid-template-columns: 64px minmax(0, 1fr) auto;
+  grid-template-columns: 64px minmax(0, 1fr) auto auto;
   gap: 8px;
   align-items: baseline;
   padding: 2.5px 6px;

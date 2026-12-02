@@ -495,7 +495,7 @@ def test_endpoint_pipeline_failure_degrades(monkeypatch):
 def test_traces_endpoint(monkeypatch):
     """/traces 返回链路聚合列表；查询故障降级空列表不 5xx。"""
     traces = [{"trace_id": "maritime-graph-1", "span_count": 5, "fail_count": 0,
-               "stages": [1, 2], "root_name": "研判轮次"}]
+               "stages": [1, 2], "root_name": "主控研判轮次"}]
     monkeypatch.setattr(
         "app.trace.repository.atraces", AsyncMock(return_value=traces)
     )

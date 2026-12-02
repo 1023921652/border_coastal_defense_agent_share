@@ -5,12 +5,13 @@ import GlobalStatusBar from './components/GlobalStatusBar.vue';
 import HudSeaMap from './components/HudSeaMap.vue';
 import HudShellPanel from './components/HudShellPanel.vue';
 import IntentWindow from './components/IntentWindow.vue';
+import LockButton from './components/LockButton.vue';
 import OperatorLogWindow from './components/OperatorLogWindow.vue';
 import SupervisorPanel from './components/SupervisorPanel.vue';
 import TargetQueue from './components/TargetQueue.vue';
 import ThreatWindow from './components/ThreatWindow.vue';
 import TraceOverlay from './components/TraceOverlay.vue';
-import { useInsightFeed } from './composables/useInsightFeed';
+import { type TraceLocate, useInsightFeed } from './composables/useInsightFeed';
 
 /**
  * AGENT INSIGHT V3 · 多目标智能体分析透视大屏（登录默认落地页）。
@@ -22,6 +23,10 @@ import { useInsightFeed } from './composables/useInsightFeed';
  * 态势卡、W1 ← 研判轮 trace 聚合、海图 tracks ← 仿真推送、W7 ← 算子流水；
  * W4/W5/W6 为壳空态。链路追踪（L1 Trace）全屏覆盖层挂根容器（顶栏按钮打开，组件内
  * 部 5s 轻量轮询 + Esc 关闭，关闭即卸载停止轮询）。
+ *
+ * 「1+N」混排：目标队列恒驻全队列态势；海图/W2/W3/W7 标题栏锁按钮把当前
+ * 全局焦点钉进该窗口（lockedTids），焦点再切不影响被锁窗口——未锁窗口
+ * 随 effectiveFocusTid，逐窗有效目标由 resolvedTids 统一解析。
  */
 defineOptions({ name: 'HomePage' });
 
@@ -37,17 +42,52 @@ const {
   pipeline,
   supervisor,
   targetHistory,
-  roundTs,
   intentByTid,
-  threatByTid,
+  lastIntentByTid,
+  lastThreatByTid,
+  lastThreatIndexByTid,
+  stageStatesByTid,
   effectiveFocusTid,
-  focusTarget,
-  focusIntent,
-  focusThreat,
   setFocus,
+  lockedTids,
+  toggleLock,
+  resolvedTids,
+  targetById,
 } = useInsightFeed();
 
 const traceOpen = ref(false);
+
+// --- 链路追踪定位（W1/W2/W3/W7「查看」按钮 → 覆盖层按 spanId/轮锚/
+//     iface+ts 解析目标链路与 span 自动选中滚动——每次点击构造新对象
+//     引用，TraceOverlay 引用判重消费不重复触发） ---
+const locateReq = ref<null | TraceLocate>(null);
+
+function openTrace(loc: TraceLocate) {
+  locateReq.value = loc;
+  traceOpen.value = true;
+}
+
+// --- 逐窗口有效目标组装（W2/W3：锁定值优先，未锁随全局焦点） ---
+function tidOf(win: 'w2' | 'w3'): null | string {
+  return resolvedTids.value[win];
+}
+
+const w2Target = computed(
+  () => targetById.value.get(tidOf('w2') ?? '') ?? null,
+);
+// W2/W3 结果 ← 末次已知输出持久表（跨轮持久——轮切空窗保持上次结果；
+// roundTs 取条目快照，头部时刻恒与所显示结果同轮）
+const w2Entry = computed(
+  () => (tidOf('w2') && lastIntentByTid.value.get(tidOf('w2')!)) || null,
+);
+const w2Intent = computed(() => w2Entry.value?.out ?? null);
+const w3Target = computed(
+  () => targetById.value.get(tidOf('w3') ?? '') ?? null,
+);
+const w3Entry = computed(
+  () => (tidOf('w3') && lastThreatByTid.value.get(tidOf('w3')!)) || null,
+);
+const w3Threat = computed(() => w3Entry.value?.out ?? null);
 
 /** 无目标等待态（航迹窗口空=剧本未跑/停推）：全页面板统一盖
  *  「等待数据接入」空态层（复用 HudShellPanel empty 机制），目标
@@ -75,44 +115,62 @@ const waitingData = computed(() => targets.value.length === 0);
           <TargetQueue
             :color-map="targetColorMap"
             :focus-tid="effectiveFocusTid"
-            :intent-by-tid="intentByTid"
+            :last-threat-index-by-tid="lastThreatIndexByTid"
+            :locked-tids="lockedTids"
+            :round-key="pipeline?.trace_id ?? ''"
+            :stage-states-by-tid="stageStatesByTid"
             :targets="targets"
-            :threat-by-tid="threatByTid"
             @select="setFocus"
           />
         </HudShellPanel>
       </div>
 
-      <!-- 列2：W2 意图研判 + W3 威胁评估 -->
+      <!-- 列2：W2 意图研判 + W3 威胁评估（锁定值优先，未锁随全局焦点） -->
       <div class="col">
         <IntentWindow
           :has-round="pipeline !== null"
           :history-map="targetHistory"
-          :result="focusIntent"
-          :round-ts="roundTs"
-          :target="focusTarget"
+          :lock-tid="lockedTids.w2"
+          :locked="lockedTids.w2 !== null"
+          :result="w2Intent"
+          :round-ts="w2Entry?.roundTs ?? null"
+          :target="w2Target"
           :waiting="waitingData"
+          @inspect="openTrace"
+          @toggle-lock="toggleLock('w2')"
         />
         <ThreatWindow
           :has-round="pipeline !== null"
           :history-map="targetHistory"
-          :result="focusThreat"
-          :round-ts="roundTs"
-          :target="focusTarget"
+          :lock-tid="lockedTids.w3"
+          :locked="lockedTids.w3 !== null"
+          :result="w3Threat"
+          :round-ts="w3Entry?.roundTs ?? null"
+          :target="w3Target"
           :waiting="waitingData"
+          @inspect="openTrace"
+          @toggle-lock="toggleLock('w3')"
         />
       </div>
 
-      <!-- 列3：海图 + W1 主控调度 -->
+      <!-- 列3：海图（锁定=高亮钉住） + W1 主控调度（不加锁，全队列研判矩阵） -->
       <div class="col col--center">
         <HudShellPanel
           title="多目标态势海图"
           :empty="waitingData"
           empty-text="等待数据接入"
         >
+          <template #header-extra>
+            <LockButton
+              :disabled="waitingData"
+              :lock-tid="lockedTids.map"
+              :locked="lockedTids.map !== null"
+              @toggle="toggleLock('map')"
+            />
+          </template>
           <HudSeaMap
             :color-map="targetColorMap"
-            :focus-tid="effectiveFocusTid"
+            :focus-tid="resolvedTids.map"
             :intent-by-tid="intentByTid"
             :scenario="scenario"
             :tick="tick"
@@ -123,7 +181,7 @@ const waitingData = computed(() => targets.value.length === 0);
         <HudShellPanel
           agent="Supervisor"
           id="W1"
-          title="主控智能体调度"
+          title="主控调度智能体"
           :empty="waitingData"
           empty-text="等待数据接入"
         >
@@ -131,7 +189,9 @@ const waitingData = computed(() => targets.value.length === 0);
             :color-map="targetColorMap"
             :demand-tasks="supervisor.demand_tasks"
             :pipeline="pipeline"
+            :stage-states-by-tid="stageStatesByTid"
             :targets="targets"
+            @inspect="openTrace"
             @select="setFocus"
           />
         </HudShellPanel>
@@ -174,18 +234,32 @@ const waitingData = computed(() => targets.value.length === 0);
         <template #header-extra>
           <span class="lamp lamp--run"></span>
           <span>只读 · 全程审计</span>
+          <LockButton
+            :disabled="waitingData"
+            :lock-tid="lockedTids.w7"
+            :locked="lockedTids.w7 !== null"
+            @toggle="toggleLock('w7')"
+          />
         </template>
         <OperatorLogWindow
           :color-map="targetColorMap"
-          :focus-tid="effectiveFocusTid"
+          :focus-tid="resolvedTids.w7"
+          :lock-tid="lockedTids.w7"
           :log="operatorLog"
+          @inspect="openTrace"
           @select="setFocus"
         />
       </HudShellPanel>
     </div>
 
-    <!-- L1 全链路透视覆盖层（v-if 按需挂载：打开才开始轮询，关闭即卸载） -->
-    <TraceOverlay v-if="traceOpen" @close="traceOpen = false" />
+    <!-- L1 全链路透视覆盖层（v-if 按需挂载：打开才开始轮询，关闭即卸载；
+         focusTid 接线=焦点目标过滤器可用；locate=四窗口「查看」定位请求） -->
+    <TraceOverlay
+      v-if="traceOpen"
+      :focus-tid="effectiveFocusTid"
+      :locate="locateReq"
+      @close="traceOpen = false"
+    />
   </div>
 </template>
 
@@ -194,6 +268,42 @@ const waitingData = computed(() => targets.value.length === 0);
 .insight-root .num {
   font-family: var(--mono);
   font-variant-numeric: tabular-nums;
+}
+
+/* 链路「查看」按钮（W1/W2/W3/W7 条目行尾共用，青色系同锁按钮——点击
+   跳链路追踪定位对应 span JSON） */
+.insight-root .lk-view {
+  display: inline-flex;
+  flex-shrink: 0;
+  gap: 2px;
+  align-items: center;
+  justify-content: center;
+  padding: 0 4px;
+  font-size: 9px;
+  letter-spacing: 1px;
+  color: var(--cyan);
+  cursor: pointer;
+  background: rgba(0, 229, 255, 0.06);
+  border: 1px solid rgba(0, 229, 255, 0.35);
+  border-radius: 2px;
+  transition:
+    background 0.15s ease,
+    box-shadow 0.15s ease;
+}
+
+.insight-root .lk-view:hover {
+  background: rgba(0, 229, 255, 0.18);
+  box-shadow: 0 0 8px rgba(0, 229, 255, 0.3);
+}
+
+.insight-root .lk-view svg {
+  width: 9px;
+  height: 9px;
+}
+
+.insight-root .lk-view i {
+  font-style: normal;
+  font-weight: 700;
 }
 
 .insight-root .lamp {
@@ -259,6 +369,17 @@ const waitingData = computed(() => targets.value.length === 0);
 @keyframes insight-fadein {
   from {
     opacity: 0;
+  }
+}
+
+/* 队列研判进度条流光扫描（TargetQueue .prog.is-run 消费） */
+@keyframes insight-prog-flow {
+  from {
+    background-position: 0% 0;
+  }
+
+  to {
+    background-position: -200% 0;
   }
 }
 </style>
@@ -331,7 +452,7 @@ const waitingData = computed(() => targets.value.length === 0);
 }
 
 /* 中心列垂向 2:1：海图占 2、主控调度占 1。W1 保 180px 下限——极矮窗下
-   比例让位于可用性（矩阵/任务流水各自内部滚动），此时海图 minmax(0,2fr)
+   比例让位于可用性（W1 内容全展开由面板壳整滚），此时海图 minmax(0,2fr)
    相应收缩；常规窗口严格 2:1 */
 .col--center {
   grid-template-rows: minmax(0, 2fr) minmax(180px, 1fr);

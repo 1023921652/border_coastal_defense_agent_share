@@ -9,7 +9,8 @@ const routes: RouteRecordRaw[] = [
     name: 'Simulation',
     component: BasicLayout,
     meta: {
-      icon: 'lucide:radar',
+      hideChildrenInMenu: true,
+      icon: 'lucide:satellite-dish',
       title: '指控平台仿真',
     },
     redirect: '/simulation/index',

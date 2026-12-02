@@ -92,7 +92,7 @@ def _fanout_intent(state: MaritimeState) -> list[Send]:
 
 
 async def scenario_node(state: MaritimeState) -> dict:
-    """想定上下文预取（海防研判智能体第（1）子任务，意图研判的前提）。
+    """想定上下文预取（海防研判graph第（1）子任务，意图研判的前提）。
 
     aget_scenario 是进程级永久缓存——命中零成本，但每轮恒打一条叙事
     span：轮 2+ 无真实 HTTP 也要保证 W1「想定上下文拉取」子任务与 L1
@@ -179,7 +179,7 @@ async def join_intent_node(state: MaritimeState) -> dict:
 
 
 def _record_activate(matrix: dict) -> None:
-    """激活态势分析智能体叙事 span（海防研判智能体第（4）子任务；W1 三层
+    """激活态势分析智能体叙事 span（海防研判graph第（4）子任务；W1 三层
     任务层级与 L1 树「激活态势分析智能体」行的数据源）。
 
     参数=移交态势装配的目标清单与研判成败概要（单目标降级路径 degraded
@@ -206,7 +206,7 @@ async def assemble_node(state: MaritimeState) -> dict:
     """
     # 包含目标意图、威胁、运动特征的研判矩阵
     matrix = build_matrix(state["targets"], state["intent_results"], state["threat_results"])
-    # 威胁全部收敛、态势装配开始前——叙事上正是海防研判智能体激活态势分析智能体的时刻
+    # 威胁全部收敛、态势装配开始前——叙事上正是海防研判graph激活态势分析智能体的时刻
     _record_activate(matrix)
     targets_meta = {t["uuid"]: t for t in state["targets"]}
     summaries: list[dict] = []

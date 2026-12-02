@@ -1,9 +1,15 @@
 from langchain_deepseek import ChatDeepSeek
 
+from app.agent.llm.stream_compat import V3StreamSanitizerMixin
 from app.core.config import settings
 
+
+class _V3CompatChatDeepSeek(V3StreamSanitizerMixin, ChatDeepSeek):
+    """组合 stream_compat 净化子类（同 token_plan.py，v2 无影响防 v3 隐患）。"""
+
+
 # 命名规范：模块导出 {provider}_llm，registry 用 getattr(module, "deepseek_llm") 取实例
-deepseek_llm = ChatDeepSeek(
+deepseek_llm = _V3CompatChatDeepSeek(
     model=settings.deepseek_model_name,
     temperature=settings.deepseek_temperature,
     tags=['agent'],

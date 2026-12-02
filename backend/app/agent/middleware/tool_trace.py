@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 # 工具名 → 中文叙事名（前端 OPERATOR_LABELS 镜像源，改名双端同步）；
 # MCP 工具名动态不枚举，miss 回退「工具调用 {名}」落 L1「链路支撑」桶
 _TOOL_TITLES: dict[str, str] = {
-    "route_to_maritime_consult": "咨询海防智能体",
+    "route_to_maritime_consult": "海防咨询智能体",
     "route_to_coa": "生成处置方案",
     "route_to_rag_search": "检索知识库",
     "route_to_weather": "查询气象",

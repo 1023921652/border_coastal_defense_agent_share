@@ -1,6 +1,7 @@
 # LLM provider 注册表测试：registry 完整性 / 未知 provider 回退 /
 # token_plan 构造与 key 缺失 fail-fast / 懒加载隔离 /
-# get_llm_no_thinking 禁 thinking 变体四态
+# get_llm_no_thinking 禁 thinking 变体（token_plan 下 bind 基座 =
+# token_plan_bg_llm 后台非流式实例）四态
 import importlib
 import sys
 
@@ -32,6 +33,15 @@ class _FakeLLM:
         return ("BOUND", self)
 
 
+def _import_tp_mod(monkeypatch):
+    """导入 token_plan 模块（占位 key 防 key 缺失时模块级单例构造炸）。
+
+    模块已缓存时占位 key 无副作用；未缓存且 key 为空时先占位再 import。
+    """
+    monkeypatch.setattr(settings, "token_plan_api_key", "sk-placeholder")
+    return importlib.import_module("app.agent.llm.token_plan")
+
+
 def test_registry_contains_all_providers():
     assert set(llm_reg.list_providers()) >= {"deepseek", "dashscope", "token_plan"}
 
@@ -39,17 +49,19 @@ def test_registry_contains_all_providers():
 def test_unknown_provider_falls_back_to_deepseek(monkeypatch):
     monkeypatch.setattr(settings, "llm_provider", "no_such_provider")
     llm = llm_reg.get_default_llm()
-    assert type(llm).__name__ == "ChatDeepSeek"
+    # isinstance 而非类型名：provider 实例是 V3StreamSanitizerMixin 组合子类
+    from langchain_deepseek import ChatDeepSeek
+
+    assert isinstance(llm, ChatDeepSeek)
 
 
 def test_token_plan_build_requires_api_key(monkeypatch):
     # 模块级 _build() 在首次 import 时执行：先给占位 key 让 import 可过
     # （模块已缓存时本步无副作用），再清空 key 验证 _build 的 fail-fast
-    monkeypatch.setattr(settings, "token_plan_api_key", "sk-placeholder")
-    mod = importlib.import_module("app.agent.llm.token_plan")
+    mod = _import_tp_mod(monkeypatch)
     monkeypatch.setattr(settings, "token_plan_api_key", "")
     with pytest.raises(RuntimeError, match="TOKEN_PLAN_API_KEY"):
-        mod._build()
+        mod._build(stream_usage=True, tags=["main_agent"])
 
 
 def test_token_plan_build_params(monkeypatch):
@@ -59,13 +71,32 @@ def test_token_plan_build_params(monkeypatch):
     )
     monkeypatch.setattr(settings, "token_plan_model_name", "qwen3.7-plus")
     mod = importlib.import_module("app.agent.llm.token_plan")
-    llm = mod._build()
-    assert type(llm).__name__ == "ChatOpenAI"
+    llm = mod._build(stream_usage=True, tags=["main_agent"])
+    # isinstance 而非类型名：provider 实例是 V3StreamSanitizerMixin 组合子类
+    from langchain_openai import ChatOpenAI
+
+    assert isinstance(llm, ChatOpenAI)
     assert llm.model_name == "qwen3.7-plus"
     assert llm.openai_api_base == "https://tp.example.com/compatible-mode/v1"
     # 工业级增强：显式超时与重试（其余 provider 未设，默认无限等待）
     assert llm.request_timeout == 120
     assert llm.max_retries == 6
+    # 实例标签透传（SSE 事件层防线锚点）
+    assert llm.tags == ["main_agent"]
+
+
+def test_bg_llm_singleton_isolation(monkeypatch):
+    """后台非流式单例防线锚点：tags=other_agent + stream_usage 关闭。
+
+    防未来重构把双单例合并回共享实例（连接层串话面回归）。
+    """
+    mod = _import_tp_mod(monkeypatch)
+    assert mod.token_plan_llm.tags == ["main_agent"]
+    assert mod.token_plan_llm.stream_usage is True
+    assert mod.token_plan_bg_llm.tags == ["other_agent"]
+    assert mod.token_plan_bg_llm.stream_usage is False
+    # 双实例必须相互独立（共享实例 = 共享 httpx 连接池，防线失效）
+    assert mod.token_plan_llm is not mod.token_plan_bg_llm
 
 
 def test_lazy_import_isolation(monkeypatch):
@@ -77,10 +108,11 @@ def test_lazy_import_isolation(monkeypatch):
 
 
 def test_no_thinking_token_plan_binds_disable(monkeypatch):
-    """token_plan 下 bind extra_body 禁 thinking，返回绑定对象非原单例。"""
+    """token_plan 下 bind extra_body 禁 thinking（基座=bg 后台实例），返回绑定对象非原单例。"""
     fake = _FakeLLM()
     monkeypatch.setattr(settings, "llm_provider", "token_plan")
-    monkeypatch.setattr(llm_reg, "get_llm", lambda: fake)
+    tp_mod = _import_tp_mod(monkeypatch)
+    monkeypatch.setattr(tp_mod, "token_plan_bg_llm", fake)
     bound = llm_reg.get_llm_no_thinking()
     assert bound == ("BOUND", fake)
     assert fake.bind_kwargs == {"extra_body": {"enable_thinking": False}}
@@ -97,16 +129,20 @@ def test_no_thinking_other_provider_returns_base_untouched(monkeypatch):
 
 def test_no_thinking_bind_failure_warns_and_falls_back(monkeypatch):
     """bind 抛异常仅 WARN 回退基础单例：禁思考是提速优化，不炸构建链。"""
-    fake = _FakeLLM(bind_exc=RuntimeError("bind boom"))
+    fake_bg = _FakeLLM(bind_exc=RuntimeError("bind boom"))
+    fake_base = _FakeLLM()
     monkeypatch.setattr(settings, "llm_provider", "token_plan")
-    monkeypatch.setattr(llm_reg, "get_llm", lambda: fake)
-    assert llm_reg.get_llm_no_thinking() is fake
+    tp_mod = _import_tp_mod(monkeypatch)
+    monkeypatch.setattr(tp_mod, "token_plan_bg_llm", fake_bg)
+    monkeypatch.setattr(llm_reg, "get_llm", lambda: fake_base)
+    assert llm_reg.get_llm_no_thinking() is fake_base
 
 
 def test_no_thinking_provider_value_normalized(monkeypatch):
     """provider 值带空白/大写（如 env 写成 TOKEN_PLAN）归一后仍命中 bind。"""
     fake = _FakeLLM()
     monkeypatch.setattr(settings, "llm_provider", "  TOKEN_PLAN  ")
-    monkeypatch.setattr(llm_reg, "get_llm", lambda: fake)
+    tp_mod = _import_tp_mod(monkeypatch)
+    monkeypatch.setattr(tp_mod, "token_plan_bg_llm", fake)
     llm_reg.get_llm_no_thinking()
     assert fake.bind_called is True

@@ -33,7 +33,7 @@ def _record_round(
     外层 activation trace），thread_id=graph checkpointer 互查锚点）。"""
     card = (final or {}).get("card") or {}
     recorder.record_span(
-        interface="maritime_round", name="研判轮次", agent="research", stage_no=2,
+        interface="maritime_round", name="主控研判轮次", agent="research", stage_no=2,
         trace_id=trace_id, ok=ok, duration_ms=elapsed_sec * 1000,
         input_summary=f"时间窗 {tid_count} 目标",
         output_summary=(
@@ -47,15 +47,15 @@ def _record_round(
 
 
 def _record_dispatch(tids: list[str], trace_id: str, thread_id: str) -> None:
-    """调度海防研判智能体叙事 span（主控智能体第（2）子任务；周期激活与
+    """调度海防研判graph叙事 span（主控智能体第（2）子任务；周期激活与
     调度是同一动作，单条 span 承载。request 带窗口目标清单供 L1 详情
     渲染参数；瞬时叙事动作 duration_ms=0.0（W1 行尾真实耗时）；
     record_span 纯内存永不抛，payload 超限逐级丢防线兜底）。"""
     recorder.record_span(
-        interface="supervisor_dispatch", name="调度海防研判智能体",
+        interface="supervisor_dispatch", name="调度海防研判graph",
         agent="supervisor", stage_no=1, trace_id=trace_id, duration_ms=0.0,
         input_summary=f"时间窗 {len(tids)} 目标",
-        output_summary="周期激活 · 调度海防研判智能体",
+        output_summary="周期激活 · 调度海防研判graph",
         request={"window_targets": list(tids), "trigger": "timer"},
         attributes={"thread_id": thread_id, "trigger": "timer"},
     )
@@ -97,7 +97,7 @@ async def ainvoke_maritime() -> dict:
     trace_id = outer_trace or thread_id
     token = None if outer_trace else trace_context.set_trace(thread_id)
     # 主控调度叙事 span（主控智能体第（2）子任务）打在图执行前——这正是
-    # 「定时器激活 → 调度海防研判智能体开工」的时刻；窗口无目标时上方
+    # 「定时器激活 → 调度海防研判graph开工」的时刻；窗口无目标时上方
     # 已提前抛出，不会打到。
     _record_dispatch(tids, trace_id, thread_id)
     try:

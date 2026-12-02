@@ -1,21 +1,32 @@
 <script lang="ts" setup>
+import type { StageTrio, TraceLocate } from '../composables/useInsightFeed';
+
 import { computed } from 'vue';
 
 import { OPERATOR_LABELS } from '../constants/insight';
 
 /**
- * V3 W1 主控智能体调度（对齐 HTML 原型，数据源=研判轮 trace 全 span 聚合）：
- * 统计条 + 目标×六阶段矩阵（六阶段叙事口径，Ⅳ~Ⅵ 按需阶段恒灰）+
- * 智能体任务层级树（主控智能体调度 → 海防研判智能体/态势分析智能体 →
- * 子任务行，缩进表达层级；按需任务行追加在树后）。
+ * V3 W1 主控调度智能体（对齐 HTML 原型，数据源=研判轮 trace 全 span 聚合）：
+ * 统计条 + 目标×六阶段矩阵（六阶段叙事口径，Ⅳ~Ⅵ 按需阶段恒灰；前Ⅲ列
+ * 状态 ← useInsightFeed.stageStatesByTid 单一真相源，与目标队列研判进度
+ * 条同源同步）+ 智能体任务层级树（主控调度智能体 → 海防研判graph/态势
+ * 分析智能体 → 子任务行，缩进表达层级；按需任务行（同 interface 多次
+ * 执行聚合一显「执行 N 次 · 末次耗时」）追加在树后）。
  *
- * 实时渲染：span 仅在环节完成时落库，数据到达即点亮（flush 3s + 缓存
- * 3s + 轮询 1s 固有延迟）——严格按每个任务的完成时间渲染，无回放节奏
- * 工程化。轮首锚点=supervisor_dispatch（backend repository），新轮开始
- * ~4s 即切换、后续 span 逐个出现。父状态聚合铁律：任一子项失败即失败、
- * 全部子孙完成才完成——根行由收尾 span（supervisor_activation，finally
- * 最晚落库）天然兜底。子任务耗时=span 真实 duration，组行=区间覆盖
- * （并行不重复计费）；进行中环节按窗口目标补 run 占位行。
+ * 实时渲染：span 仅在环节完成时落库，数据到达即点亮（flush 0.2s 去抖 +
+ * 缓存 1s + 轮询 1s 固有延迟）——严格按每个任务的完成时间渲染，无回放节奏
+ * 工程化。轮首锚点=supervisor_activation_start（backend repository 两段式，
+ * LLM 调用前落库），请求期即切新轮：点亮时序=激活开工（Ⅰ 青脉冲 LLM
+ * 请求中，Ⅱ Ⅲ 门控 idle 恒灰）→ Ⅰ 变绿（dispatch）→ Ⅱ 脉冲→绿
+ * （意图+威胁）→ Ⅲ 脉冲→绿（推卡）；同批多列状态变化由列级 --sd
+ * transition-delay 按叙事序错峰显现（兜底缓存/轮询同帧合并）。父状态聚合
+ * 铁律：任一子项失败即失败、全部子孙完成才完成——根行由收尾 span
+ * （supervisor_activation，finally 最晚落库）天然兜底。子任务耗时=span
+ * 真实 duration，组行=区间覆盖（并行不重复计费）；进行中环节按窗口目标
+ * 补 run 占位行。
+ *
+ * 滚动语义：面板内部无滚动/截断约束——统计条+矩阵+任务流水自然堆叠，
+ * 超高由壳层 HudShellPanel `.p-body` 整面板滚动（组件级滚动条）。
  */
 defineOptions({ name: 'SupervisorPanel' });
 
@@ -26,11 +37,18 @@ const props = defineProps<{
   demandTasks?: InsightApi_DemandTask[];
   /** 最新研判轮全景（null=无研判数据） */
   pipeline: InsightApi_PipelineRound | null;
+  /** 逐目标研判三段状态（useInsightFeed 单一真相源，与目标队列进度条
+   *  同源——矩阵前Ⅲ列直接消费，判据含 run 态门控） */
+  stageStatesByTid?: Map<string, StageTrio>;
   /** 航迹窗口目标（行身份基座；友方滤除——W1 调度视角仅研判目标） */
   targets: InsightApi_WindowTarget[];
 }>();
 
-const emit = defineEmits<{ select: [tid: string] }>();
+const emit = defineEmits<{
+  /** 「查看」→ 链路追踪定位（叶行带轮锚 traceId+iface；按需行 iface+ts） */
+  inspect: [loc: TraceLocate];
+  select: [tid: string];
+}>();
 
 /** 仅本文件需要的最小类型引用（避免循环依赖，类型直取 api 层） */
 type InsightApi_WindowTarget = import('#/api').InsightApi.WindowTarget;
@@ -42,7 +60,7 @@ type InsightApi_DemandTask = import('#/api').InsightApi.DemandTask;
  *  Ⅳ~Ⅵ 为按需阶段（独立链路），研判轮内恒 idle 灰态 */
 const STAGE_COLS = [
   { num: 'Ⅰ', label: '主控智能体', key: 'perceive' },
-  { num: 'Ⅱ', label: '海防研判智能体', key: 'assess' },
+  { num: 'Ⅱ', label: '海防研判graph', key: 'assess' },
   { num: 'Ⅲ', label: '态势分析智能体', key: 'synth' },
   { num: 'Ⅳ', label: '方案生成智能体', key: 'plan' },
   { num: 'Ⅴ', label: '任务监控智能体', key: 'monitor' },
@@ -50,8 +68,10 @@ const STAGE_COLS = [
 ] as const;
 type CellState = 'done' | 'hold' | 'idle' | 'run';
 
-/** 一轮研判 span 产生顺序的固定拓扑（「执行中」推断依据） */
+/** 一轮研判 span 产生顺序的固定拓扑（「执行中」推断依据；激活开工叙事
+ *  span 在 LLM 调用前落库，拓扑序首位） */
 const ROUND_SEQUENCE = [
+  'supervisor_activation_start',
   'supervisor_dispatch',
   'tracks_window',
   'scenario_context',
@@ -100,9 +120,10 @@ const orderedSpans = computed<InsightApi_RoundSpan[]>(() => {
 });
 
 // --- 实时渲染（严格按任务完成时间） ---
-// span 仅在环节完成时落库（flush 3s + 缓存 3s + 轮询 1s 到达即渲染），
-// 数据到达即点亮、无回放节奏工程化；轮首锚点=supervisor_dispatch
-// （backend repository），新轮开始 ~4s 即切换、后续 span 逐个出现。
+// span 仅在环节完成时落库（flush 0.2s 去抖 + 缓存 1s + 轮询 1s 到达即
+// 渲染），数据到达即点亮、无回放节奏工程化；轮首锚点=
+// supervisor_activation_start（backend repository 两段式，请求期即切
+// 新轮），后续 span 逐个出现。
 
 /** 轮完成判定：收尾 span 存在（supervisor_activation=定时链路 finally
  *  最晚落库；maritime_round=旧数据/直调轮回退）——比旧判据 c2_push
@@ -126,26 +147,6 @@ const statParallel = computed(
 const statTasks = computed(() => orderedSpans.value.length);
 const statFailed = computed(() => orderedSpans.value.filter((s) => !s.ok).length);
 
-// --- 矩阵格状态 ---
-function lastOf(iface: string, tid?: string): InsightApi_RoundSpan | undefined {
-  const list = orderedSpans.value.filter(
-    (s) =>
-      s.interface === iface && (tid === undefined || s.target_id === tid),
-  );
-  return list.at(-1);
-}
-
-/** 链路级/逐目标列（多 span 聚合）：任一失败=hold，全 ok=done，有缺失=run；
- *  传 tid 逐目标聚合（Ⅱ 海防研判智能体=意图+威胁双算子同目标） */
-function chainState(ifaces: string[], tid?: string): CellState {
-  const found = ifaces
-    .map((i) => lastOf(i, tid))
-    .filter((s) => s !== undefined) as InsightApi_RoundSpan[];
-  if (found.length === 0) return 'run';
-  if (found.some((s) => !s.ok)) return 'hold';
-  return found.length === ifaces.length ? 'done' : 'run';
-}
-
 interface MatrixRow {
   cells: CellState[];
   color: string;
@@ -153,32 +154,27 @@ interface MatrixRow {
   uuid: string;
 }
 
-const matrixRows = computed<MatrixRow[]>(() => {
-  // Ⅰ 主控智能体：主控调度 + 航迹窗口（链路级整列同态）——先变绿语义
-  const perceiveCell = chainState(['supervisor_dispatch', 'tracks_window']);
-  // Ⅲ 态势分析智能体：态势算子 → AI 文案 → 推送指控（链路级）
-  const synthCell = chainState([
-    'assess_situation',
-    'maritime_analyze',
-    'situation_agent',
-    'c2_push_situation',
-  ]);
-  return researchTargets.value.map((t) => ({
-    cells: [
-      perceiveCell,
-      // Ⅱ 海防研判智能体：意图 + 威胁双算子逐目标聚合
-      chainState(['assess_intent', 'evaluate_threat'], t.uuid),
-      synthCell,
-      // Ⅳ~Ⅵ 按需阶段（方案/执行/复盘为独立链路），本轮研判恒灰
-      'idle',
-      'idle',
-      'idle',
-    ],
-    color: props.colorMap?.get(t.uuid) ?? '#7C93B0',
-    name: t.uuid,
-    uuid: t.uuid,
-  }));
-});
+const matrixRows = computed<MatrixRow[]>(() =>
+  researchTargets.value.map((t) => {
+    // 前Ⅲ列 ← useInsightFeed.stageStatesByTid 单一真相源（与目标队列进度条
+    // 同源同步，判据含 run 态门控/空窗轮三分支/链态聚合，详见该处 docstring）；
+    // Ⅳ~Ⅵ 按需阶段（方案/执行/复盘为独立链路），本轮研判恒灰
+    const st = props.stageStatesByTid?.get(t.uuid);
+    return {
+      cells: [
+        st?.s1 ?? 'idle',
+        st?.s2 ?? 'idle',
+        st?.s3 ?? 'idle',
+        'idle',
+        'idle',
+        'idle',
+      ],
+      color: props.colorMap?.get(t.uuid) ?? '#7C93B0',
+      name: t.uuid,
+      uuid: t.uuid,
+    };
+  }),
+);
 
 const STATE_META: Record<CellState, { cls: string; title: string }> = {
   done: { cls: 'is-done', title: '完成' },
@@ -193,6 +189,8 @@ interface TaskRow {
   badge: TaskBadge;
   children?: TaskRow[];
   key: string;
+  /** 链路追踪定位（有 span 的叶行/按需行才有——run 占位/聚合组行无） */
+  locate?: TraceLocate;
   meta: string;
   name: string;
 }
@@ -251,7 +249,8 @@ function aggBadge(badges: TaskBadge[]): TaskBadge {
   return badges.length > 0 && badges.every((b) => b === 'done') ? 'done' : 'run';
 }
 
-/** span 叶行：落库即终态（ok=完成 / 失败），meta=真实耗时 */
+/** span 叶行：落库即终态（ok=完成 / 失败），meta=真实耗时；locate=轮锚+
+ *  interface(+target)——TraceOverlay 内单 trace 唯一定位对应 span */
 function spanRow(
   key: string,
   name: string,
@@ -260,6 +259,11 @@ function spanRow(
   return {
     badge: s.ok ? 'done' : 'fail',
     key,
+    locate: {
+      iface: s.interface ?? undefined,
+      targetId: s.target_id ?? undefined,
+      traceId: props.pipeline?.trace_id ?? undefined,
+    },
     meta: fmtDur(s.duration_ms ?? null),
     name,
   };
@@ -294,7 +298,7 @@ function mergedRow(
   };
 }
 
-/** 组行（海防研判智能体 / 态势分析智能体）：子行非空才建；完成=区间耗时，
+/** 组行（海防研判graph / 态势分析智能体）：子行非空才建；完成=区间耗时，
  * 进行中=「子任务 x/y」 */
 function groupRow(
   key: string,
@@ -336,8 +340,8 @@ function targetRows(
 
 /**
  * 三级任务树（实时：span 到达即渲染，叶行落库即终态）：
- * 主控智能体调度（根，耗时=activation 全程真实值）
- *   ├ 海防研判智能体：航迹窗口获取 + 逐目标意图/威胁行
+ * 主控调度智能体（根，耗时=activation 全程真实值）
+ *   ├ 海防研判graph：航迹窗口获取 + 逐目标意图/威胁行
  *   └ 态势分析智能体：多目标态势分析（算子+AI 文案聚合）+ 综合态势推送
  * 根状态聚合含收尾 span（activation/round 兜底，finally 最晚落库）——
  * 「父完成=全部子孙完成」铁律由它天然保证。
@@ -347,7 +351,7 @@ const taskTree = computed<TaskRow[]>(() => {
   const all = orderedSpans.value;
   const byIface = (iface: string) => all.filter((s) => s.interface === iface);
 
-  // 海防研判智能体
+  // 海防研判graph
   const windowSpans = byIface('tracks_window');
   const intentSpans = byIface('assess_intent');
   const threatSpans = byIface('evaluate_threat');
@@ -364,7 +368,7 @@ const taskTree = computed<TaskRow[]>(() => {
   ].filter((r): r is TaskRow => r !== null);
   const maritimeRow = groupRow(
     'maritime',
-    '海防研判智能体',
+    '海防研判graph',
     maritimeChildren,
     [...windowSpans, ...intentSpans, ...threatSpans],
   );
@@ -398,7 +402,7 @@ const taskTree = computed<TaskRow[]>(() => {
     [...analysisSpans, ...pushSpans],
   );
 
-  // 根：主控智能体调度——直属收尾 span（activation 优先，旧轮回退
+  // 根：主控调度智能体——直属收尾 span（activation 优先，旧轮回退
   // maritime_round）参与状态聚合；耗时=收尾 span 真实全程，缺席（进行中）
   // 回退当前覆盖区间
   const rootLeaf =
@@ -422,20 +426,44 @@ const taskTree = computed<TaskRow[]>(() => {
       ),
       key: 'supervisor',
       meta: rootMeta,
-      name: '主控智能体调度',
+      name: '主控调度智能体',
     },
   ];
 });
 
-/** 按需任务行（方案/简报独立链路）：追加在三层结构之后 */
-const demandRows = computed(() =>
-  (props.demandTasks ?? []).map((d, i) => ({
-    badge: 'demand' as const,
-    key: `demand-${d.interface ?? i}`,
-    meta: fmtDur(typeof d.duration_ms === 'number' ? d.duration_ms : null),
-    name: rowName(d.interface),
-  })),
-);
+/** 按需任务行（方案/简报独立链路）：按 interface 聚合——同类型多次执行
+ *  （自动推方案/生成方案按钮/对话 route_to_coa 三入口）合并一行显
+ *  「执行 N 次 · 末次 耗时」，消除逐条平铺的重复行观感；单条保持耗时
+ *  形态不变。条目最新在前（backend id 倒序），分组保持首次出现序；
+ *  执行次数以最近 6 条窗口内计数（backend arecent_summaries limit=6，
+ *  超出不累计） */
+const demandRows = computed(() => {
+  const groups = new Map<string, InsightApi_DemandTask[]>();
+  for (const d of props.demandTasks ?? []) {
+    const k = d.interface ?? '';
+    const list = groups.get(k);
+    if (list) list.push(d);
+    else groups.set(k, [d]);
+  }
+  return [...groups.entries()].map(([iface, list]) => {
+    const last = list.at(0); // 最新在前——末次耗时取组内首条
+    const lastDur =
+      typeof last?.duration_ms === 'number' ? fmtDur(last.duration_ms) : null;
+    const meta =
+      list.length > 1
+        ? `执行 ${list.length} 次${lastDur ? ` · 末次 ${lastDur}` : ''}`
+        : (lastDur ?? '--');
+    return {
+      badge: 'demand' as const,
+      key: `demand-${iface}`,
+      locate: last
+        ? { iface: iface || undefined, ts: last.ts ?? undefined }
+        : undefined,
+      meta,
+      name: rowName(iface || null),
+    };
+  });
+});
 
 const BADGE_META: Record<TaskBadge, { cls: string; text: string }> = {
   done: { cls: 'bdg-done', text: '完成' },
@@ -503,6 +531,7 @@ const roundTime = computed(() => fmtTs(props.pipeline?.round_ts ?? null));
               :key="i"
               class="mx-cell"
               :class="STATE_META[cell]!.cls"
+              :style="{ '--sd': `${i * 0.45}s` }"
               :title="`${STAGE_COLS[i]!.num}${STAGE_COLS[i]!.label} · ${STATE_META[cell]!.title}`"
             >
               <i class="d"></i>
@@ -554,6 +583,25 @@ const roundTime = computed(() => fmtTs(props.pipeline?.round_ts ?? null));
                   {{ BADGE_META[c.badge]!.text }}
                 </span>
                 <span class="meta num">{{ c.meta }}</span>
+                <button
+                  v-if="c.locate"
+                  class="lk-view"
+                  title="链路追踪查看 JSON"
+                  type="button"
+                  @click.stop="emit('inspect', c.locate)"
+                >
+                  <svg
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-linecap="round"
+                    stroke-width="2.2"
+                    viewBox="0 0 24 24"
+                  >
+                    <circle cx="10.5" cy="10.5" r="6.5" />
+                    <path d="M15.5 15.5 21 21" />
+                  </svg>
+                  <i>查看</i>
+                </button>
               </div>
             </template>
           </template>
@@ -570,6 +618,25 @@ const roundTime = computed(() => fmtTs(props.pipeline?.round_ts ?? null));
               {{ BADGE_META[t.badge]!.text }}
             </span>
             <span class="meta num">{{ t.meta }}</span>
+            <button
+              v-if="t.locate"
+              class="lk-view"
+              title="链路追踪查看 JSON"
+              type="button"
+              @click.stop="emit('inspect', t.locate)"
+            >
+              <svg
+                fill="none"
+                stroke="currentColor"
+                stroke-linecap="round"
+                stroke-width="2.2"
+                viewBox="0 0 24 24"
+              >
+                <circle cx="10.5" cy="10.5" r="6.5" />
+                <path d="M15.5 15.5 21 21" />
+              </svg>
+              <i>查看</i>
+            </button>
           </div>
           <p
             v-if="taskTree.length === 0 && demandRows.length === 0"
@@ -584,19 +651,21 @@ const roundTime = computed(() => fmtTs(props.pipeline?.round_ts ?? null));
 </template>
 
 <style scoped>
+/* 整面板滚动：高度锁死解除——内容自然堆叠撑开，超高由壳层 .p-body
+   （overflow:auto）出整面板滚动条；min-height 保证内容少时仍撑满面板 */
 .sup {
   display: flex;
   flex-direction: column;
   gap: 5px;
-  height: 100%;
-  min-height: 0;
+  min-height: 100%;
 }
 
+/* flex:1 拉伸占满整区（height:100% 在内容撑开的 auto 高父级失效） */
 .state-note {
   display: flex;
   align-items: center;
   justify-content: center;
-  height: 100%;
+  flex: 1;
   font-size: 12px;
   letter-spacing: 3px;
   color: var(--txt-faint);
@@ -654,8 +723,6 @@ const roundTime = computed(() => fmtTs(props.pipeline?.round_ts ?? null));
   flex-direction: column;
   flex-shrink: 0;
   gap: 3px;
-  max-height: 138px;
-  min-height: 0;
 }
 
 /* 原型形态：名称列固定 86px，六阶段格均分铺满整行 */
@@ -693,8 +760,6 @@ const roundTime = computed(() => fmtTs(props.pipeline?.round_ts ?? null));
   display: flex;
   flex-direction: column;
   gap: 3px;
-  min-height: 0;
-  overflow: auto;
 }
 
 .mx-row {
@@ -724,7 +789,12 @@ const roundTime = computed(() => fmtTs(props.pipeline?.round_ts ?? null));
   border-radius: 50%;
 }
 
-/* 格态复刻原型 .cell：17px 高 + 内嵌圆点三态 + 边框态色 + 状态渐变过渡 */
+/* 格态复刻原型 .cell：17px 高 + 内嵌圆点三态 + 边框态色 + 状态渐变过渡。
+   --sd 列级错峰（0s/0.45s/0.9s…按叙事序）：同批多列状态变化（flush 去抖
+   + 缓存 + 轮询把 Ⅰ done 与 Ⅱ done 折进同一渲染帧）按 Ⅰ→Ⅱ→Ⅲ 错峰显现；
+   跨批变化本有真实间隔，delay 恒定 0.45s 档位对 1s 轮询节奏不可感知。
+   错峰仅作用于点亮方向——熄灭方向（→ idle 轮复位）由 is-idle 目的态
+   transition: none 零过渡瞬达（第二轮开始整行立即变灰） */
 .mx-cell {
   display: flex;
   align-items: center;
@@ -733,8 +803,8 @@ const roundTime = computed(() => fmtTs(props.pipeline?.round_ts ?? null));
   border: 1px solid rgba(122, 147, 176, 0.16);
   border-radius: 2px;
   transition:
-    border-color 0.5s,
-    background 0.5s;
+    border-color 0.5s var(--sd, 0s),
+    background 0.5s var(--sd, 0s);
 }
 
 .mx-cell .d {
@@ -743,8 +813,8 @@ const roundTime = computed(() => fmtTs(props.pipeline?.round_ts ?? null));
   background: #39507a;
   border-radius: 50%;
   transition:
-    background 0.5s,
-    box-shadow 0.5s;
+    background 0.5s var(--sd, 0s),
+    box-shadow 0.5s var(--sd, 0s);
 }
 
 .mx-cell.is-done {
@@ -776,13 +846,19 @@ const roundTime = computed(() => fmtTs(props.pipeline?.round_ts ?? null));
   animation: sup-breathe 1.1s ease-in-out infinite;
 }
 
-/* idle：按需阶段本轮未触发——灰点静默（不参与回放点亮，不误读为失败） */
+/* idle：按需阶段本轮未触发——灰点静默（不参与回放点亮，不误读为失败）。
+   transition: none = 轮复位瞬达：transition 取目的态规则，熄灭方向
+   （done/hold/run → idle，第二轮锚定即整行复位）零过渡立即变灰，
+   不被基础规则的 --sd 错峰延迟拖成逐列渐进式变暗；点亮方向
+   （idle → run/done/hold）仍走基础 0.5s + 列级 --sd 错峰 */
 .mx-cell.is-idle {
   border-color: rgba(122, 147, 176, 0.1);
+  transition: none;
 }
 
 .mx-cell.is-idle .d {
   background: #2a3a55;
+  transition: none;
 }
 
 @keyframes sup-breathe {
@@ -811,17 +887,14 @@ const roundTime = computed(() => fmtTs(props.pipeline?.round_ts ?? null));
 .tasks {
   display: flex;
   flex-direction: column;
-  flex: 1;
+  flex-shrink: 0;
   gap: 2px;
-  min-height: 0;
 }
 
 .tasks__list {
   display: flex;
   flex-direction: column;
   gap: 3px;
-  min-height: 0;
-  overflow: auto;
 }
 
 .tk {
