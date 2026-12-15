@@ -64,8 +64,8 @@ FRONTEND_TOOLS = [
     ui_toggle_sidebar,
 ]
 
-# 海防研判算子 @tool：主控人工询问入口（子图节点走 _shared/operators.py 服务层，
-# 不经过 @tool）；op_coa 单独挂主控（阶段四方案生成 / 值班员人工询问处置建议）
+# 海防研判算子 @tool：主控人工询问入口
+
 MARITIME_TOOLS = [
     op_intent,
     op_threat,

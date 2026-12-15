@@ -14,7 +14,7 @@ km 笛卡尔平面已退役；内置常量由 km 平面基准（原点指挥所 
 - Scenario 带 name/enemySide(north|south)/borderLabel/border；Asset 多边形
   ``assetsCoordinates``（x/y/alert_radius 删——警戒圈语义由 zones(alert)
   承接）；Zone 多边形 ``zonesCoordinates``（kind 6 枚举，圆/带二分退役）；
-- 知识库 units（kind hard|soft + domain air|sea + capabilities 引用字典键 +
+- 知识库 units（kind hard|soft + domain air|surface + capabilities 引用字典键 +
   range(m)/reaction(s)/interceptSpeed(m/s)/magazine(-1 不限)/simultaneous）+
   capabilities 字典（engages 收窄 uav/boat 两值）+ featureRules（特征名→
   能力衰减映射）+ intentPolicies（意图 8 类→{intercept,soft,monitor,note}）。
@@ -121,15 +121,16 @@ class Scenario(_StrictModel):
     )
     borderLabel: str = Field("领海基线", description="基线/国界名称")
     border: List[List[float]] = Field(
-        ..., description="边境线/领海基线折线点集 [[lon, lat], ...]（≥2 点）"
+        ..., description="边境线/领海基线折线点集 [[lon, lat], ...]（空=无基线；非空时 ≥2 点）"
     )
     assets: List[Asset] = Field(..., description="防护要地列表（name 全局唯一）")
     zones: List[Zone] = Field(default_factory=list, description="防空/海防管控区域列表")
 
     @model_validator(mode="after")
     def _border_and_assets(self) -> "Scenario":
-        if len(self.border) < 2:
-            raise ValueError("border 基线折线至少 2 个点")
+        # 空 [] 放行（「指控端未提供基线」合法语义，与 operator 侧契约镜像）
+        if 0 < len(self.border) < 2:
+            raise ValueError("border 基线折线非空时至少 2 个点")
         _check_lonlat_points(self.border, "border")
         names = [a.name for a in self.assets]
         dup = {n for n in names if names.count(n) > 1}
@@ -139,12 +140,12 @@ class Scenario(_StrictModel):
 
 
 class DefenseUnit(_StrictModel):
-    """防御装备实体（知识图谱 unit 节点；range 单位 m，域 air|sea）"""
+    """防御装备实体（知识图谱 unit 节点；range 单位 m，域 air|surface）"""
 
     uid: str = Field(..., min_length=1, description="装备唯一编号 (如 'UNIT-CG-01')")
     name: str = Field(..., min_length=1, description="装备名称 (如 '海警执法艇')")
     kind: Literal["hard", "soft"] = Field(..., description="硬杀伤 / 软杀伤")
-    domain: Literal["air", "sea"] = Field(..., description="适战域（air/sea）")
+    domain: Literal["air", "surface"] = Field(..., description="适战域（air/surface）")
     asset: str = Field(..., description="驻扎/依托要地名称（坐标经 scenario.assets 匹配）")
     capabilities: List[str] = Field(..., min_length=1, description="具备的能力名列表（引 capabilities 字典键）")
     range: float = Field(..., gt=0.0, description="交战范围 (m)")
@@ -301,7 +302,7 @@ DEFAULT_SCENARIO: dict = {
 DEFAULT_DEFENSE_KNOWLEDGE: dict = {
     "units": [
         # 海警执法艇（指挥母船）：23kn≈12m/s，登检/通告处置批次 4
-        {"uid": "UNIT-CG-01", "name": "海警执法艇", "kind": "hard", "domain": "sea",
+        {"uid": "UNIT-CG-01", "name": "海警执法艇", "kind": "hard", "domain": "surface",
          "asset": "值班警戒锚地", "capabilities": ["VHF双语通告", "抵近引导", "登临检查"],
          "range": 12000.0, "reaction": 120.0, "interceptSpeed": 12.0,
          "magazine": 4, "simultaneous": 2},
@@ -311,7 +312,7 @@ DEFAULT_DEFENSE_KNOWLEDGE: dict = {
          "range": 15000.0, "reaction": 30.0, "interceptSpeed": 0.0,
          "magazine": 6, "simultaneous": 2},
         # 无人拦截艇（云洲 L30·光电转塔+声光警告器）：30kn≈15m/s
-        {"uid": "UNIT-USV-01", "name": "无人拦截艇", "kind": "hard", "domain": "sea",
+        {"uid": "UNIT-USV-01", "name": "无人拦截艇", "kind": "hard", "domain": "surface",
          "asset": "值班警戒锚地",
          "capabilities": ["声光警告驱离", "航线封堵拦截", "S形航线压缩截停", "引导停船管控"],
          "range": 8000.0, "reaction": 60.0, "interceptSpeed": 15.0,

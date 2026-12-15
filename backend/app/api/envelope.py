@@ -1,7 +1,7 @@
 """统一响应信封（仅 /api/v1/c2/* 与 /api/v1/agent/*）。
 
-成功：{"code": 0, "message": "success", "data": <原业务体>}   —— EnvelopeMiddleware 包装
-失败：{"code": <5位业务码>, "message": "...", "data": null}  —— app/core/errors.py 信封分支
+成功：{"code": 200, "msg": "操作成功！", "data": <原业务体>}   —— EnvelopeMiddleware 包装
+失败：{"code": <5位业务码>, "msg": "...", "data": null}  —— app/core/errors.py 信封分支
 
 HTTP 语义：失败仍返回真实 4xx/5xx 状态码 + 信封体（前端 catch/降级链路依赖状态码）。
 码表与契约文档见 backend/docs/api-envelope.md。
@@ -86,7 +86,7 @@ class EnvelopeMiddleware:
         except (ValueError, TypeError):
             return None
         wrapped = json.dumps(
-            {"code": CODE_OK, "message": "success", "data": payload},
+            {"code": CODE_OK, "msg": "操作成功！", "data": payload},
             ensure_ascii=False,
         ).encode("utf-8")
         new_headers = [
@@ -101,7 +101,7 @@ class EnvelopeMiddleware:
 
 
 # ============ 5 位业务码表（单一真相源；规则：HTTP 状态 3 位 + 序号 2 位）============
-CODE_OK = 0
+CODE_OK = 200  # 真实指控信封成功码（与 HTTP 200 数值巧合相同，属业务码）
 STATUS_TO_CODE: dict[int, int] = {
     400: 40002,  # 业务拒绝（如「尚无处置方案，不能终结」）
     401: 40101,  # 未认证 / token 失效

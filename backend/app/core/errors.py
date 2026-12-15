@@ -1,6 +1,6 @@
 """全局异常处理：按路径前缀分流错误格式。
 
-/api/v1/c2/* 与 /api/v1/agent/* → 统一信封 {"code": <5位业务码>, "message": ..., "data": null}
+/api/v1/c2/* 与 /api/v1/agent/* → 统一信封 {"code": <5位业务码>, "msg": ..., "data": null}
 /v1/chat/* 与 /v1/rag/* 与 /v1/contextual_rag/* → OpenAI 错误格式 {"error": {...}}
 /v1/auth/* 与其余路径 → FastAPI 默认 {"detail": ...}（保留 dict 结构，便于客户端按 code 分支）
 """
@@ -28,10 +28,14 @@ _OPENAI_PREFIXES = ("/v1/chat", "/v1/models", "/v1/rag", "/v1/contextual_rag")
 
 
 def _envelope_error(status_code: int, code: int, message: str, data=None) -> JSONResponse:
-    """信封错误体（失败仍返真实 4xx/5xx 状态码，前端 catch 链路依赖状态码）。"""
+    """信封错误体（失败仍返真实 4xx/5xx 状态码，前端 catch 链路依赖状态码）。
+
+    键名 ``msg`` 与真实指控信封（``{"code":200,"msg":"操作成功！","data":{}}``）
+    对齐；message 形参名保留（错误文案本源）。
+    """
     return JSONResponse(
         status_code=status_code,
-        content={"code": code, "message": message, "data": data},
+        content={"code": code, "msg": message, "data": data},
     )
 
 

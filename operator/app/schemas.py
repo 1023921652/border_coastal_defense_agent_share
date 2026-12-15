@@ -252,14 +252,18 @@ class Scenario(StrictModel):
         "north", description="敌方威胁来向（向心/背离基线方向修正用）"
     )
     borderLabel: str = Field("领海基线", description="基线/国界名称")
-    border: List[List[float]] = Field(..., description="边境线/领海基线折线点集 [[lon, lat], ...]（≥2 点）")
+    border: List[List[float]] = Field(
+        ..., description="边境线/领海基线折线点集 [[lon, lat], ...]（空=无基线；非空时 ≥2 点）"
+    )
     assets: List[Asset] = Field(..., description="防护要地列表（name 全局唯一）")
     zones: List[Zone] = Field(default_factory=list, description="防空/海防管控区域列表")
 
     @model_validator(mode="after")
     def _border_and_assets(self) -> "Scenario":
-        if len(self.border) < 2:
-            raise ValueError("border 基线折线至少 2 个点")
+        # 空 [] 放行（「指控端未提供基线」合法语义，下游特征链全空守卫）；
+        # 单点仍拒绝——1 点无法构成折线，属数据错误
+        if 0 < len(self.border) < 2:
+            raise ValueError("border 基线折线非空时至少 2 个点")
         _check_lonlat_points(self.border, "border")
         names = [a.name for a in self.assets]
         dup = {n for n in names if names.count(n) > 1}
@@ -483,12 +487,12 @@ class AssessSituationOutput(StrictModel):
 
 
 class DefenseUnit(StrictModel):
-    """防御装备实体（知识图谱 unit 节点；range 单位 m，域 air|sea）"""
+    """防御装备实体（知识图谱 unit 节点；range 单位 m，域 air|surface）"""
 
     uid: str = Field(..., min_length=1, description="装备唯一编号 (如 'UNIT-CG-01')")
     name: str = Field(..., min_length=1, description="装备名称 (如 '海警执法艇')")
     kind: Literal["hard", "soft"] = Field(..., description="硬杀伤 / 软杀伤")
-    domain: Literal["air", "sea"] = Field(..., description="适战域（air/sea）")
+    domain: Literal["air", "surface"] = Field(..., description="适战域（air/surface）")
     asset: str = Field(..., description="驻扎/依托要地名称（坐标经 scenario.assets 匹配）")
     capabilities: List[str] = Field(..., min_length=1, description="具备的能力名列表（引 capabilities 字典键）")
     range: float = Field(..., gt=0.0, description="交战范围 (m)")
@@ -517,8 +521,8 @@ class DefenseUnit(StrictModel):
 
     @property
     def domain_internal(self) -> str:
-        """内部作战域（sea → surface，对齐目标/特征域枚举）。"""
-        return "surface" if self.domain == "sea" else "air"
+        """内部作战域（对齐目标/特征域枚举 air|surface）。"""
+        return "surface" if self.domain == "surface" else "air"
 
 
 class CapabilitySpec(StrictModel):

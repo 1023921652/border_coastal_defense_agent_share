@@ -1,18 +1,17 @@
-"""方案生成服务核心（双入口共用，V1.0 直推算子原文版）。
+"""方案生成服务核心（双路径路由，三入口共用）。
 
-双入口：
+入口：
 - 入口1（admin 按钮）：HTTP ``POST /api/v1/agent/coa-request`` → api 层
   create_task 调本模块
 - 入口2（值班员对话）：主控 route_to_coa(targets) @tool → 同一核心
-- 入口3（自动研判）：研判链威胁跃变 analyze_node fire-and-forget 调用
-  （graph.py，目标=threatIndex≥0.55 目标）
+- 入口3（自动研判）：研判链逐目标威胁达「重要/严重」analyze_node
+  fire-and-forget 调用（graph.py，suggestions/constraints 恒空 → 恒走算子）
 
-链路（无 LLM——润色链已随 V1.0 契约退役）：窗口按 uuid 重建航迹 →
-af_assess_situation 链式回灌（意图/威胁结论与研判链口径一致）→
-af_plan_generation 算子方案原文六键 → planText 尾部追加「值班员处置
-指令/处置约束」段（纯文本拼接，满足 6.2.4 约束段完整体现）→
-push_coa_result 帧（situationId=最新研判卡）+ situation_cards.
-coa_structured_json 回填原文。
+**路径路由（用户裁定，service 单点）**：suggestions 与 constraints 全空
+→ `_generate` 纯算子链（确定性原文六键，自动链天然走此路）；任一非空
+→ `_generate_agent` 方案生成智能体（LLM 八段材料 → AgentPlanOutput 五键
+同构结构化方案，融合值班员指令/约束）——**失败（构建/LLM/超时/校验拒）
+WARN 回退 `_generate`**（作战语义：指挥端永远有方案）。
 
 铁律：generate_and_dispatch **永不抛**——任何失败降级为 ⚠️ 文案返回
 调用方，同时推送 coa_result error 帧（指挥端方案卡显示错误态）。
@@ -23,12 +22,17 @@ coa_structured_json 回填原文。
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 
+from app.agent.subagent.coa_agent.agent import ainvoke_plan_agent
+from app.agent.subagent.coa_agent.exceptions import PlanAgentError
 from app.agent.subagent.coa_agent.render import summarize_plan
 from app.agent.tool._shared.operators import (
+    af_assess_intent,
     af_assess_situation,
+    af_evaluate_threat,
     af_plan_generation,
     build_target_schema,
 )
@@ -51,9 +55,10 @@ _in_flight_lock = asyncio.Lock()
 _HEADLINE_MAX = 60
 
 
-def _build_headline(targets: list[str]) -> str:
-    """headline=「{uuid 串}处置方案」模板（服务端定值，非 LLM 产物）。"""
-    raw = f"{','.join(targets)}处置方案"
+def _build_headline(targets: list[str], *, agent: bool = False) -> str:
+    """headline=「{uuid 串}处置方案」模板（服务端定值，非 LLM 产物；
+    智能体路径加「（智能体）」后缀供指挥端区分来源）。"""
+    raw = f"{','.join(targets)}处置方案" + ("（智能体）" if agent else "")
     return raw[:_HEADLINE_MAX]
 
 
@@ -96,11 +101,19 @@ async def generate_and_dispatch(
     trace_id = trace_context.new_trace_id("coa")
     token = trace_context.set_trace(trace_id)
     t0 = time.monotonic()
+    # 路径路由（用户裁定）：指令/约束全空 → 纯算子链；任一非空 → 智能体链
+    # （失败内部回退算子）。自动链（graph）恒传空串 → 恒走算子。
+    use_agent = bool(suggestions or constraints)
     try:
-        result = await _generate(targets, suggestions, constraints)
+        result = await (
+            _generate_agent(targets, suggestions, constraints)
+            if use_agent
+            else _generate(targets, suggestions, constraints)
+        )
         ok = not result.startswith("⚠️")
         recorder.record_span(
-            interface="coa_round", name="方案生成轮次", agent="plan", stage_no=4,
+            interface="coa_round", name="方案生成轮次",
+            agent="plan_agent" if use_agent else "plan", stage_no=4,
             trace_id=trace_id, ok=ok,
             duration_ms=(time.monotonic() - t0) * 1000,
             input_summary=(
@@ -187,18 +200,20 @@ async def _generate(targets: list[str], suggestions: str, constraints: str) -> s
         await _try_publish_error(situation_id, msg)
         return f"⚠️ 态势 {situation_id} {msg}"
 
-    # 4. planText 尾部追加值班员指令/约束段（纯文本，非 LLM）
-    plan_text = _append_operator_sections(payload.get("planText") or "", suggestions, constraints)
     structured = {
         "summary": payload["summary"],
         "targetPlans": payload["targetPlans"],
         "timeline": payload["timeline"],
         "resourceUsage": payload["resourceUsage"],
-        "planText": plan_text,
+        # ④ 值班员指令/约束非空时尾部追加纯文本段（6.2.4 约束段完整体现；
+        # 智能体路径失败回退到此同样受益）
+        "planText": _append_operator_sections(
+            payload["planText"], suggestions, constraints
+        ),
     }
     headline = _build_headline(targets)
 
-    # 5. 回填 MySQL（算子原文同行后写赢，指挥员编辑 diff 对比真相源）
+    # 5. 回填 MySQL
     try:
         if not await update_coa(situation_id, structured):
             logger.warning("[coa] 方案回填未命中行 sid=%s（记录可能已被清理）", situation_id)
@@ -226,6 +241,218 @@ async def _generate(targets: list[str], suggestions: str, constraints: str) -> s
     if not await _publish(envelope):
         logger.warning(
             "[coa] 方案帧推送失败（方案已回填 MySQL）sid=%s elapsed=%.2fs",
+            situation_id, time.monotonic() - t0,
+        )
+    return summarize_plan(structured)
+
+
+# ============ 方案生成智能体路径（LLM，suggestions/constraints 任一非空）============
+
+
+def _dump_json(obj) -> str:
+    """材料 JSON 序列化（ensure_ascii 保中文可读；失败返占位防断链）。"""
+    try:
+        return json.dumps(obj, ensure_ascii=False)
+    except Exception:  # noqa: BLE001 —— 材料 bug 不阻断回退链
+        return "（数据序列化失败）"
+
+
+def _intent_summary(intent: dict | None) -> str:
+    """意图研判材料段（primary+置信+次优 betp 摘要——evidence 六证据体量大，
+    对方案决策增量有限，摘要注入控 token；None=算子失败如实标注）。"""
+    if not isinstance(intent, dict) or not intent:
+        return "（研判不可得）"
+    betp = intent.get("betp") if isinstance(intent.get("betp"), dict) else {}
+    betp_part = f" 次优分布 {_dump_json(betp)}" if betp else ""
+    amb = "（意图待定）" if intent.get("ambiguous") else ""
+    return (
+        f"{intent.get('primaryLabel') or '意图待定'}{amb}"
+        f"（置信 {intent.get('confidence', 0):.2f}）{betp_part}"
+    )
+
+
+def _threat_summary(threat: dict | None) -> str:
+    """威胁评估材料段（指数/等级/四因子/首要要地全量——方案分层依据）。"""
+    if not isinstance(threat, dict) or not threat:
+        return "（研判不可得）"
+    criteria = threat.get("criteria") if isinstance(threat.get("criteria"), dict) else {}
+    crit_part = f" 因子 {_dump_json(criteria)}" if criteria else ""
+    asset_part = (
+        f" 首要要地 {threat['primaryAsset']}"
+        if threat.get("primaryAsset") else ""
+    )
+    return (
+        f"指数 {threat.get('threatIndex', 0):.2f}（{threat.get('levelLabel') or '--'}）"
+        f"{asset_part}{crit_part}"
+    )
+
+
+def _build_plan_material(
+    schemas: list[dict],
+    scenario: dict,
+    knowledge: dict,
+    intent_results: dict[str, dict | None],
+    threat_results: dict[str, dict | None],
+    suggestions: str,
+    constraints: str,
+) -> str:
+    """智能体八段材料 md（知识图谱/想定/航迹/意图/威胁/指令/约束/目标）。
+
+    航迹逐点平铺（t/经纬度/高度/速度——算子同源输入）；意图摘要、威胁
+    全量（见 _intent_summary/_threat_summary 取舍注释）。
+    """
+    lines = [f"【防御知识图谱】\n{_dump_json(knowledge)}"]
+    lines.append(f"【想定上下文】\n{_dump_json(scenario)}")
+    track_lines = []
+    for s in schemas:
+        pts = [
+            f"t={p.get('t')}s ({p.get('longitude')},{p.get('latitude')}) "
+            f"alt {p.get('altitude')}m v {p.get('speed')}m/s"
+            for p in (s.get("track") or [])
+            if isinstance(p, dict)
+        ]
+        track_lines.append(
+            f"- {s.get('uuid')}（{s.get('type')}/{s.get('iff')}）：\n  " + "\n  ".join(pts)
+        )
+    lines.append("【目标航迹】\n" + "\n".join(track_lines))
+    intent_lines = [
+        f"- {uid}：{_intent_summary(ir)}" for uid, ir in intent_results.items()
+    ]
+    lines.append("【意图研判结果】\n" + "\n".join(intent_lines))
+    threat_lines = [
+        f"- {uid}：{_threat_summary(tr)}" for uid, tr in threat_results.items()
+    ]
+    lines.append("【威胁评估结果】\n" + "\n".join(threat_lines))
+    lines.append(f"【值班员处置指令】\n{suggestions or '（无）'}")
+    lines.append(f"【处置约束】\n{constraints or '（无）'}")
+    lines.append(f"【处置目标】\n{','.join(s.get('uuid', '?') for s in schemas)}")
+    lines.append("请按输出契约生成处置方案 JSON。")
+    return "\n\n".join(lines)
+
+
+async def _generate_agent(
+    targets: list[str], suggestions: str, constraints: str
+) -> str:
+    """方案生成智能体链（LLM）：材料 → 结构化方案 → 落库 → source=agent 帧。
+
+    双层 monotonic 计时（LLM 段单独 + 全链），成功 INFO / 失败 WARN 终端
+    打印（失败耗时是超时诊断关键）。任何失败 WARN 后**回退 `_generate`**
+    """
+    t0 = time.monotonic()
+    label = ",".join(targets)
+
+    async def _fallback(reason: str) -> str:
+        logger.warning(
+            "[coa-agent] %s，回退纯算子链 targets=%s total=%.2fs",
+            reason, label, time.monotonic() - t0,
+        )
+        return await _generate(targets, suggestions, constraints)
+
+    # 1. 关联态势卡（无卡回退算子链——由 _generate 统一返回 ⚠️ 语义）
+    try:
+        card = await get_latest_card()
+    except Exception:  # noqa: BLE001
+        logger.exception("[coa-agent] 最新态势卡查询失败 targets=%s", label)
+        card = None
+    if card is None or not card.get("situationId"):
+        return await _fallback("无研判态势卡")
+    situation_id = str(card["situationId"])
+
+    # 2. 窗口按 uuid 重建航迹（全 missing 回退算子链走既有 error 帧语义）
+    schemas: list[dict] = []
+    missing: list[str] = []
+    for uuid in targets:
+        schema = await build_target_schema(uuid)
+        if schema is None:
+            missing.append(uuid)
+        else:
+            schemas.append(schema)
+    if missing:
+        logger.warning(
+            "[coa-agent] 目标不在航迹窗口跳过 sid=%s missing=%s", situation_id, missing
+        )
+    if not schemas:
+        return await _fallback("目标均不在航迹窗口")
+
+    # 3. 想定/知识库 + 逐目标并行意图/威胁（refresh_maritime_assessment 同款
+    #    gather 范式；单目标失败降级 None → 材料标注「研判不可得」不阻断）
+    try:
+        scenario = await aget_scenario()
+        knowledge = await aget_knowledge()
+    except Exception as e:  # noqa: BLE001
+        return await _fallback(f"想定/知识库不可得: {type(e).__name__}")
+
+    async def _intent_one(s: dict) -> dict | None:
+        try:
+            return await af_assess_intent(s, scenario)
+        except Exception:  # noqa: BLE001 —— 单目标失败不阻断智能体
+            logger.warning("[coa-agent] 意图算子失败 uuid=%s", s.get("uuid"))
+            return None
+
+    intent_list = await asyncio.gather(*[_intent_one(s) for s in schemas])
+    # af_assess_intent 返回 {uuid, intent, featuresSummary} 整包——入口统一
+    # 拆出 intent 子对象（IntentResult）：材料段与威胁回灌（算子契约
+    # extra=forbid 拒整包外层键）同口径直用，防再漏拆
+    intent_results = {
+        s["uuid"]: (ir or {}).get("intent") for s, ir in zip(schemas, intent_list)
+    }
+
+    async def _threat_one(s: dict, ir: dict | None) -> dict | None:
+        # ir 即 IntentResult 子对象（上方入口已拆整包）——graph 的
+        # _fanout_threat 与 _generate 的回灌同口径
+        try:
+            return await af_evaluate_threat(s, scenario, intent_result=ir)
+        except Exception:  # noqa: BLE001
+            logger.warning("[coa-agent] 威胁算子失败 uuid=%s", s.get("uuid"))
+            return None
+
+    threat_list = await asyncio.gather(*[
+        _threat_one(s, intent_results.get(s["uuid"])) for s in schemas
+    ])
+    threat_results = {s["uuid"]: tr for s, tr in zip(schemas, threat_list)}
+
+    # 4. 八段材料 → LLM（LLM 段单独计时——耗时大头，超时诊断关键）
+    material = _build_plan_material(
+        schemas, scenario, knowledge,
+        intent_results, threat_results, suggestions, constraints,
+    )
+    t_llm = time.monotonic()
+    try:
+        parsed = await ainvoke_plan_agent(material)
+    except PlanAgentError as e:
+        return await _fallback(
+            f"智能体失败（llm={time.monotonic() - t_llm:.2f}s）: {e.detail or e}"
+        )
+    llm_elapsed = time.monotonic() - t_llm
+
+    # 5. 落库（AgentPlanOutput 五键与算子六键同构，MySQL 回填同款后写赢）
+    structured = parsed.model_dump()
+    try:
+        if not await update_coa(situation_id, structured):
+            logger.warning("[coa-agent] 方案回填未命中行 sid=%s（记录可能已被清理）", situation_id)
+    except Exception:  # noqa: BLE001
+        logger.warning("[coa-agent] 方案回填失败 sid=%s（不影响下发）", situation_id, exc_info=True)
+
+    # 6. 推送 coa_result 帧（source=agent → 前端弹框 + W5 并行推演标「智能体推演」）
+    envelope = {
+        "situationId": situation_id,
+        "headline": _build_headline(targets, agent=True),
+        **structured,
+        "source": "agent",
+    }
+    if missing:
+        logger.info(
+            "[coa-agent] 生成成功 targets=%d missing=%s sid=%s llm=%.2fs total=%.2fs source=agent",
+            len(schemas), missing, situation_id, llm_elapsed, time.monotonic() - t0,
+        )
+    else:
+        logger.info(
+            "[coa-agent] 生成成功 targets=%d sid=%s llm=%.2fs total=%.2fs source=agent",
+            len(schemas), situation_id, llm_elapsed, time.monotonic() - t0,
+        )
+    if not await _publish(envelope):
+        logger.warning(
+            "[coa-agent] 方案帧推送失败（方案已回填 MySQL）sid=%s total=%.2fs",
             situation_id, time.monotonic() - t0,
         )
     return summarize_plan(structured)

@@ -179,10 +179,12 @@ def _e5(track_km: list, feat: dict) -> list[EvidenceItem]:
 def _e6(target: TargetSchema, scene: Scene, feat: dict) -> list[EvidenceItem]:
     if feat["border_parallel"] and target.iff != "friendly":
         return [EvidenceItem(propositions=["shadowing", "suspicious"], mass=0.50)]
-    # 垂直穿越且正在逼近 → 突防/闯入语义
+    # 垂直穿越且正在逼近 → 突防/闯入语义（无基线不判穿越——空 border 下
+    # min_angle_to_border 恒返 180°>65°，不加守卫会误触发本证据，恒走全 Θ）
     heading = feat["heading_deg"]
     if (
-        feat["primary_asset"]["closing"]
+        scene.border
+        and feat["primary_asset"]["closing"]
         and min_angle_to_border(heading, scene.border) > 65.0
     ):
         return [EvidenceItem(propositions=["approach", "normal_transit"], mass=0.30)]

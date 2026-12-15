@@ -166,6 +166,8 @@ export namespace SimulationApi {
 
   /** 方案帧（coa_result：方案五键成功 / error 降级；帧 type 由端点注入） */
   export interface CoaResult {
+    /** 方案时间：服务端收帧时刻（北京时间 YYYY-MM-DD HH:MM:SS）；调用方自带时以其为准 */
+    createTime?: string;
     error?: string;
     headline?: string;
     planText?: string;

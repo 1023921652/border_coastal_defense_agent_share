@@ -236,16 +236,14 @@ async def assemble_node(state: MaritimeState) -> dict:
 # ============ analyze_node：态势分析智能体（AI 文案 + 最终卡片 + 推送） ============
 
 
-# ============ 威胁跃变自动推方案（接口文档 3.3.1「威胁上升自动推送」） ============
+# ============ 逐目标威胁自动推方案（接口文档 3.3.1「威胁上升自动推送」） ============
 
-# 威胁等级序（跃变判定：序数增大=上跳）
-_LEVEL_ORDER = {"low": 0, "moderate": 1, "high": 2, "severe": 3}
-# 上轮全局威胁等级（模块级：项目单 pod 单 worker 拓扑，跨轮记忆足够）
-_last_global_level: str | None = None
-# 同等级跃变冷却窗起点（monotonic，不受系统时钟跳变）
+# 自动触发目标筛选：逐目标威胁等级（operator THREAT_LEVEL_LABELS：
+# high=重要 / severe=严重）
+_AUTO_COA_LEVELS = ("high", "severe")
+# 冷却窗起点（monotonic，不受系统时钟跳变）
 _last_auto_coa_ts: float = 0.0
-_AUTO_COA_COOLDOWN_SEC = 300.0   # 冷却 5min（研判 30s 一拍，防持续高威胁每拍重算）
-_AUTO_COA_THREAT_MIN = 0.55      # 自动方案目标筛选：威胁指数 ≥0.55（high 档起点）
+_AUTO_COA_COOLDOWN_SEC = 300.0   # 冷却 5min（T-17 剧本恒 high，无冷却会每 10s 一拍方案风暴）
 # fire-and-forget 任务集（防 GC）
 _AUTO_COA_TASKS: set[asyncio.Task] = set()
 
@@ -253,46 +251,38 @@ _AUTO_COA_TASKS: set[asyncio.Task] = set()
 def _on_auto_coa_done(task: asyncio.Task) -> None:
     _AUTO_COA_TASKS.discard(task)
     if not task.cancelled() and task.exception():
-        logger.error("[maritime] 威胁跃变自动推方案任务异常", exc_info=task.exception())
+        logger.error("[maritime] 逐目标威胁自动推方案任务异常", exc_info=task.exception())
 
 
-async def _maybe_auto_coa(matrix: dict, synthesis: dict) -> None:
-    """威胁等级上跳 → fire-and-forget 复用 coa 流程（失败 WARN 不重试不阻塞研判轮）。
+async def _maybe_auto_coa(matrix: dict) -> None:
+    """存在威胁「重要/严重」目标 → fire-and-forget 调方案算子（失败 WARN 不重试不阻塞研判轮）。
 
-    上轮等级恒记录（状态机推进，回落后再上跳仍算跃变）；冷却窗内跃变
-    只记不触发（防抖）。目标=threatIndex≥0.55（无符合目标不触发——
-    全局等级上跳但逐目标未达阈值的边缘场景宁可漏推不瞎推）。
+    逐目标等级判定（替代旧全局上跳+指数阈值）：matrix 任一目标
+    threatLevel ∈ {high, severe} 即触发；全局冷却窗（300s）防持续高威胁
+    剧本每拍重算。suggestions/constraints 传空串 → service 单点路由
+    天然走纯算子链（自动链永不进 LLM）。
     """
-    global _last_global_level, _last_auto_coa_ts
-    level = synthesis.get("globalThreatLevel")
-    prev = _last_global_level
-    _last_global_level = level
-    if level not in _LEVEL_ORDER:
-        return
-    jumped = (
-        prev is not None
-        and prev in _LEVEL_ORDER
-        and _LEVEL_ORDER[level] > _LEVEL_ORDER[prev]
-    )
+    global _last_auto_coa_ts
     now = time.monotonic()
-    if not jumped or now - _last_auto_coa_ts < _AUTO_COA_COOLDOWN_SEC:
+    if now - _last_auto_coa_ts < _AUTO_COA_COOLDOWN_SEC:
         return
     targets = [
         m.get("uuid")
         for m in matrix.values()
-        if m.get("uuid") and float(m.get("threatIndex") or 0) >= _AUTO_COA_THREAT_MIN
+        if m.get("uuid") and m.get("threatLevel") in _AUTO_COA_LEVELS
     ]
     if not targets:
         return
     _last_auto_coa_ts = now
     logger.info(
-        "[maritime] 威胁跃变 %s→%s，自动推方案 targets=%s", prev, level, targets
+        "[maritime] 目标威胁达重要/严重，自动推方案 targets=%s", targets
     )
     # 延迟 import 断环：graph → coa service → 算子客户端（maritime 与 coa 互不依赖）
     from app.agent.subagent.coa_agent.service import generate_and_dispatch
 
     task = asyncio.create_task(
-        generate_and_dispatch(targets), name=f"coa-auto-{'-'.join(targets)}"
+        generate_and_dispatch(targets, "", ""),
+        name=f"coa-auto-{'-'.join(targets)}",
     )
     _AUTO_COA_TASKS.add(task)
     task.add_done_callback(_on_auto_coa_done)
@@ -323,7 +313,7 @@ async def analyze_node(state: MaritimeState) -> dict:
         synthesis=synthesis,
         agent_result=agent_result,
     )
-    await _maybe_auto_coa(matrix, synthesis)
+    await _maybe_auto_coa(matrix)
     # 阶段Ⅲ 态势综合·研判收尾 span：AI 文案降级态 + 推卡（算子调用另有 span）
     recorder.record_span(
         interface="maritime_analyze", name="态势综合·研判收尾", agent="research", stage_no=3,

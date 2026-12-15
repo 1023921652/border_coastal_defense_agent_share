@@ -201,7 +201,7 @@ def test_endpoint_envelope_and_empty_shape(monkeypatch):
             r = client.get("/api/v1/agent/insight/overview")
             assert r.status_code == 200
             body = r.json()
-            assert body["code"] == 0
+            assert body["code"] == 200
             data = body["data"]
             assert set(data) >= {"ts", "running", "tick", "tracks", "card",
                                  "operator_log", "window_targets", "pipeline",

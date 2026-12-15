@@ -1,8 +1,8 @@
 """统一响应信封契约测试（/api/v1/c2/* 与 /api/v1/agent/*）。
 
 锁定（见 app/api/envelope.py 与 backend/docs/api-envelope.md）：
-- 成功：{"code": 0, "message": "success", "data": <原业务体>}
-- 失败：真实 4xx/5xx 状态码 + {"code": <5位业务码>, "message", "data": null（或明细）}
+- 成功：{"code": 200, "msg": "操作成功！", "data": <原业务体>}（真实指控信封对齐）
+- 失败：真实 4xx/5xx 状态码 + {"code": <5位业务码>, "msg", "data": null（或明细）}
 - 分流不串：/v1/chat 仍为 OpenAI {"error"} 体；voice WS 仍走 /api/v3 且 close code 不变
 """
 from __future__ import annotations
@@ -15,7 +15,8 @@ _CARD = {
     "situationId": "87",
     "headline": "信封契约测试卡片",
     "createTime": "2026-11-20 12:00:00",
-    "targets": [],
+    "targets": [{"uuid": "T-1"}],
+    "synthesis": {"globalThreatLevel": "low"},
     "degradedTargets": [],
 }
 
@@ -25,9 +26,9 @@ async def test_success_envelope_card_push(async_client):
     r = await async_client.post("/api/v1/c2/situation", json=_CARD)
     assert r.status_code == 200
     body = r.json()
-    assert set(body) == {"code", "message", "data"}
-    assert body["code"] == 0
-    assert body["message"] == "success"
+    assert set(body) == {"code", "msg", "data"}
+    assert body["code"] == 200
+    assert body["msg"] == "操作成功！"
     assert body["data"]["ok"] is True
     assert isinstance(body["data"]["seq"], int)
 
@@ -37,9 +38,9 @@ async def test_validation_error_envelope(async_client):
     r = await async_client.post("/api/v1/c2/situation", json={"situationId": "87"})
     assert r.status_code == 422
     body = r.json()
-    assert set(body) == {"code", "message", "data"}
+    assert set(body) == {"code", "msg", "data"}
     assert body["code"] == 40001
-    assert body["message"].startswith("参数校验失败")
+    assert body["msg"].startswith("参数校验失败")
     assert isinstance(body["data"]["errors"], list) and body["data"]["errors"]
 
 
@@ -52,7 +53,7 @@ async def test_404_envelope(async_client):
     body = r.json()
     assert body["code"] == 40401
     assert body["data"] is None
-    assert "不存在" in body["message"]
+    assert "不存在" in body["msg"]
 
 
 async def test_401_envelope(async_client):
@@ -60,10 +61,10 @@ async def test_401_envelope(async_client):
     r = await async_client.get("/api/v1/c2/state")
     assert r.status_code == 401
     body = r.json()
-    assert set(body) == {"code", "message", "data"}
+    assert set(body) == {"code", "msg", "data"}
     assert body["code"] == 40101
     assert body["data"] is None
-    assert body["message"]
+    assert body["msg"]
 
 
 async def test_401_invalid_token_envelope(async_client):
@@ -77,10 +78,10 @@ async def test_401_invalid_token_envelope(async_client):
     )
     assert r.status_code == 401
     body = r.json()
-    assert set(body) == {"code", "message", "data"}
+    assert set(body) == {"code", "msg", "data"}
     assert body["code"] == 40102
     assert body["data"] is None
-    assert body["message"]
+    assert body["msg"]
 
 
 def test_envelope_code_fallback_on_non_numeric_code():

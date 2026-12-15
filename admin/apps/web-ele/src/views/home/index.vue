@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue';
 
 import GlobalStatusBar from './components/GlobalStatusBar.vue';
+import CoaWindow from './components/CoaWindow.vue';
 import HudSeaMap from './components/HudSeaMap.vue';
 import HudShellPanel from './components/HudShellPanel.vue';
 import IntentWindow from './components/IntentWindow.vue';
@@ -20,13 +21,13 @@ import { type TraceLocate, useInsightFeed } from './composables/useInsightFeed';
  * 实测高度变量 + 全轨道 clamp 弹性化——任何窗口尺寸页面级不出滚动条，溢出
  * 一律退化为面板内自滚；数据面 useInsightFeed 单聚合接口 1s 轮询，渲染渠道
  * 严格划分：目标队列行身份 ← 航迹窗口实时、W2 ← 意图算子、W3 ← 威胁算子、综合态势+告警 ←
- * 态势卡、W1 ← 研判轮 trace 聚合、海图 tracks ← 仿真推送、W7 ← 算子流水；
- * W4/W5/W6 为壳空态。链路追踪（L1 Trace）全屏覆盖层挂根容器（顶栏按钮打开，组件内
+ * 态势卡、W1 ← 研判轮 trace 聚合、海图 tracks ← 仿真推送、W5 ← 方案帧（coa_by_sid）、
+ * W7 ← 算子流水；W4/W6 为壳空态。链路追踪（L1 Trace）全屏覆盖层挂根容器（顶栏按钮打开，组件内
  * 部 5s 轻量轮询 + Esc 关闭，关闭即卸载停止轮询）。
  *
- * 「1+N」混排：目标队列恒驻全队列态势；海图/W2/W3/W7 标题栏锁按钮把当前
- * 全局焦点钉进该窗口（lockedTids），焦点再切不影响被锁窗口——未锁窗口
- * 随 effectiveFocusTid，逐窗有效目标由 resolvedTids 统一解析。
+ * 「1+N」混排：目标队列恒驻全队列态势；海图/W2/W3/W5/W7 标题栏锁按钮把
+ * 当前全局焦点钉进该窗口（lockedTids），焦点再切不影响被锁窗口——未锁
+ * 窗口随 effectiveFocusTid，逐窗有效目标由 resolvedTids 统一解析。
  */
 defineOptions({ name: 'HomePage' });
 
@@ -34,6 +35,7 @@ const {
   status,
   tick,
   card,
+  coa,
   tracks,
   operatorLog,
   targets,
@@ -197,7 +199,7 @@ const waitingData = computed(() => targets.value.length === 0);
         </HudShellPanel>
       </div>
 
-      <!-- 列4：W4 知识图谱 / W5 方案推演（壳） -->
+      <!-- 列4：W4 知识图谱（壳） / W5 方案并行推演 -->
       <div class="col">
         <HudShellPanel
           agent="API-KG"
@@ -206,12 +208,12 @@ const waitingData = computed(() => targets.value.length === 0);
           title="知识图谱穿透检索"
           :empty-text="waitingData ? '等待数据接入' : '业务待接入'"
         />
-        <HudShellPanel
-          agent="方案生成智能体"
-          empty
-          id="W5"
-          title="行动方案并行推演"
-          :empty-text="waitingData ? '等待数据接入' : '业务待接入'"
+        <CoaWindow
+          :frames="coa"
+          :lock-tid="lockedTids.w5"
+          :locked="lockedTids.w5 !== null"
+          :waiting="waitingData"
+          @toggle-lock="toggleLock('w5')"
         />
       </div>
     </div>

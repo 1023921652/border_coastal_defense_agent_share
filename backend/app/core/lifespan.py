@@ -534,13 +534,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             "coa_agent tools import failed; agent will start without it"
         )
 
-    # op_coa 方案生成算子（规则模板，挂主控：供值班员询问与未来阶段四）
-    coa_tools = []
-    try:
-        from app.agent.tool.operators import op_coa
-        coa_tools = [op_coa]
-    except Exception:
-        logger.exception("coa tool import failed; agent will start without it")
 
     subagent_count = len(subagent_tools)
 
@@ -556,7 +549,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     [get_current_time]
                     + frontend_tools
                     + list(subagent_tools)
-                    + coa_tools
                     + list(mcp_tools)
                 )
                 # supervisor 模式不挂 rag/mineru/common（下沉到 inner agent）

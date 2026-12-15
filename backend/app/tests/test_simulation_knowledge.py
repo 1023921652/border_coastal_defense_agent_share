@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import importlib
+import json
 
 import pytest
 import yaml
@@ -29,16 +30,31 @@ async def test_endpoints_no_auth_envelope(async_client):
     r = await async_client.get("/api/v1/c2/scenario")
     assert r.status_code == 200
     body = r.json()
-    assert set(body) == {"code", "message", "data"}
-    assert body["code"] == 0
-    assert body["message"] == "success"
-    assert body["data"] == knowledge.get_scenario()
+    assert set(body) == {"code", "msg", "data"}
+    assert body["code"] == 200
+    assert body["msg"] == "操作成功！"
+    # 模拟件与真实指控数据结构同步：多边形字段为三层 JSON 字符串
+    # （"[[[lon,lat],...]]"），loads 剥集合层后与真相源两层格式一致
+    data = body["data"]
+    truth = knowledge.get_scenario()
+    assert isinstance(data["border"], str)
+    assert json.loads(data["border"]) == [truth["border"]]
+    assert isinstance(data["assets"][0]["assetsCoordinates"], str)
+    assert (
+        json.loads(data["assets"][0]["assetsCoordinates"])
+        == [truth["assets"][0]["assetsCoordinates"]]
+    )
+    assert isinstance(data["zones"][0]["zonesCoordinates"], str)
+    assert (
+        json.loads(data["zones"][0]["zonesCoordinates"])
+        == [truth["zones"][0]["zonesCoordinates"]]
+    )
 
     r = await async_client.get("/api/v1/c2/knowledge")
     assert r.status_code == 200
     body = r.json()
-    assert set(body) == {"code", "message", "data"}
-    assert body["code"] == 0
+    assert set(body) == {"code", "msg", "data"}
+    assert body["code"] == 200
     assert body["data"] == knowledge.get_knowledge()
 
 
@@ -52,9 +68,10 @@ class _FakeResp:
         pass
 
     def json(self) -> dict:
-        # 模拟 /api/v1/c2 信封响应（data 直达业务体，3.4.6/3.5.6 单层）
+        # 模拟真实指控信封响应（信封码 200，见 _unwrap_envelope 校验；
+        # data 直达业务体，3.4.6/3.5.6 单层）
         return {
-            "code": 0,
+            "code": 200,
             "message": "success",
             "data": {"name": "来自指控平台的想定"},
         }
@@ -121,6 +138,124 @@ async def test_c2_aget_failure_falls_back_local(monkeypatch):
 
     assert await c2.aget_scenario() == knowledge.get_scenario()
     assert await c2.aget_knowledge() == knowledge.get_knowledge()
+
+
+async def test_c2_scenario_polygon_str_parsed(monkeypatch):
+    """真实指控三层字符串多边形入口解析：border/assetsCoordinates/
+    zonesCoordinates str → loads 剥集合层成两层 list，与本地真相源同构。"""
+    from app.c2 import client as c2
+
+    def _wrap(poly) -> str:  # 两层 list → 三层 JSON 字符串（真实指控格式）
+        return json.dumps([poly])
+
+    truth = knowledge.get_scenario()
+    data = {
+        **truth,
+        "border": _wrap(truth["border"]),
+        "assets": [
+            {**a, "assetsCoordinates": _wrap(a["assetsCoordinates"])}
+            for a in truth["assets"]
+        ],
+        "zones": [
+            {**z, "zonesCoordinates": _wrap(z["zonesCoordinates"])}
+            for z in truth["zones"]
+        ],
+    }
+
+    class _Resp:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            pass
+
+        def json(self) -> dict:
+            return {"code": 200, "message": "success", "data": data}
+
+    class _Client:
+        async def get(self, url: str) -> "_Resp":
+            return _Resp()
+
+    async def _fake_client() -> _Client:
+        return _Client()
+
+    monkeypatch.setattr(c2, "_scenario_cache", None)
+    monkeypatch.setattr(c2, "get_c2_client", _fake_client)
+
+    assert await c2.aget_scenario() == truth
+
+
+async def test_c2_scenario_polygon_null_normalized(monkeypatch):
+    """真实指控多边形字段 null 归一：显式 null / 字符串 "null" → []；
+    缺键 item 不被补键（保留「指控端未声明该字段」语义）。"""
+    from app.c2 import client as c2
+
+    class _Resp:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            pass
+
+        def json(self) -> dict:
+            return {
+                "code": 200,
+                "message": "success",
+                "data": {
+                    "name": "null 想定",
+                    "border": None,
+                    "assets": [{"name": "x", "assetsCoordinates": None}],
+                    "zones": [
+                        {"name": "y", "zonesCoordinates": "null"},  # 字符串 null 同覆盖
+                        {"name": "z"},  # 缺键不补
+                    ],
+                },
+            }
+
+    class _Client:
+        async def get(self, url: str) -> "_Resp":
+            return _Resp()
+
+    async def _fake_client() -> _Client:
+        return _Client()
+
+    monkeypatch.setattr(c2, "_scenario_cache", None)
+    monkeypatch.setattr(c2, "get_c2_client", _fake_client)
+
+    got = await c2.aget_scenario()
+    assert got["border"] == []
+    assert got["assets"][0]["assetsCoordinates"] == []
+    assert got["zones"][0]["zonesCoordinates"] == []
+    assert "zonesCoordinates" not in got["zones"][1]
+
+
+async def test_c2_scenario_polygon_bad_str_falls_back(monkeypatch):
+    """多边形字段乱串（JSONDecodeError ⊂ ValueError）→ 既有 except 兜底
+    回退本地真相源，永不抛。"""
+    from app.c2 import client as c2
+
+    class _Resp:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            pass
+
+        def json(self) -> dict:
+            return {
+                "code": 200,
+                "message": "success",
+                "data": {"name": "坏想定", "border": "不是合法JSON[[["},
+            }
+
+    class _Client:
+        async def get(self, url: str) -> "_Resp":
+            return _Resp()
+
+    async def _fake_client() -> _Client:
+        return _Client()
+
+    monkeypatch.setattr(c2, "_scenario_cache", None)
+    monkeypatch.setattr(c2, "get_c2_client", _fake_client)
+
+    assert await c2.aget_scenario() == knowledge.get_scenario()
 
 
 # ============ getter 深拷贝隔离 ============

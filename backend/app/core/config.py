@@ -416,7 +416,8 @@ class Settings(BaseSettings):
 
     # ============ 指控平台 C2（Command and Control，C2） 接口客户端（app/agent/tool/_shared/c2.py）============
     # 当前指向本服务的指控平台模拟（app/simulation）；真实指控系统对接时只改 base_url
-    c2_base_url: str = "http://127.0.0.1:8000"
+    # c2_base_url: str = "http://127.0.0.1:8000"
+    c2_base_url: str = "http://192.168.139.39:10010"
     c2_connect_timeout_sec: float = 3.0   # 连不上快速失败（回环 localhost 近乎即时）
     c2_request_timeout_sec: float = 10.0  # read：模拟端点纯内存写，放宽防偶发抖动
 
@@ -469,8 +470,9 @@ class Settings(BaseSettings):
     # 墙钟须 ≥ LLM 单请求超时（token_plan.py timeout=120）：墙钟包两轮 LLM
     # （20k+ prompt / 结构化长 JSON 输出 2~3k tokens）+ 工具 + checkpoint
     coa_agent_timeout_sec: float = 300.0        # 单次方案生成墙钟（双入口均异步体验）
-    # ≈3 个完整轮（每轮 Human 注入战术库+知识库 ~8-10k tokens，30 条会顶到
-    # 40k+ prompt 挤爆时间预算；3 轮足以支撑处置沿革参考）
+    # ≈6 个完整轮（无工具每轮恰 Human+AI 2 条；Human 八段材料含知识图谱/
+    # 想定/航迹全量 ~8-15k tokens，窗口再大会顶爆时间预算；6 轮足以支撑
+    # 处置沿革连贯性参考）
     coa_agent_memory_max_messages: int = 12     # thread 记忆滑窗上限（按完整轮删）
 
     # ============ 文书与报告生成智能体（app/agent/subagent/report_agent/）============

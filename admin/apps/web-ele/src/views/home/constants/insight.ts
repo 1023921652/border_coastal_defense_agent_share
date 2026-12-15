@@ -147,7 +147,18 @@ export const TRACE_AGENT_COLORS: Record<string, string> = {
   operator: '#FF9F43',
   c2: '#A55BEA',
   plan: '#2ECC71',
+  plan_agent: '#2ECC71',
   report: '#FF6B81',
+};
+
+/** 方案帧 source → { label, color }（W5 并行推演来源 tag；三种推演主体色区分） */
+export const COA_SOURCE_LABELS: Record<
+  string,
+  { color: string; label: string }
+> = {
+  generate: { label: '算子推演', color: '#00E5FF' },
+  agent: { label: '智能体推演', color: '#2ECC71' },
+  override: { label: '指挥员修改', color: '#FFD166' },
 };
 
 /** 海防管控区域 kind → 中文标签（backend app/c2/knowledge.py _ZONE_KIND_INFO 镜像） */

@@ -162,12 +162,12 @@ T06 = TargetSchema.model_validate({
     ]),
 })
 
-# 知识库（文档 7.2 结构：units camel + range m + domain air|sea；
+# 知识库（文档 7.2 结构：units camel + range m + domain air|surface；
 # capabilities engages 两值 uav/boat）
 KNOWLEDGE = DefenseKnowledge.model_validate({
     "units": [
         {"uid": "UNIT-CG-01", "name": "海警3102执法艇", "kind": "hard",
-         "domain": "sea", "asset": "指挥中心",
+         "domain": "surface", "asset": "指挥中心",
          "capabilities": ["VHF通告", "航线封堵拦截", "登临检查"],
          "range": 18000.0, "reaction": 40.0, "interceptSpeed": 250.0,
          "magazine": 4, "simultaneous": 2},
@@ -176,7 +176,7 @@ KNOWLEDGE = DefenseKnowledge.model_validate({
          "range": 40000.0, "reaction": 25.0, "interceptSpeed": 900.0,
          "magazine": 6, "simultaneous": 3},
         {"uid": "UNIT-EW-01", "name": "电子干扰分队", "kind": "soft",
-         "domain": "sea", "asset": "指挥中心", "capabilities": ["电子压制"],
+         "domain": "surface", "asset": "指挥中心", "capabilities": ["电子压制"],
          "range": 25000.0, "reaction": 10.0, "interceptSpeed": 0.0,
          "magazine": -1, "simultaneous": 2},
     ],
@@ -304,6 +304,37 @@ class TestSchemaValidation:
         bad["scenario"] = s
         r = _post("assess_intent", bad)
         assert r.status_code == 400 and r.json()["error"]["code"] == "INVALID_VALUE"
+
+    def test_border_empty_accepted(self):
+        """border=[] 放行（「指控端未提供基线」语义）：无基线距离/平行判定
+        自然降级（borderDistMean=None、borderParallel=False），E6 恒全 Θ
+        不误触发穿越证据（T-17 直插要地 closing=True，恰是误触发高危场景）。"""
+        body = _target_body(T17)
+        s = dict(SCENARIO_DICT)
+        s["border"] = []
+        body["scenario"] = s
+        r = _post("assess_intent", body)
+        assert r.status_code == 200
+        out = r.json()
+        assert out["uuid"] == "T-17"
+        fs = out["featuresSummary"]
+        assert fs["borderDistMean"] is None
+        assert fs["borderParallel"] is False
+        assert out["intent"]["evidence"]["E6边境平行"] == [
+            {"mass": 1.0, "propositions": []}
+        ]
+
+    def test_border_single_point_rejected(self):
+        """border 单点仍拒绝——1 点无法构成折线（非空折线 ≥2 点语义保留）。"""
+        bad = _target_body(T17)
+        s = dict(SCENARIO_DICT)
+        s["border"] = [[0.0, -30.0 / KY]]
+        bad["scenario"] = s
+        r = _post("assess_intent", bad)
+        assert r.status_code == 400
+        body = r.json()
+        assert body["error"]["code"] == "INVALID_VALUE"
+        assert "至少 2 个点" in body["error"]["message"]
 
     def test_defaults_rcs_and_scenario(self):
         """rcs 缺省 1.0、scenario.name/enemySide/borderLabel 缺省；响应主键 uuid（name 已删）。"""

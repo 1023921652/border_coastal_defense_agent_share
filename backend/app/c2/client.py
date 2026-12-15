@@ -5,7 +5,8 @@
 调用点不动。
 
 六个接口（系统间接口免鉴权，须部署层网络隔离；响应为统一信封
-``{"code":0,"message":"success","data":...}``，见 app/api/envelope.py）：
+``{"code":200,"message":"success","data":...}``——真实指控信封码 200，
+见 _unwrap_envelope）：
 - POST /api/v1/c2/situation      态势卡推送（maritime 研判链每轮）
 - POST /api/v1/c2/coa-result     处置方案结果推送（coa_agent 成功帧/error 帧）
 - POST /api/v1/c2/report-result  任务简报推送（report_agent 成功帧/error 帧）
@@ -29,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import logging
 import time
 from typing import Optional
@@ -89,16 +91,68 @@ async def close_c2_client() -> None:
     _client = None
 
 
-def _unwrap_envelope(resp: httpx.Response) -> dict:
-    """解 /api/v1/c2 统一信封：校验 code==0 后返回 data 字段（dict 形态）。
+def _parse_polygon_value(v):
+    """真实指控多边形字段兼容归一：JSON 字符串 ``"[[[lon,lat],...]]"`` →
+    剥集合外层成 ``[[lon,lat],...]``；null（显式 null 或字符串 ``"null"``）
+    → ``[]``（与本地真相源必填两层格式对齐，防 null 打挂 operator 必填
+    契约）；已是 list 幂等直传。
 
-    code!=0 / 非信封结构抛 ValueError，由调用方现有 except 兜底
-    （fetch 转 None / scenario、knowledge 回退本地真相源）。
+    剥层条件保守判定（len==1 且首元素是 list）——多元素集合不误剥原样返回。
+    解析失败抛 JSONDecodeError（ValueError 子类），由调用方既有 except
+    兜底回退本地真相源。
+    """
+    if v is None:
+        return []
+    if not isinstance(v, str):
+        return v
+    parsed = json.loads(v)
+    if parsed is None:
+        return []
+    if isinstance(parsed, list) and len(parsed) == 1 and isinstance(parsed[0], list):
+        return parsed[0]
+    return parsed
+
+
+def _normalize_scenario_polygons(data: dict) -> dict:
+    """按字段名定点归一真实指控多边形字段：顶层 ``border``、
+    ``assets[].assetsCoordinates``、``zones[].zonesCoordinates``——
+    三层 JSON 字符串 → 两层 list；显式 null → ``[]``（缺键不补，
+    保留「指控端未声明该字段」语义）。
+
+    其余键不碰；knowledge / target-history 响应含同名键时同口径受益，
+    不含则零影响。原地修改并返回（data 来自 resp.json() 新解析对象）。
+    """
+    if "border" in data and (
+        data["border"] is None or isinstance(data["border"], str)
+    ):
+        data["border"] = _parse_polygon_value(data["border"])
+    for key in ("assets", "zones"):
+        items = data.get(key)
+        if isinstance(items, list):
+            field = f"{key}Coordinates"  # assets→assetsCoordinates / zones→zonesCoordinates
+            for item in items:
+                if (
+                    isinstance(item, dict)
+                    and field in item
+                    and (item[field] is None or isinstance(item[field], str))
+                ):
+                    item[field] = _parse_polygon_value(item[field])
+    return data
+
+
+def _unwrap_envelope(resp: httpx.Response) -> dict:
+    """解 /api/v1/c2 统一信封：校验 code==200 后返回 data 字段（dict 形态）。
+
+    真实指控信封码为 200（模拟件 EnvelopeMiddleware 仍包 code=0，对接时
+    以真实端为准）；code!=200 / 非信封结构抛 ValueError，由调用方现有
+    except 兜底（fetch 转 None / scenario、knowledge 回退本地真相源）。
+    data 内多边形字段同步归一（三层 JSON 字符串 → 两层 list，见
+    _normalize_scenario_polygons）。
     """
     body = resp.json()
-    if body.get("code") != 0 or not isinstance(body.get("data"), dict):
+    if body.get("code") != 200 or not isinstance(body.get("data"), dict):
         raise ValueError(f"信封异常: code={body.get('code')!r}")
-    return body["data"]
+    return _normalize_scenario_polygons(body["data"])
 
 
 async def _post_once(endpoint: str, payload: dict) -> bool:
@@ -138,7 +192,7 @@ async def _post_once(endpoint: str, payload: dict) -> bool:
 
 
 async def _post_once_inner(endpoint: str, payload: dict) -> tuple[bool, dict]:
-    """单次 POST（零重试）：2xx 且信封 code==0 返 (True, ack)；任何失败 WARN
+    """单次 POST（零重试）：2xx 且信封 code==200 返 (True, ack)；任何失败 WARN
     返 (False, ack)，永不抛。ack = {"http_status", "body"(信封 json 或文本片段)}
     供推送 span response 入档（L1 推送结果透视）。"""
     client = await get_c2_client()
@@ -167,10 +221,10 @@ async def _post_once_inner(endpoint: str, payload: dict) -> tuple[bool, dict]:
         )
         return False, {"http_status": resp.status_code,
                        "body": body if body is not None else resp.text[:600]}
-    # 信封业务码校验：防「HTTP 200 但业务失败」被误判成功
-    if body is not None and body.get("code") != 0:
+    # 信封业务码校验：防「HTTP 200 但业务失败」被误判成功（真实指控成功码 200）
+    if body is not None and body.get("code") != 200:
         logger.warning(
-            "[c2] %s 信封 code 非 0: %s", endpoint, resp.text[:300]
+            "[c2] %s 信封 code 非 200: %s", endpoint, resp.text[:300]
         )
         return False, {"http_status": resp.status_code, "body": body}
     return True, {"http_status": resp.status_code, "body": body}
@@ -179,8 +233,8 @@ async def _post_once_inner(endpoint: str, payload: dict) -> tuple[bool, dict]:
 async def push_situation(card: dict) -> bool:
     """态势卡推送（maritime 研判链每轮，V1.0 3.1.5 载荷）。失败 WARN 返
     False——与旧 Redis publish 失败仅 WARN 语义等价，落库主链路不受影响。"""
-    return await _post_once("/api/v1/c2/situation", card)
-
+    # return await _post_once("/api/v1/c2/situation", card)
+    return await _post_once("/defense/agent/situationCard", card)
 
 async def push_coa_result(envelope: dict) -> bool:
     """方案结果帧推送（成功帧/error 帧共用，envelope 含 type 键）。失败 WARN
@@ -241,7 +295,8 @@ async def aget_scenario() -> dict:
         t0 = time.perf_counter()
         try:
             client = await get_c2_client()
-            resp = await client.get("/api/v1/c2/scenario")
+            # resp = await client.get("/api/v1/c2/scenario")
+            resp = await client.get("/defense/agent/scenario")
             resp.raise_for_status()
             _scenario_cache = _unwrap_envelope(resp)
             recorder.record_span(

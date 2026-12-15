@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from datetime import datetime
 
@@ -309,6 +310,8 @@ async def test_push_coa_result_success_frame(async_client):
     assert frame["type"] == "coa_result"
     assert frame["targetPlans"][0]["uuid"] == "T-17"
     assert frame["planText"].startswith("T-17")
+    # 服务端盖帧时刻（北京墙上时间表格格式，W5 方案时间数据源）
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", frame["createTime"])
     assert simulation_state.coa_by_sid["7"] == frame
 
 
@@ -319,6 +322,25 @@ async def test_push_coa_result_error_frame(async_client):
     )
     assert r.status_code == 200
     assert simulation_state.coa_by_sid["8"]["error"] == "生成失败"
+    # error 帧同样盖时间（失败时刻）
+    assert re.fullmatch(
+        r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}",
+        simulation_state.coa_by_sid["8"]["createTime"],
+    )
+
+
+async def test_push_coa_result_client_create_time_wins(async_client):
+    # 调用方自带 createTime（extra=allow）时透传，不被服务端值覆盖
+    r = await async_client.post(
+        "/api/v1/c2/coa-result",
+        json={
+            "situationId": "6",
+            "error": "生成失败",
+            "createTime": "2026-12-07 09:30:00",
+        },
+    )
+    assert r.status_code == 200
+    assert simulation_state.coa_by_sid["6"]["createTime"] == "2026-12-07 09:30:00"
 
 
 async def test_push_endpoints_validation_422(async_client):
@@ -541,9 +563,9 @@ async def test_router_state_shape(auth_client):
     )
     r = await auth_client.get("/api/v1/c2/state")
     assert r.status_code == 200
-    # 信封契约：code=0 + data 内为快照体；report_by_sid 为任务终结闭环后落地的键
+    # 信封契约：code=200 + data 内为快照体；report_by_sid 为任务终结闭环后落地的键
     body = r.json()["data"]
-    assert r.json()["code"] == 0
+    assert r.json()["code"] == 200
     assert set(body) == {
         "running", "tick", "started_at", "tracks", "latest_card",
         "coa_by_sid", "report_by_sid", "events", "next_cursor", "truncated",
@@ -766,7 +788,7 @@ async def test_task_complete_no_auth_required(async_client, monkeypatch):
         "/api/v1/agent/task-complete", params={"taskId": "42"}
     )
     assert r.status_code == 404
-    assert "不存在" in r.json()["message"]
+    assert "不存在" in r.json()["msg"]
 
 
 async def test_task_complete_blank_task_id_422(async_client):
@@ -855,7 +877,7 @@ async def test_coa_override_not_found_404(async_client, monkeypatch):
             "/api/v1/agent/situation/42/coa", json=_override_body()
         )
         assert r.status_code == 404
-        assert "不存在" in r.json()["message"]
+        assert "不存在" in r.json()["msg"]
     finally:
         app.dependency_overrides.pop(get_current_user, None)
 
@@ -877,7 +899,7 @@ async def test_coa_override_no_structured_400(async_client, monkeypatch):
             "/api/v1/agent/situation/42/coa", json=_override_body()
         )
         assert r.status_code == 400
-        assert "尚无处置方案" in r.json()["message"]
+        assert "尚无处置方案" in r.json()["msg"]
     finally:
         app.dependency_overrides.pop(get_current_user, None)
 
@@ -941,7 +963,7 @@ async def test_report_review_no_auth_required(async_client, monkeypatch):
         json={"situationId": "42", "score": 5},
     )
     assert r.status_code == 404
-    assert "不存在" in r.json()["message"]
+    assert "不存在" in r.json()["msg"]
 
 
 async def test_report_review_score_range_422(async_client):
@@ -1003,7 +1025,7 @@ async def test_report_review_unknown_uuid_422(async_client, monkeypatch):
             {"uuid": "T-99", "verdict": "unreasonable", "tactic_note": "x"}]},
     )
     assert r.status_code == 422
-    assert "T-99" in r.json()["message"]
+    assert "T-99" in r.json()["msg"]
 
 
 async def test_report_review_no_plan_400_and_query_error_500(
@@ -1096,7 +1118,7 @@ async def test_coa_record_get_not_found_and_success(async_client, monkeypatch):
     monkeypatch.setattr(situation_api, "get_coa_record", _none)
     r = await async_client.get("/api/v1/agent/situation/42/coa")
     assert r.status_code == 404
-    assert "不存在" in r.json()["message"]
+    assert "不存在" in r.json()["msg"]
 
     async def _record(sid):
         return {

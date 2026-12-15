@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import json
 import logging
 import time
 
@@ -20,6 +21,7 @@ from fastapi import APIRouter, HTTPException, Query
 
 from app.auth.deps import CurrentUser
 from app.c2 import knowledge
+from app.core.time import now_bj_naive
 from app.simulation.schemas import (
     CoaResultPush,
     ReportResultPush,
@@ -92,9 +94,15 @@ async def push_coa_result(payload: CoaResultPush) -> dict:
     """方案结果推送入口（指控平台模拟接口：免鉴权，须部署层网络隔离）。
 
     归一化规则沿用历史 subscriber：``type='coa_result'`` 展平进帧后入
-    state（situationId/planText/error 等由模型透传）。
+    state（situationId/planText/error 等由模型透传）。帧缺 createTime 时
+    服务端盖收帧时刻（北京墙上时间表格格式，对齐 card createTime）——
+    W5 方案推演条目的方案时间数据源；调用方自带（extra=allow）以其为准。
     """
-    frame = {"type": "coa_result", **payload.model_dump()}
+    frame = {
+        "type": "coa_result",
+        "createTime": now_bj_naive().strftime("%Y-%m-%d %H:%M:%S"),
+        **payload.model_dump(),
+    }
     seq = await simulation_state.append_frame(frame)
     return {"ok": True, "seq": seq}
 
@@ -169,6 +177,26 @@ def tracks_fallback(points: list[dict]) -> list[dict]:
     ]
 
 
+def _stringify_polygons(data: dict) -> dict:
+    """模拟件与真实指控数据结构同步：``border`` / ``assets[].assetsCoordinates``
+    / ``zones[].zonesCoordinates`` 两层 list → 三层 JSON 字符串（多边形集合
+    外包一层，如 ``"[[[lon,lat],...]]"``）；非 list 值不碰。
+
+    agent 侧客户端 ``app/c2/client.py::_normalize_scenario_polygons`` 互为
+    镜像解析（三层字符串 → 两层），两侧格式演进须同步改。
+    """
+    if isinstance(data.get("border"), list):
+        data["border"] = json.dumps([data["border"]])
+    for key in ("assets", "zones"):
+        items = data.get(key)
+        if isinstance(items, list):
+            field = f"{key}Coordinates"  # assets→assetsCoordinates / zones→zonesCoordinates
+            for item in items:
+                if isinstance(item, dict) and isinstance(item.get(field), list):
+                    item[field] = json.dumps([item[field]])
+    return data
+
+
 @router.get("/scenario")
 async def get_scenario_endpoint() -> dict:
     """海防想定分发（指控平台系统接口：免鉴权；真相源 app/c2/knowledge.py）。
@@ -176,9 +204,10 @@ async def get_scenario_endpoint() -> dict:
     响应 dict 深拷贝组装：调用方污染不影响真相源；agent 侧消费经
     ``app/c2/client.py`` 回环 GET（失败回退本地直读）。直接返回业务体
     （接口文档 V1.0 3.4.6：信封 data 下即 name/border/assets/zones…，
-    无 version 包装层）。
+    无 version 包装层）。多边形字段序列化为真实指控同格式三层 JSON
+    字符串（见 _stringify_polygons）。
     """
-    return knowledge.get_scenario()
+    return _stringify_polygons(knowledge.get_scenario())
 
 
 @router.get("/knowledge")

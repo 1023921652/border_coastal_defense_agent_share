@@ -3,8 +3,9 @@
 import 约定（断环）：route_to_coa 依赖 service.generate_and_dispatch，
 函数体内**延迟 import** service，模块顶层不 import，环即断。
 
-generate_coa @tool 已随 V1.0 契约退役（LLM 润色链删除——coa-request
-直推算子方案原文，无智能体环节）；算子调用链在 service._generate。
+双路径语义（service 单点路由）：suggestion/constraints 全空 → 纯算子
+链（service._generate）；任一非空 → 方案生成智能体（service._generate_agent，
+失败回退算子链）。本 @tool 只透传，不感知路径。
 """
 from __future__ import annotations
 
@@ -21,7 +22,7 @@ logger = logging.getLogger(__name__)
 async def route_to_coa(
     targets: list[str], suggestion: str = "", constraints: str = ""
 ) -> str:
-    """处置方案生成：凭目标 uuid 列表调方案生成算子，生成处置方案并推送指挥端。
+    """处置方案生成：凭目标 uuid 列表生成多目标协同防御处置方案并推送指挥端。
 
     适用场景：值班员要求生成处置方案——「给 T-17 出方案」「对这几个目标
     生成处置方案」。目标 uuid 见研判卡片目标列表、研判流水条目或对话
@@ -30,9 +31,9 @@ async def route_to_coa(
     Args:
         targets: 目标 uuid 列表（如 ["T-17", "T-21"]，至少一个）。
         suggestion: 值班员口头处置指令（可选，如「派艇前出查证，保持 500 米安全距离」）；
-            以纯文本追加段并入方案文本。值班员未给出具体指令则不传。
-        constraints: 值班员口头处置约束（可选，如「夜间不开探照灯」）；同样以
-            纯文本追加段并入方案文本。值班员未给出约束则不传。
+            给出后由方案生成智能体融合进方案策略。值班员未给出具体指令则不传。
+        constraints: 值班员口头处置约束（可选，如「夜间不开探照灯」）；给出后
+            由方案生成智能体在方案中遵守体现。值班员未给出约束则不传。
 
     返回：处置方案生成结果短摘要（同时指挥端会弹出方案框），或 ⚠️ 失败说明。
     """

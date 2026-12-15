@@ -181,26 +181,29 @@ export function useSimulationFeed() {
     activeCard.value = card;
   }
 
-  function handleCoa(frame: SimulationApi.CoaResult) {
+  function handleCoa(frame: SimulationApi.CoaResult, silent = false) {
     const sid = String(frame.situationId ?? '');
     if (!sid) return;
     coaBySid[sid] = frame;
     generatingSids[sid] = false;
     lastCoaSid.value = sid;
     // 新生成帧（admin 按钮 / 值班员对话入口）都自动弹框；override 刷新帧不弹
-    //（PUT 提交后用户刚主动关框，重弹打扰）；首拍 coa_by_sid 恢复走合并路径不进此函数
-    if (frame.source !== 'override') {
+    //（PUT 提交后用户刚主动关框，重弹打扰）；silent=首拍 events 重放的存量帧
+    //（刷新恢复不是新事件，弹框留给会话期间真正的新到达帧，回看走按钮）
+    if (frame.source !== 'override' && !silent) {
       coaArrivedSid.value = sid;
     }
   }
 
-  function handleReport(frame: SimulationApi.ReportResult) {
+  function handleReport(frame: SimulationApi.ReportResult, silent = false) {
     const tid = String(frame.taskId ?? '');
     if (!tid) return;
     reportByTaskId[tid] = frame;
     generatingReportTasks[tid] = false;
-    // 新生成帧自动弹简报模态框（当前帧源恒 generate；首拍恢复走合并路径不进此函数）
-    reportArrivedTaskId.value = tid;
+    // 新生成帧自动弹简报模态框；silent=首拍重放帧不弹（与 handleCoa 同口径）
+    if (!silent) {
+      reportArrivedTaskId.value = tid;
+    }
   }
 
   function applyResponse(resp: SimulationApi.SimulationStateResp) {
@@ -244,9 +247,10 @@ export function useSimulationFeed() {
         const data = (frame as { data?: SimulationApi.SituationCard }).data;
         if (data) handleCard(data, String(ev.seq));
       } else if (frame.type === 'coa_result') {
-        handleCoa(frame as SimulationApi.CoaResult);
+        // 首拍重放的存量帧静默（刷新浏览器不重复弹框，truncated 重放不受影响）
+        handleCoa(frame as SimulationApi.CoaResult, first);
       } else if (frame.type === 'report_result') {
-        handleReport(frame as SimulationApi.ReportResult);
+        handleReport(frame as SimulationApi.ReportResult, first);
       }
       // 其他帧型向前兼容：忽略
     }

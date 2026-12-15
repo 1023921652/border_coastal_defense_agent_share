@@ -24,6 +24,8 @@ import { TARGET_COLORS } from '../constants/insight';
  * - 队列研判进度条/W1 矩阵前Ⅲ列 ← stageStatesByTid（研判轮 span 三段
  *   状态单一真相源，SupervisorPanel/TargetQueue 双消费同源同步）；
  * - 综合态势/告警 ticker ← card（态势综合算子）；
+ * - W5 行动方案并行推演 ← coa（coa_by_sid 最近 8 帧，算子/智能体/
+ *   指挥员三来源对比）；
  * - 海图 tracks ← 仿真推送原文（与研判窗口正交）。
  *
  * 焦点/锁定（1+N 混排）：全局焦点 focusTid 单值（点选优先、消失自动回退
@@ -45,9 +47,9 @@ const FAIL_THRESHOLD = 3;
 
 /**
  * 可锁定窗口（「1+N」混排的 N）：锁按钮钉住该窗口的展示目标，全局焦点
- * 再切不影响；W1 研判矩阵/壳窗口（W4~W6）无单目标锁定语义不参与。
+ * 再切不影响；W1 研判矩阵/壳窗口（W4/W6）无单目标锁定语义不参与。
  */
-export const LOCKABLE_WINDOWS = ['map', 'w2', 'w3', 'w7'] as const;
+export const LOCKABLE_WINDOWS = ['map', 'w2', 'w3', 'w5', 'w7'] as const;
 export type LockableWindow = (typeof LOCKABLE_WINDOWS)[number];
 
 /** 单段状态：done 完成 | hold 失败 | run 进行中 | idle 未开工（未触发） */
@@ -102,6 +104,7 @@ export function useInsightFeed() {
   // --- 数据面（聚合响应） ---
   const tracks = ref<SimulationApi.TrackPoint[]>([]);
   const card = ref<null | SimulationApi.SituationCard>(null);
+  const coa = ref<SimulationApi.CoaResult[]>([]);
   const running = ref(false);
   const tick = ref(0);
   const operatorLog = ref<InsightApi.OperatorLogItem[]>([]);
@@ -120,6 +123,7 @@ export function useInsightFeed() {
     map: null,
     w2: null,
     w3: null,
+    w5: null,
     w7: null,
   });
 
@@ -154,6 +158,7 @@ export function useInsightFeed() {
       const resp = await fetchInsightOverview(abortController.signal);
       tracks.value = resp.tracks ?? [];
       card.value = resp.card ?? null;
+      coa.value = resp.coa?.items ?? [];
       running.value = Boolean(resp.running);
       tick.value = resp.tick ?? 0;
       operatorLog.value = resp.operator_log?.items ?? [];
@@ -426,6 +431,7 @@ export function useInsightFeed() {
     // 数据面
     tracks,
     card,
+    coa,
     operatorLog,
     pipeline,
     supervisor,

@@ -207,10 +207,18 @@ export namespace InsightApi {
     threatLevelLabel?: null | string;
   }
 
+  /** W5 行动方案并行推演节（coa_by_sid 尾部 8 帧，插入序=时间序） */
+  export interface CoaFeed {
+    /** 方案帧（generate=算子推演 / agent=智能体推演 / override=指挥员修改） */
+    items?: SimulationApi.CoaResult[];
+  }
+
   /** GET /overview 聚合响应（admin 大屏唯一数据入口） */
   export interface InsightOverviewResp {
     /** 最新态势卡（综合态势数据源；null=尚未推送） */
     card: null | SimulationApi.SituationCard;
+    /** W5 行动方案并行推演（最近 8 帧；缺席即空态） */
+    coa?: CoaFeed;
     /** W2 历史意图 / W3 历史威胁（键=目标 uuid；每目标最近 ~20 轮；缺席即空态） */
     target_history?: Record<string, TargetHistoryItem[]>;
     operator_log?: OperatorLog;
@@ -277,14 +285,69 @@ export namespace InsightApi {
 }
 
 /**
+ * 真实指控格式兼容：多边形字段三层 JSON 字符串 "[[[lon,lat],...]]"
+ * → 剥集合层成 [[lon,lat],...]；null → []；已是数组（模拟件旧格式）
+ * 幂等直传；解析失败返 []（海图跳过该层照常渲染，不抛）。
+ *
+ * 与 backend ``app/c2/client.py::_parse_polygon_value`` 互为镜像——
+ * scenario 多边形格式演进两侧须同步改。
+ */
+function parsePolygonCoords(v: unknown): number[][] {
+  if (Array.isArray(v)) return v;
+  if (typeof v !== 'string') return [];
+  try {
+    const parsed = JSON.parse(v);
+    const poly =
+      Array.isArray(parsed) && parsed.length === 1 && Array.isArray(parsed[0])
+        ? parsed[0]
+        : parsed;
+    return Array.isArray(poly) ? poly : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * scenario 多边形字段归一：顶层 border、assets[].assetsCoordinates、
+ * zones[].zonesCoordinates（三层 JSON 字符串 → 两层数组；显式 null → []
+ * ——parsePolygonCoords(null) 天然返 []；类型契约保持两层，
+ * 消费组件 HudSeaMap 零改动）。
+ */
+function normalizeScenarioPolygons(
+  data: InsightApi.C2Scenario,
+): InsightApi.C2Scenario {
+  if (Array.isArray(data.border)) return data;
+  const border = data.border as unknown;
+  if (border === null || typeof border === 'string') {
+    data.border = parsePolygonCoords(border);
+  }
+  for (const asset of data.assets ?? []) {
+    const coords = asset?.assetsCoordinates as unknown;
+    if (coords === null || typeof coords === 'string') {
+      asset.assetsCoordinates = parsePolygonCoords(coords);
+    }
+  }
+  for (const zone of data.zones ?? []) {
+    const coords = zone?.zonesCoordinates as unknown;
+    if (coords === null || typeof coords === 'string') {
+      zone.zonesCoordinates = parsePolygonCoords(coords);
+    }
+  }
+  return data;
+}
+
+/**
  * 拉取海防想定（免鉴权分发端点，响应经信封拦截器解包——data 直达业务体，
  * 无 version 双层嵌套（3.4.6）。想定为静态数据——启动期一次拉取，
- * 失败由调用方降级（海图不画海域照常渲染）。
+ * 失败由调用方降级（海图不画海域照常渲染）。多边形字段就地归一为
+ * 两层数组（见 normalizeScenarioPolygons）。
  */
 export async function fetchC2Scenario(signal?: AbortSignal) {
-  return requestClient.get<InsightApi.C2Scenario>('/v1/c2/scenario', {
-    signal,
-  });
+  const data = await requestClient.get<InsightApi.C2Scenario>(
+    '/v1/c2/scenario',
+    { signal },
+  );
+  return normalizeScenarioPolygons(data);
 }
 
 export namespace InsightApi {

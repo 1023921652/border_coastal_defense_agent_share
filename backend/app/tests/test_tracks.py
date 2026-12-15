@@ -164,7 +164,7 @@ class TestTracksEndpoint:
             r = await c.post("/api/v1/agent/tracks", json={"batchTimestamp": 0, "targets": []})
             assert r.status_code == 200
             body = r.json()
-            assert body["code"] == 0
+            assert body["code"] == 200
             assert body["data"] == {"accepted": 0, "subscribers": 0}
 
     async def test_publish_ok(self, monkeypatch):
@@ -186,7 +186,7 @@ class TestTracksEndpoint:
             r = await c.post("/api/v1/agent/tracks", json=body, headers=headers)
             assert r.status_code == 200, r.text
             data = r.json()
-            assert data["code"] == 0
+            assert data["code"] == 200
             assert data["data"] == {"accepted": 1, "subscribers": 1}
 
         assert len(calls) == 1
@@ -270,3 +270,54 @@ class TestTracksEndpoint:
             r = await c.post("/api/v1/agent/tracks", json=body, headers=headers)
             assert r.status_code == 422
             assert r.json()["code"] == 40001
+
+    async def test_rcs_zero_normalized_to_default(self, monkeypatch):
+        """rcs=0（零散射物理不可能的上游误报值）入口归一默认 1.0，
+        且归一值随 publish 流入 Redis 下游（非仅模型层）。"""
+        from app.main import app
+        calls: list[str] = []
+
+        async def fake_publish(channel: str, payload: str) -> int:
+            calls.append(payload)
+            return 1
+
+        monkeypatch.setattr(
+            "app.api.v1.tracks.str_redis_client.publish", fake_publish
+        )
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as c:
+            # 工厂构造即过校验器（已归一），必须 dict 覆写直发原始 0 值
+            # 才能测到 HTTP 入口归一
+            bad = _pt("T-17").model_dump() | {"rcs": 0}
+            r = await c.post(
+                "/api/v1/agent/tracks", json=_stream([]) | {"targets": [bad]}
+            )
+            assert r.status_code == 200, r.text
+            assert r.json()["data"] == {"accepted": 1, "subscribers": 1}
+        assert json.loads(calls[0])["targets"][0]["rcs"] == 1.0
+
+    async def test_rcs_normal_value_untouched(self, monkeypatch):
+        """正常 rcs 照常透传（防校验器误伤），缺省不传仍默认 1.0。"""
+        from app.main import app
+        calls: list[str] = []
+
+        async def fake_publish(channel: str, payload: str) -> int:
+            calls.append(payload)
+            return 1
+
+        monkeypatch.setattr(
+            "app.api.v1.tracks.str_redis_client.publish", fake_publish
+        )
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as c:
+            normal = _pt("T-17").model_dump() | {"rcs": 2.5}
+            omitted = {
+                k: v for k, v in _pt("T-21").model_dump().items() if k != "rcs"
+            }
+            body = _stream([]) | {"targets": [normal, omitted]}
+            r = await c.post("/api/v1/agent/tracks", json=body)
+            assert r.status_code == 200, r.text
+        published = json.loads(calls[0])["targets"]
+        assert [p["rcs"] for p in published] == [2.5, 1.0]

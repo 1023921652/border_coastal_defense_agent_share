@@ -90,9 +90,10 @@ async def _pipeline_and_supervisor() -> dict[str, Any]:
         return _pipeline_cache[1]
     pipeline = await trace_repository.alatest_round_outputs()
     # interface 名对齐生产打点（coa_round/report_round）——原 coa_agent/
-    # report_agent 名恒空（W1「按需」任务流水缺陷）
+    # report_agent 名恒空（W1「按需」任务流水缺陷）；agent 列表含
+    # plan_agent（方案生成智能体路径的 coa_round span）
     demand_tasks = await trace_repository.arecent_summaries(
-        ["plan", "report"], ["coa_round", "report_round"], 6
+        ["plan", "plan_agent", "report"], ["coa_round", "report_round"], 6
     )
     payload = {
         "pipeline": pipeline,
@@ -124,6 +125,7 @@ async def get_insight_overview(ctx: CurrentUser) -> dict:
         "tick": 0,
         "tracks": [],
         "card": None,
+        "coa": {"items": []},
         "operator_log": {"items": []},
         "window_targets": [],
         "pipeline": None,
@@ -136,6 +138,12 @@ async def get_insight_overview(ctx: CurrentUser) -> dict:
         data["running"] = snap["running"]
         data["tick"] = snap["tick"]
         data["card"] = snap["latest_card"]
+        # W5 行动方案并行推演：coa_by_sid 保插入序（同 sid 重写不挪位），
+        # 尾部切片取最近 8 帧——与 latest_card 同款读 state 模式（真实
+        # 指控对接后此节随之改造，与 latest_card 同命运）
+        data["coa"] = {
+            "items": list((snap.get("coa_by_sid") or {}).values())[-8:]
+        }
     except Exception:  # noqa: BLE001 —— 态势节故障不拖垮其余节
         logger.warning("[insight] 态势快照聚合失败", exc_info=True)
 

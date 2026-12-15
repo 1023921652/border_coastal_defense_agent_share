@@ -7,15 +7,15 @@
 ## 信封定义
 
 ```jsonc
-// 成功（HTTP 2xx）
-{ "code": 0, "message": "success", "data": { ...原业务体 } }
+// 成功（HTTP 2xx；与真实指控信封 {"code":200,"msg":"操作成功！","data":{}} 对齐）
+{ "code": 200, "msg": "操作成功！", "data": { ...原业务体 } }
 
-// 失败（HTTP 4xx/5xx 真实状态码 + 信封体，code 非 0）
-{ "code": 40001, "message": "参数校验失败：body.situation_id Field required", "data": null }
+// 失败（HTTP 4xx/5xx 真实状态码 + 信封体，code 非 200）
+{ "code": 40001, "msg": "参数校验失败：body.situation_id Field required", "data": null }
 ```
 
-- `code`：0=成功；5 位业务码（规则：HTTP 状态 3 位 + 序号 2 位）
-- `message`：中文提示信息
+- `code`：200=成功（真实指控信封成功码，与 HTTP 200 数值巧合相同但属业务码）；失败为 5 位业务码（规则：HTTP 状态 3 位 + 序号 2 位）
+- `msg`：中文提示信息（成功恒「操作成功！」）
 - `data`：业务数据（失败时 `null`；422 校验失败时为 `{"errors": [...]}` 明细）
 
 **失败仍返回真实 4xx/5xx 状态码**——前端 axios 错误拦截器 / catch 降级链路
@@ -25,7 +25,7 @@
 
 | code | HTTP | message | 适用端点 |
 |---|---|---|---|
-| 0 | 2xx | success | 全部成功 |
+| 200 | 2xx | 操作成功！ | 全部成功 |
 | 40001 | 422 | `参数校验失败：{loc 首条摘要}` | 全部（pydantic 校验 + 手动空串校验） |
 | 40002 | 400 | 端点自定义（如「该态势尚无处置方案，不能终结」） | 业务拒绝（无方案 PUT coa 等） |
 | 40101 | 401 | Not authenticated（无 token，oauth2 auto_error） | 鉴权端点（c2 state/script + PUT coa；其余 agent 端点 2026-11 起免鉴权，认证预留） |
@@ -89,7 +89,7 @@ WS `/api/v3/voice/session` **不在信封范围**（WS 无 HTTP 响应体，clos
 
 | 路径 | 错误格式 | 说明 |
 |---|---|---|
-| /api/v1/c2、/api/v1/agent | 本信封 | 失败 4xx/5xx + {code,message,data} |
+| /api/v1/c2、/api/v1/agent | 本信封 | 失败 4xx/5xx + {code,msg,data} |
 | operator :8005 /api/v1/operators/* | `{"error":{code,message,operator}}` | 算子接口规范 V1.0，独立服务不改 |
 | /v1/chat、/v1/rag 等 | OpenAI `{"error":{message,type,code}}` | OpenAI 兼容契约 |
 | /v1/auth 及其余 | FastAPI `{"detail": ...}` | 保持默认 |

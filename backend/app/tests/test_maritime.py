@@ -25,22 +25,20 @@ pytestmark = pytest.mark.no_db_reset
 def _isolate_maritime_round_state(monkeypatch):
     """隔离图实例缓存（模块级单例）：残留会复用旧 saver，
     checkpointer 用例 monkeypatch settings 后也须重建。
-    同时隔离威胁跃变自动推方案：模块级状态归零 + no-op 打桩——
+    同时隔离逐目标威胁自动推方案：模块级状态归零 + no-op 打桩——
     auto-coa 的正向用例在 test_coa_agent.py，此处防 fire-and-forget
     触真 coa service（延迟 import 不在打桩面内）。"""
     from app.agent.subagent.maritime import graph as graph_mod
 
     graph_mod.reset_maritime_graph()
-    graph_mod._last_global_level = None
     graph_mod._last_auto_coa_ts = 0.0
 
-    async def _noop_auto_coa(matrix, synthesis):
+    async def _noop_auto_coa(matrix):
         return None
 
     monkeypatch.setattr(graph_mod, "_maybe_auto_coa", _noop_auto_coa)
     yield
     graph_mod.reset_maritime_graph()
-    graph_mod._last_global_level = None
     graph_mod._last_auto_coa_ts = 0.0
 
 
