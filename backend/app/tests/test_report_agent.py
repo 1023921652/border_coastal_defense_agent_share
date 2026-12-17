@@ -51,45 +51,29 @@ CARD = {
     "degradedTargets": [],
 }
 
-# 任务定稿方案（agent_tasks.plan_json：算子 generate_defense_plan 7.3 原文六键）
+# 任务定稿方案（agent_tasks.plan_json：coa-post 落库三键，tasks 新契约）
 PLAN = {
-    "summary": {"globalThreatLevel": 0.72, "globalLevelLabel": "严重",
-                "nTargets": 2, "nIntercepted": 1, "nMonitored": 1,
-                "nConstrained": 0, "nSkipped": 0,
-                "graphNodes": 5, "graphEdges": 4},
+    "situationId": SID,
+    "headline": "T-17,T-21的处置方案",
     "targetPlans": [
         {
-            "uuid": "T-17", "intentLabel": "攻击突防", "threatIndex": 0.82,
-            "threatLevelLabel": "严重", "tcpa": 120.0,
-            "policyNote": "双艇梯次拦截，保持 500 米距离",
-            "monitorOnly": False, "assigned": True, "skipReason": None,
-            "softKill": {"unitName": "光电干扰系统", "capability": "光电干扰",
-                         "layerName": "软杀伤", "distance": 1800.0,
-                         "launch": 20.0, "pkEffective": 0.6, "feasible": True},
-            "interceptLayers": [
-                {"unitUid": "UNIT-CG-01", "unitName": "海警执法艇",
-                 "capability": "拦截管制", "layer": 2, "layerName": "中程",
-                 "pkEffective": 0.78, "distance": 2600.0,
-                 "launch": 30.0, "intercept": 120.0, "feasible": True},
+            "targetUuids": ["T-17"], "taskType": "intercept",
+            "taskTypeLabel": "拦截",
+            "planText": "T-17 攻击突防，威胁严重，双艇梯次拦截，保持 500 米距离。",
+            "equipments": [
+                {"equipmentType": "舰载侦察无人机", "equipmentTypeCode": "UNIT-UAV",
+                 "domain": "air", "quantity": 2},
+                {"equipmentType": "无人拦截艇", "equipmentTypeCode": "UNIT-USV",
+                 "domain": "surface", "quantity": 1},
             ],
-            "cumulativePk": 0.91,
-            "actions": [{"tOffsetS": 30, "actor": "海警执法艇",
-                         "actorUid": "UNIT-CG-01",
-                         "action": "VHF 双语通告驱离", "uuid": "T-17"}],
         },
         {
-            "uuid": "T-21", "intentLabel": "正常过境", "threatIndex": 0.30,
-            "threatLevelLabel": "低", "tcpa": 600.0, "policyNote": "保持监视",
-            "monitorOnly": True, "assigned": False, "skipReason": None,
-            "softKill": None, "interceptLayers": [], "cumulativePk": 0.0,
-            "actions": [],
+            "targetUuids": ["T-21"], "taskType": "monitor",
+            "taskTypeLabel": "监视",
+            "planText": "T-21 正常过境，保持跟踪监视。",
+            "equipments": [],
         },
     ],
-    "timeline": [{"tOffsetS": 30, "uuid": "T-17", "actor": "海警执法艇",
-                  "action": "VHF 双语通告驱离"}],
-    "resourceUsage": [{"uid": "UNIT-CG-01", "name": "海警执法艇", "kind": "hard",
-                       "asset": "值班警戒锚地", "used": 1, "magazine": -1}],
-    "planText": "T-17 攻击突防，威胁严重，双艇梯次拦截；T-21 正常过境保持监视。",
 }
 
 # 目标历史航迹（c2 target-history 响应 data 形状）
@@ -197,21 +181,17 @@ class TestAinvoke:
 
 
 class TestPlanRender:
-    def test_format_plan_operator_six_keys(self):
+    def test_format_plan_three_key_tasks(self):
         text = format_plan(PLAN)
-        # 全局概览行
-        assert "[全局] 威胁等级 严重" in text and "目标 2 个：拦截 1 / 监视 1" in text
-        # 逐目标块：威胁行 + 策略 + 软杀伤 + 拦截梯次 + 行动时序
-        assert "目标 T-17（攻击突防·威胁 严重 0.8）" in text
-        assert "策略：双艇梯次拦截，保持 500 米距离" in text
-        assert "软杀伤： 光电干扰系统 光电干扰 [软杀伤] 距离1800.0m" in text
-        assert "拦截： 海警执法艇 拦截管制 [中程] 距离2600.0m" in text
-        assert "行动 T+30s｜海警执法艇｜VHF 双语通告驱离" in text
-        # monitorOnly 目标
-        assert "目标 T-21" in text and "处置方式：仅跟踪监视" in text
-        # 时间线 / 资源消耗 / 方案全文三块
-        assert "【时间线】" in text and "【资源消耗】" in text
-        assert "【方案全文】" in text and "双艇梯次拦截" in text
+        # 方案标题 + 逐任务块（taskTypeLabel·装备聚合·任务级 planText 原文）
+        assert "【方案标题】T-17,T-21的处置方案" in text
+        assert "任务 T-17（拦截）" in text
+        assert "装备：舰载侦察无人机×2、无人拦截艇×1" in text
+        assert "双艇梯次拦截，保持 500 米距离" in text
+        # monitor 任务（equipments 空则无装备行）
+        assert "任务 T-21（监视）" in text and "保持跟踪监视" in text
+        t21_block = text.split("任务 T-21（监视）", 1)[1]
+        assert "装备：" not in t21_block
 
     def test_format_plan_empty(self):
         assert format_plan(None) == ""
@@ -356,7 +336,7 @@ class TestGenerateAndDispatch:
         # 智能体入参：航迹材料 md + 算子方案序列化文本 + 关联卡标题
         tracks_md, plan_text, headline = received[0]
         assert "T-17" in tracks_md and "121.63" in tracks_md
-        assert "目标 T-17（攻击突防·威胁 严重 0.8）" in plan_text
+        assert "任务 T-17（拦截）" in plan_text
         assert headline == CARD["headline"]
         # 回填（简报与任务关联）
         assert updates == [(TID, REPORT_MD)]

@@ -7,15 +7,15 @@
 ## 信封定义
 
 ```jsonc
-// 成功（HTTP 2xx；与真实指控信封 {"code":200,"msg":"操作成功！","data":{}} 对齐）
-{ "code": 200, "msg": "操作成功！", "data": { ...原业务体 } }
+// 成功（HTTP 2xx；与真实指控信封 {"code":200,"msg":"success","data":{}} 对齐）
+{ "code": 200, "msg": "success", "data": { ...原业务体 } }
 
 // 失败（HTTP 4xx/5xx 真实状态码 + 信封体，code 非 200）
 { "code": 40001, "msg": "参数校验失败：body.situation_id Field required", "data": null }
 ```
 
 - `code`：200=成功（真实指控信封成功码，与 HTTP 200 数值巧合相同但属业务码）；失败为 5 位业务码（规则：HTTP 状态 3 位 + 序号 2 位）
-- `msg`：中文提示信息（成功恒「操作成功！」）
+- `msg`：提示信息（成功恒 `"success"`；失败为中文提示）
 - `data`：业务数据（失败时 `null`；422 校验失败时为 `{"errors": [...]}` 明细）
 
 **失败仍返回真实 4xx/5xx 状态码**——前端 axios 错误拦截器 / catch 降级链路
@@ -25,10 +25,10 @@
 
 | code | HTTP | message | 适用端点 |
 |---|---|---|---|
-| 200 | 2xx | 操作成功！ | 全部成功 |
+| 200 | 2xx | success | 全部成功 |
 | 40001 | 422 | `参数校验失败：{loc 首条摘要}` | 全部（pydantic 校验 + 手动空串校验） |
-| 40002 | 400 | 端点自定义（如「该态势尚无处置方案，不能终结」） | 业务拒绝（无方案 PUT coa 等） |
-| 40101 | 401 | Not authenticated（无 token，oauth2 auto_error） | 鉴权端点（c2 state/script + PUT coa；其余 agent 端点 2026-11 起免鉴权，认证预留） |
+| 40002 | 400 | 端点自定义（如「该态势尚无处置方案，不能评审」） | 业务拒绝（无方案 report-review 等） |
+| 40101 | 401 | Not authenticated（无 token，oauth2 auto_error） | 鉴权端点（c2 state/script；其余 agent 端点 2026-11 起免鉴权，认证预留） |
 | 40102 | 401 | `token invalid: ...`（签名错误/过期等解码失败，reason=invalid_token） | 同上 |
 | 40103 | 401 | `access token required`（token type 非 access，reason=wrong_token_type） | 同上 |
 | 40104 | 401 | `missing claims: ...`（claims 缺失/畸形，reason=malformed_token） | 同上 |
@@ -36,7 +36,7 @@
 | 40301 | 403 | 无访问权限 | 预留 |
 | 40302 | 403 | `scope '...' required`（require_scope，reason=insufficient_scope） | 挂 scope 校验的端点 |
 | 40303 | 403 | `token tenant does not match path enterprise`（assert_tenant，reason=cross_tenant） | 带 eid 路径校验端点 |
-| 40401 | 404 | 端点自定义（如「态势记录不存在或已过期」「任务 xx 不存在」） | coa PUT / task-complete / report-review / target-history（uuid 不在窗） |
+| 40401 | 404 | 端点自定义（如「态势记录不存在或已过期」「任务 xx 不存在」） | coa-post / task-complete / report-review / coa 回读 / target-history（uuid 不在窗） |
 | 41301 | 413 | 单批航迹目标超上限（>200） | tracks |
 | 42901 | 429 | 请求过于频繁 | 预留（限流挂载时启用） |
 | 50001 | 500 | 服务器内部错误，请稍后重试 | 兜底 + 写库失败端点 |
@@ -56,15 +56,15 @@
 | /api/v1/c2/state | GET | ✅ | 仿真态势快照 + events 增量 |
 | /api/v1/c2/script/start \| /stop | POST | ✅ | 剧本启停 |
 | /api/v1/c2/situation | POST | 免 | 态势卡推送（研判链每轮） |
-| /api/v1/c2/coa-result | POST | 免 | 处置方案结果推送（算子六键原文 \| error 恰一） |
+| /api/v1/c2/coa-result | POST | 免 | 处置方案结果推送（三键 targetPlans；**幂等**：同帧重推跳过入环返现 seq；算子 \| error 恰一） |
 | /api/v1/c2/report-result | POST | 免 | 任务简报推送（md \| error 恰一） |
 | /api/v1/c2/target-history | GET | 免 | 目标历史航迹（窗口 TTL 内存量） |
 | /api/v1/c2/scenario \| /knowledge | GET | 免 | 想定/知识库分发（data 内保留 {version, data} 结构） |
 | /api/v1/agent/tracks | POST | 免 | 增量航迹发布（认证预留） |
-| /api/v1/agent/coa-request | POST | 免 | 方案生成请求（认证预留） |
-| /api/v1/agent/task | POST | 免 | 任务推送（taskId 指控侧携带，upsert 回显） |
+| /api/v1/agent/coa-request | POST | 免 | 方案生成请求（6.2 异构 targets；认证预留；幂等=否） |
+| /api/v1/agent/coa-post | POST | 免 | 方案任务下发（6.4：override + agent_tasks 落库 + 回环推帧；同 taskId 重推幂等覆盖，简报表列保留） |
 | /api/v1/agent/task-complete | GET | 免 | 任务终结通知（认证预留，?taskId=） |
-| /api/v1/agent/situation/{sid}/coa | PUT \| GET | PUT ✅ / GET 免 | 指挥员方案回写 / 方案与评审回读 |
+| /api/v1/agent/situation/{sid}/coa | GET | 免 | 方案与评审回读（structured/override/expert_review 四键直传；PUT 回写已随 V1.0 tasks 契约退役） |
 | /api/v1/agent/situation/report-review | POST | 免 | 专家评审回传（认证预留） |
 
 WS `/api/v3/voice/session` **不在信封范围**（WS 无 HTTP 响应体，close code

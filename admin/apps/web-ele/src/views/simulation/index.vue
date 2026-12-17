@@ -33,10 +33,7 @@ const submitting = ref(false);
 /** 处置方案模态框：生成结果回流（awaiting）自动弹、显示方案/流水回看手动开 */
 const coaDialogOpen = ref(false);
 
-/** 方案编辑「任务生成」提交中（与 submitting 互斥的独立锁） */
-const overrideSubmitting = ref(false);
-
-/** 方案编辑「下发任务」提交中（按钮 loading 双锁之一） */
+/** 方案编辑「任务生成」提交中（按钮 loading） */
 const dispatchSubmitting = ref(false);
 
 /** 下发成功后的短暂展示态（按钮置「已下发」，定时复位；无后端下发接口，
@@ -49,17 +46,14 @@ const reportDialogOpen = ref(false);
 /** 简报评审提交中 */
 const reviewSubmitting = ref(false);
 
-/** 评审对象（实际下发方案）：内存最新方案帧五键；miss（刷新页面）时
+/** 评审对象（实际下发方案）：内存最新方案帧三键；miss（刷新页面）时
  * ReportDialog 内部按 sid GET 兜底回读（override ?? structured） */
 const reportPlan = computed(() => {
   const frame = feed.currentCoa.value;
   if (!frame || frame.error) return null;
   return {
-    planText: frame.planText,
-    resourceUsage: frame.resourceUsage,
-    summary: frame.summary,
+    headline: frame.headline,
     targetPlans: frame.targetPlans,
-    timeline: frame.timeline,
   };
 });
 
@@ -111,33 +105,15 @@ async function onSubmitCoa(payload: SimulationApi.CoaRequestParams) {
   }
 }
 
-/** 方案编辑「任务生成」：回写修改后方案（override 同行覆盖）；成功关框 */
-async function onSubmitCoaOverride(override: SimulationApi.CoaPlanPayload) {
-  if (!feed.currentCoa.value) return;
-  overrideSubmitting.value = true;
-  try {
-    await feed.submitCoaOverride(override);
-    coaDialogOpen.value = false;
-  } catch {
-    // 全局响应拦截器弹错；弹框保持打开可重试
-  } finally {
-    overrideSubmitting.value = false;
-  }
-}
-
-/** 方案编辑「下发任务」（6.4 任务推送）：若有未保存修改先 PUT override
- * 定稿（复用回写链）→ 本地取号 taskId（1~9999 循环）→ POST /agent/task
- * （backend 按 taskId upsert 落库并回显）→ 提示回显 taskId */
-async function onDispatchCoa(
-  plan: SimulationApi.CoaPlanPayload,
-  dirty: boolean,
-) {
-  if (!feed.currentCoa.value) return;
+/** 方案编辑「任务生成」（6.4 coa-post）：编辑定稿方案 → 本地取号 taskId
+ * （1~9999 循环）→ POST /agent/coa-post（backend 落库 + 回环推帧刷新大屏，
+ * 回环帧抑制自弹）→ 提示 taskId */
+async function onDispatchCoa(plan: SimulationApi.CoaPlanPayload) {
   dispatchSubmitting.value = true;
   try {
-    if (dirty) await feed.submitCoaOverride(plan);
-    const taskId = await feed.pushTask();
-    ElMessage.success(`任务已下发（taskId ${taskId ?? '--'}）`);
+    const taskId = await feed.postCoaTask(plan);
+    if (!taskId) return;
+    ElMessage.success(`任务已下发（taskId ${taskId}）`);
     coaDispatched.value = true;
     setTimeout(() => {
       coaDispatched.value = false;
@@ -264,9 +240,7 @@ async function onSubmitReview(params: SimulationApi.ReportReviewParams) {
       :dispatched="coaDispatched"
       :dispatching="dispatchSubmitting"
       :generating="feed.currentCoaGenerating.value"
-      :submitting="overrideSubmitting"
       @dispatch="onDispatchCoa"
-      @submit="onSubmitCoaOverride"
     />
 
     <CoaRequestDialog

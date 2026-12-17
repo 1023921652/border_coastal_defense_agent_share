@@ -12,9 +12,10 @@ import {
 } from 'element-plus';
 
 /**
- * 处置方案生成确认框：处置目标多选（V1.0 契约按 uuid 列表请求，默认全选）；
- * 处置指令/处置约束默认空、仅 placeholder 提示，值班员可填可留空
- * （留空则按态势数据直接生成）；提交后禁用防连点（服务端 in-flight 去重双保险）。
+ * 处置方案生成确认框：处置目标多选（按 uuid 列表请求，默认全选；每个
+ * 目标各成一组独立调算子）；处置指令默认空、仅 placeholder 提示，值班员
+ * 可填可留空（留空则按态势数据直接生成）；提交后禁用防连点（服务端
+ * in-flight 去重双保险）。
  */
 defineOptions({ name: 'CoaRequestDialog' });
 
@@ -30,17 +31,14 @@ const emit = defineEmits<{
 const open = defineModel<boolean>('open', { default: false });
 
 const SUGGESTIONS_MAX = 500;
-const CONSTRAINTS_MAX = 300;
 
 const suggestions = ref('');
-const constraints = ref('');
 const selected = ref<string[]>([]);
 
 watch(open, (v) => {
   if (!v) return;
   // 每次打开重置为空（清掉上一次会话残留），不预填任何系统文案
   suggestions.value = '';
-  constraints.value = '';
   selected.value = props.card?.targets?.map((t) => t.uuid) ?? [];
 });
 
@@ -49,7 +47,6 @@ const submitDisabled = computed(() => selected.value.length === 0);
 function handleSubmit() {
   if (!props.card || submitDisabled.value) return;
   emit('submit', {
-    constraints: constraints.value.trim().slice(0, CONSTRAINTS_MAX),
     suggestions: suggestions.value.trim().slice(0, SUGGESTIONS_MAX),
     targets: [...selected.value],
   });
@@ -90,18 +87,6 @@ function handleSubmit() {
         resize="none"
         show-word-limit
         placeholder="填写人工处置指令（可留空，留空则按态势数据直接生成）"
-      />
-    </div>
-    <div class="field">
-      <div class="label">处置约束（可选）</div>
-      <ElInput
-        v-model="constraints"
-        type="textarea"
-        :rows="4"
-        maxlength="300"
-        resize="none"
-        show-word-limit
-        placeholder="填写处置约束 / 交战规则（可留空）"
       />
     </div>
     <template #footer>

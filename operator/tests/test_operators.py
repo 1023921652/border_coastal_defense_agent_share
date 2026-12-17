@@ -25,7 +25,15 @@ from app.operators.features import (
     zone_label,
 )
 from app.operators.intent import fuse_intent
-from app.operators.plan import generate_plan, solve_entry_time
+from app.operators.plan import (
+    _Engage,
+    _SKIP_FRIENDLY,
+    _aggregate_equipments,
+    _layer_budget,
+    _render_task_text,
+    generate_plan,
+    solve_entry_time,
+)
 from app.operators.synthesis import assess_all, global_level_of, main_attack_of
 from app.operators.threat import (
     AHP_CR,
@@ -37,7 +45,11 @@ from app.operators.threat import (
 from app.schemas import (
     ALL_INTENTS,
     EVIDENCE_KEYS,
+    TASK_TYPES,
+    TASK_TYPE_LABELS,
+    THREAT_THRESHOLDS,
     DefenseKnowledge,
+    PlanTask,
     Scenario,
     TargetSchema,
 )
@@ -674,88 +686,131 @@ class TestPlan:
             kw.get("intent_results"), kw.get("threat_results"),
         )
 
-    def test_summary_counts_add_up(self):
-        out = self._run()
-        s = out.summary
-        assert s.nTargets == len(ALL_TARGETS)
-        assert s.nIntercepted + s.nMonitored + s.nConstrained + s.nSkipped == s.nTargets
+    def _task(self, out, uuid: str) -> PlanTask:
+        return next(t for t in out.tasks if uuid in t.targetUuids)
 
-    def test_friendly_skipped(self):
+    def test_tasks_cover_all_targets(self):
+        """tasks 逐目标一份：uuid 集合与输入全等，taskType 四枚举且 label 恒映射。"""
         out = self._run()
-        t03 = next(p for p in out.targetPlans if p.uuid == "T-03")
-        assert not t03.assigned and t03.skipReason
+        assert len(out.tasks) == len(ALL_TARGETS)
+        assert {t.targetUuids[0] for t in out.tasks} == {t.uuid for t in ALL_TARGETS}
+        for task in out.tasks:
+            assert task.taskType in TASK_TYPES
+            assert task.taskTypeLabel == TASK_TYPE_LABELS[task.taskType]
+            assert task.planText
 
-    def test_soft_kill_intercept_equals_launch(self):
-        """软杀伤瞬时：intercept == launch。"""
+    def test_task_type_labels_literal(self):
+        """taskType/标签映射按接口文档字面（soft kill 带空格）。"""
+        assert TASK_TYPES == ("monitor", "soft kill", "intercept", "none")
+        assert TASK_TYPE_LABELS == {
+            "monitor": "监视", "soft kill": "软杀伤", "intercept": "拦截", "none": "无",
+        }
+
+    def test_friendly_none_task(self):
+        """友方目标 → none：planText 写明原因、equipments 空。"""
         out = self._run()
-        for p in out.targetPlans:
-            if p.softKill is not None:
-                assert p.softKill.intercept == p.softKill.launch
-                assert p.softKill.launch >= 0
+        task = self._task(out, "T-03")
+        assert task.taskType == "none"
+        assert "我方目标" in task.planText
+        assert task.equipments == []
 
-    def test_launch_after_reaction(self):
-        out = self._run()
-        unit_reaction = {u.uid: u.reaction for u in KNOWLEDGE.units}
-        for p in out.targetPlans:
-            for it in [p.softKill, *p.interceptLayers]:
-                if it is not None:
-                    assert it.launch >= unit_reaction[it.unitUid] - 1e-6
-
-    def test_distance_unit_meters(self):
-        """distance 单位 m（V1.0 基线：T-06 layer2 ≈20.4km 处发射 → 20419）。"""
+    def test_hostile_intercept_with_equipments(self):
+        """T-06 远处逼近（存在发射窗口）→ intercept：装备 equipmentTypeCode=uid
+        原样、名称/域与知识库一致、planText 含策略与梯次拦截。"""
         out = self._run([T06])
-        p = next(p for p in out.targetPlans if p.uuid == "T-06")
-        hard = [l for l in p.interceptLayers if l.feasible]
-        assert hard, "T-06 远处逼近应存在可行硬拦截"
-        for it in hard:
-            assert 15000.0 < it.distance < 25000.0  # m 量纲（错成 km 会落在 20 一带）
+        task = out.tasks[0]
+        assert task.taskType == "intercept"
+        assert task.equipments
+        for e in task.equipments:
+            unit = next(u for u in KNOWLEDGE.units if u.uid == e.equipmentTypeCode)
+            assert e.equipmentType == unit.name
+            assert e.domain == unit.domain
+            assert e.quantity >= 1
+        assert "策略：" in task.planText and "梯次拦截" in task.planText
 
-    def test_cumulative_pk_formula(self):
+    def test_hard_fail_degrades_to_soft_kill(self):
+        """T-17 已突入硬杀伤包线（发射窗口丧失）→ 降级 soft kill：
+        软杀伤装备保留，planText 附硬拦截受限说明。"""
+        out = self._run([T17])
+        task = out.tasks[0]
+        assert task.taskType == "soft kill"
+        assert task.equipments
+        assert "说明" in task.planText
+
+    def test_low_threat_monitor_or_none(self):
+        """过路商船（低威胁沿基线平行）不占处置资源：monitor/none 二态。"""
+        out = self._run([T05])
+        task = out.tasks[0]
+        assert task.taskType in ("monitor", "none")
+        assert task.equipments == []
+
+    def test_ammo_ledger_shared(self):
+        """跨目标共享弹药账本：同 uid 装备总量不超 magazine（-1 不限）。"""
         out = self._run()
-        for p in out.targetPlans:
-            pks = []
-            if p.softKill is not None:
-                pks.append(p.softKill.pkEffective)
-            pks.extend(l.pkEffective for l in p.interceptLayers)
-            if pks:
-                expect = 1.0 - math.prod(1.0 - pk for pk in pks)
-                assert math.isclose(p.cumulativePk, round(expect, 4), abs_tol=1e-3)
+        spent: dict[str, int] = {}
+        for task in out.tasks:
+            for e in task.equipments:
+                spent[e.equipmentTypeCode] = spent.get(e.equipmentTypeCode, 0) + e.quantity
+        magazine = {u.uid: u.magazine for u in KNOWLEDGE.units}
+        for uid, n in spent.items():
+            if magazine[uid] != -1:
+                assert n <= magazine[uid]
 
-    def test_layer_budget_caps(self):
-        """层数预算：威胁 <0.55 → ≤1 层（monitor/skip 除外）。"""
-        out = self._run()
-        for p in out.targetPlans:
-            assert len(p.interceptLayers) <= 3
-            if p.threatIndex < 0.55:
-                assert len(p.interceptLayers) <= 1 or p.monitorOnly or not p.assigned
+    def test_layer_budget_values(self):
+        """层数预算纯函数：威胁定上限 + 打击力修正（+1 封顶 3 / 弱火力封顶 1）。"""
+        hi = THREAT_THRESHOLDS[2] + 0.01
+        mid = THREAT_THRESHOLDS[1] + 0.01
+        assert _layer_budget(hi, 0.5) == 3
+        assert _layer_budget(mid, 0.5) == 2
+        assert _layer_budget(THREAT_THRESHOLDS[0], 0.5) == 1
+        assert _layer_budget(mid, 0.9) == 3
+        assert _layer_budget(hi, 0.9) == 3
+        assert _layer_budget(hi, 0.3) == 1
 
-    def test_actions_structure(self):
-        """actions 结构化（tOffsetS/actor/actorUid/uuid），时刻与分配项一致。"""
-        out = self._run()
-        for p in out.targetPlans:
-            for a in p.actions:
-                assert a.uuid == p.uuid
-                assert a.tOffsetS >= 0 and a.actor and a.actorUid
+    def test_aggregate_equipments_counts(self):
+        """同单元多层计多次：软杀伤 + 两层硬拦截同用一单元 → quantity 累计。"""
+        cg = next(u for u in KNOWLEDGE.units if u.uid == "UNIT-CG-01")
+        ew = next(u for u in KNOWLEDGE.units if u.uid == "UNIT-EW-01")
+        soft = _Engage(unit=ew, cap_label="电子压制", pk=0.35,
+                       layer=0, launch=10.0, intercept=10.0)
+        layers = [
+            _Engage(unit=cg, cap_label="航线封堵拦截", pk=0.70,
+                    layer=2, launch=60.0, intercept=120.0),
+            _Engage(unit=cg, cap_label="登临检查", pk=0.90,
+                    layer=3, launch=180.0, intercept=300.0),
+        ]
+        equips = _aggregate_equipments(soft, layers)
+        by_code = {e.equipmentTypeCode: e for e in equips}
+        assert len(equips) == 2
+        assert by_code["UNIT-CG-01"].quantity == 2
+        assert by_code["UNIT-EW-01"].quantity == 1
+        assert by_code["UNIT-CG-01"].equipmentType == cg.name
+        assert by_code["UNIT-CG-01"].domain == "surface"
 
-    def test_monitor_targets_in_timeline(self):
-        """monitorOnly 目标也进 timeline（t=0 持续监视文案）。"""
-        out = self._run([T02, T03])
-        monitor_uuids = {p.uuid for p in out.targetPlans if p.monitorOnly}
-        tl_uuids = {e.uuid for e in out.timeline}
-        assert monitor_uuids <= tl_uuids
-        if monitor_uuids:
-            e = next(e for e in out.timeline if e.uuid in monitor_uuids)
-            assert "持续跟踪监视" in e.action and e.tOffsetS == 0
+    def test_render_task_text_sections(self):
+        """任务级 planText：首行态势摘要 + 策略；intercept 含软杀伤/梯次/累计；
+        monitor 含监视说明；none 写明原因。"""
+        threat = SimpleNamespace(threatIndex=0.72, levelLabel="高")
+        feat = {"primary_asset": {"tcpa_s": 420.0}}
+        soft = _Engage(unit=KNOWLEDGE.units[2], cap_label="电子压制", pk=0.35,
+                       layer=0, launch=10.0, intercept=10.0)
+        layers = [_Engage(unit=KNOWLEDGE.units[0], cap_label="航线封堵拦截", pk=0.70,
+                          layer=2, launch=60.0, intercept=120.0)]
+        text = _render_task_text("T-17", "对抗活动", threat, feat, "软硬梯次",
+                                 "intercept", soft, layers, "")
+        assert text.startswith("T-17（对抗活动｜威胁高 0.72｜TCPA 420s）")
+        assert "策略：软硬梯次" in text
+        assert "软杀伤：电子干扰分队 电子压制 @T+10s（Pk 0.35）" in text
+        assert "梯次拦截：第2层·中程" in text
+        assert "累计抗击成功率" in text
 
-    def test_ammo_ledger(self):
-        """弹药逐次扣减：used 计数与剩余量守恒。"""
-        out = self._run()
-        initial = {u.uid: u.magazine for u in KNOWLEDGE.units}
-        for ru in out.resourceUsage:
-            if initial[ru.uid] == -1:
-                assert ru.magazine == -1
-            else:
-                assert ru.magazine == initial[ru.uid] - ru.used
+        monitor_text = _render_task_text("T-05", "正常通行", threat, feat, "仅监视",
+                                         "monitor", None, [], "")
+        assert "仅保持跟踪监视" in monitor_text
+
+        none_text = _render_task_text("T-03", "我方", threat, feat, "备注",
+                                      "none", None, [], _SKIP_FRIENDLY)
+        assert "无（我方目标，不列入处置）" in none_text
 
     def test_snake_degrades_pk(self):
         """蛇形机动命中 featureRules → 航线封堵拦截 pk 衰减（0.70×0.7=0.49）；
@@ -773,33 +828,25 @@ class TestPlan:
             0.70 * 0.7 * 0.8, abs_tol=1e-6,
         )
 
-    def test_uav_only_engages_uav_capabilities(self):
-        """uav 目标不会被 boat-only 能力处置（engages 两值收窄）。"""
-        out = self._run([T02])
-        p = next(p for p in out.targetPlans if p.uuid == "T-02")
-        boat_only = {n for n, c in KNOWLEDGE.capabilities.items() if c.engages == ["boat"]}
-        for it in [p.softKill, *p.interceptLayers]:
-            if it is not None:
-                assert it.capability not in boat_only
-
-    def test_graph_counts(self):
-        out = self._run()
-        s = out.summary
-        expect_nodes = (
-            len(KNOWLEDGE.units) + len(KNOWLEDGE.capabilities)
-            + len(SCENE.assets) + len(ALL_TARGETS)
-        )
-        expect_edges = (
-            sum(len(u.capabilities) for u in KNOWLEDGE.units)
-            + len(KNOWLEDGE.units)
-            + sum(len(c.engages) for c in KNOWLEDGE.capabilities.values())
-        )
-        assert s.graphNodes == expect_nodes and s.graphEdges == expect_edges
-
-    def test_plan_text_sections(self):
-        out = self._run()
-        for sec in ("一、态势综述", "二、逐目标处置策略", "三、统一步调时间轴", "四、资源占用审计"):
-            assert sec in out.planText
+    def test_http_tasks_contract(self):
+        """HTTP 端点：输出 {"tasks":[...]} 新契约，camelCase 键齐备。"""
+        body = {
+            "targets": [t.model_dump() for t in ALL_TARGETS],
+            "scenario": SCENARIO_DICT,
+            "knowledge": KNOWLEDGE.model_dump(),
+        }
+        r = _post("generate_defense_plan", body)
+        assert r.status_code == 200
+        tasks = r.json()["tasks"]
+        assert len(tasks) == len(ALL_TARGETS)
+        for t in tasks:
+            assert set(t) == {"targetUuids", "taskType", "taskTypeLabel",
+                              "planText", "equipments"}
+            assert t["taskType"] in TASK_TYPES
+            assert t["taskTypeLabel"] == TASK_TYPE_LABELS[t["taskType"]]
+            for e in t["equipments"]:
+                assert set(e) == {"equipmentType", "equipmentTypeCode",
+                                  "domain", "quantity"}
 
     def test_knowledge_dir_load(self, tmp_path):
         import json
@@ -825,23 +872,28 @@ class TestPlan:
         }
         r = _post("generate_defense_plan", body)
         assert r.status_code == 200
-        assert r.json()["summary"]["nTargets"] == 1
+        tasks = r.json()["tasks"]
+        assert len(tasks) == 1
+        assert tasks[0]["targetUuids"] == ["T-17"]
 
     def test_builtin_knowledge_fallback(self):
-        """knowledge/knowledgeDir 均缺 → 加载内置 operator/data/knowledge/（V1.0 三级兜底）。"""
+        """knowledge/knowledgeDir 均缺 → 加载内置 operator/data/knowledge/
+        （镜像 backend 真相源：类编码 UNIT-UAV/UNIT-USV 两条）。"""
         body = {
             "targets": [T17.model_dump()],
             "scenario": SCENARIO_DICT,
         }
         r = _post("generate_defense_plan", body)
         assert r.status_code == 200
-        s = r.json()["summary"]
-        assert s["nTargets"] == 1
-        assert s["nIntercepted"] + s["nMonitored"] + s["nConstrained"] + s["nSkipped"] == 1
-        assert r.json()["planText"]
+        tasks = r.json()["tasks"]
+        assert len(tasks) == 1
+        assert tasks[0]["taskType"] in TASK_TYPES
+        assert tasks[0]["planText"]
+        codes = {e["equipmentTypeCode"] for e in tasks[0]["equipments"]}
+        assert codes <= {"UNIT-UAV", "UNIT-USV"}
 
     def test_knowledge_direct_overrides_builtin(self):
-        """直传 knowledge 优先于内置库（数值取直传装备）。"""
+        """直传 knowledge 优先于内置库（装备 uid 取直传知识库）。"""
         body = {
             "targets": [T17.model_dump()],
             "scenario": SCENARIO_DICT,
@@ -849,7 +901,10 @@ class TestPlan:
         }
         r = _post("generate_defense_plan", body)
         assert r.status_code == 200
-        used_uids = {ru["uid"] for ru in r.json()["resourceUsage"]}
+        used_uids = {
+            e["equipmentTypeCode"]
+            for t in r.json()["tasks"] for e in t["equipments"]
+        }
         assert used_uids <= {u.uid for u in KNOWLEDGE.units}
 
 
@@ -893,9 +948,7 @@ class TestChaining:
         _, intents, threats = assess_all(ALL_TARGETS, SCENE, None, None)
         a = generate_plan(ALL_TARGETS, SCENE, KNOWLEDGE, None, None)
         b = generate_plan(ALL_TARGETS, SCENE, KNOWLEDGE, intents, threats)
-        assert a.summary.model_dump() == b.summary.model_dump()
-        for pa, pb in zip(a.targetPlans, b.targetPlans):
-            assert pa.model_dump() == pb.model_dump()
+        assert [t.model_dump() for t in a.tasks] == [t.model_dump() for t in b.tasks]
 
 
 # ==============================================================================

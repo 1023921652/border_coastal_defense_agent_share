@@ -3,12 +3,11 @@ import { computed, onUnmounted, reactive, ref, watch } from 'vue';
 import {
   completeTaskApi,
   fetchSimulationState,
-  pushTaskApi,
+  postCoaTaskApi,
   requestCoaApi,
   startScriptApi,
   stopScriptApi,
   submitReportReviewApi,
-  updateCoaApi,
   type SimulationApi,
 } from '#/api';
 
@@ -52,13 +51,6 @@ function nextTaskId(): string {
   return String(seq);
 }
 
-/** 北京时间 `YYYY-MM-DD HH:MM:SS`（契约 createTime 格式） */
-function nowBeijing(): string {
-  const d = new Date();
-  const p = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
-}
-
 export function useSimulationFeed() {
   // --- 轮询链路 ---
   const status = ref<FeedStatus>('idle');
@@ -94,9 +86,11 @@ export function useSimulationFeed() {
   const lastCoaSid = ref<null | string>(null);
   /** 刚回流待弹框的 sid（消费后置回 null，防同帧重复触发） */
   const coaArrivedSid = ref<null | string>(null);
+  /** coa-post 回环帧抑制键集合（sid|headline）：下发方刚确认过，回环帧不弹框 */
+  const suppressedCoaKeys = new Set<string>();
 
   // --- 任务链闭环（下发任务 → 任务终结 → 简报帧；均按 taskId 索引） ---
-  /** 最近下发任务的 taskId（本地取号、POST /agent/task 回显；任务终结按键） */
+  /** 最近下发任务的 taskId（本地取号、POST /agent/coa-post 落库；任务终结按键） */
   const lastTaskId = ref<null | string>(null);
   /** taskId → 最新任务简报帧 */
   const reportByTaskId = reactive<Record<string, SimulationApi.ReportResult>>(
@@ -187,10 +181,16 @@ export function useSimulationFeed() {
     coaBySid[sid] = frame;
     generatingSids[sid] = false;
     lastCoaSid.value = sid;
-    // 新生成帧（admin 按钮 / 值班员对话入口）都自动弹框；override 刷新帧不弹
-    //（PUT 提交后用户刚主动关框，重弹打扰）；silent=首拍 events 重放的存量帧
-    //（刷新恢复不是新事件，弹框留给会话期间真正的新到达帧，回看走按钮）
-    if (frame.source !== 'override' && !silent) {
+    // coa-post 下发成功后记录的抑制键（sid|headline）：同 key 回环帧跳过弹窗
+    //（用户刚在编辑框主动确认，重弹打扰）但数据照收；一次性消费。
+    // silent=首拍 events 重放的存量帧（刷新恢复不是新事件，弹框留给会话期间
+    // 真正的新到达帧，回看走按钮）
+    const key = `${sid}|${frame.headline ?? ''}`;
+    if (suppressedCoaKeys.has(key)) {
+      suppressedCoaKeys.delete(key);
+      return;
+    }
+    if (!silent) {
       coaArrivedSid.value = sid;
     }
   }
@@ -353,44 +353,28 @@ export function useSimulationFeed() {
     }
   }
 
-  /** 指挥员修改后方案回写（PUT 同行覆盖 override 列；帧回流刷新 coaBySid） */
-  async function submitCoaOverride(
-    override: SimulationApi.CoaPlanPayload,
-  ): Promise<SimulationApi.CoaPlanPayload> {
-    const sid = lastCoaSid.value;
-    if (!sid) return override;
-    // 不立即本地应用 override——backend 推帧后下一拍轮询回流覆盖（真相源是 MySQL）
-    await updateCoaApi(sid, override);
-    void poll();
-    return override;
-  }
-
   /**
-   * 指控下发任务（6.4 任务推送）：定稿方案（override 优先）→ 本地取号
-   * taskId（1~9999 循环）→ POST /agent/task（backend 按 taskId upsert 落库
-   * 并回显）→ 记录回显 taskId 供任务终结（task-complete?taskId=）。
+   * 指控下发任务（6.4 coa-post）：编辑定稿方案 → 本地取号 taskId（1~9999
+   * 循环）→ POST /agent/coa-post（backend override + agent_tasks 落库并回环
+   * 推三键帧刷新大屏）→ 记录抑制键防回环帧自弹 + taskId 供任务终结
+   * （task-complete?taskId=）。
    */
-  async function pushTask(): Promise<null | string> {
-    const sid = lastCoaSid.value;
-    const frame = sid ? coaBySid[sid] : null;
-    const plan: SimulationApi.CoaPlanPayload = frame
-      ? {
-          planText: frame.planText,
-          resourceUsage: frame.resourceUsage,
-          summary: frame.summary,
-          targetPlans: frame.targetPlans,
-          timeline: frame.timeline,
-        }
-      : {};
+  async function postCoaTask(
+    plan: SimulationApi.CoaPlanPayload,
+  ): Promise<null | string> {
+    const sid = plan.situationId ?? lastCoaSid.value;
+    if (!sid) return null;
     const taskId = nextTaskId();
-    const resp = await pushTaskApi({
-      createTime: nowBeijing(),
-      plan,
-      situationId: sid ?? '',
+    await postCoaTaskApi({
+      headline: plan.headline ?? '',
+      situationId: sid,
+      targetPlans: plan.targetPlans ?? [],
       taskId,
     });
-    lastTaskId.value = resp.taskId || taskId;
-    return lastTaskId.value;
+    lastTaskId.value = taskId;
+    suppressedCoaKeys.add(`${sid}|${plan.headline ?? ''}`);
+    void poll();
+    return taskId;
   }
 
   /** 任务终结（GET task-complete?taskId=；简报帧回流时清除生成态并自动弹框） */
@@ -443,10 +427,9 @@ export function useSimulationFeed() {
     lastTaskId,
     locked,
     lockToggle,
-    pushTask,
+    postCoaTask,
     showCardFromTimeline,
     submitCoa,
-    submitCoaOverride,
     timeline,
     // 任务链闭环
     completeTask,

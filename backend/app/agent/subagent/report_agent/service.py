@@ -146,14 +146,17 @@ async def _generate(task_id: str) -> str | None:
     except Exception:  # noqa: BLE001
         logger.warning("[report] 关联态势卡查询失败 taskId=%s（降级空标题）", task_id)
 
-    # 3. 各目标历史航迹（拉取失败 None 降级「数据不可得」，不阻断简报）
+    # 3. 各目标历史航迹（tasks 契约 targetUuids 展平；拉取失败 None 降级
+    #    「数据不可得」，不阻断简报）
     histories: dict[str, Optional[dict]] = {}
     for tp in plan.get("targetPlans") or []:
-        uuid = tp.get("uuid") if isinstance(tp, dict) else None
-        if uuid and uuid not in histories:
-            histories[uuid] = await c2.aget_target_history(
-                uuid, last_minutes=_TRACK_LOOKBACK_MIN
-            )
+        if not isinstance(tp, dict):
+            continue
+        for uuid in tp.get("targetUuids") or []:
+            if uuid and uuid not in histories:
+                histories[uuid] = await c2.aget_target_history(
+                    uuid, last_minutes=_TRACK_LOOKBACK_MIN
+                )
     if not histories:
         logger.info("[report] 方案无目标条目 taskId=%s（简报按无航迹材料生成）", task_id)
 

@@ -82,9 +82,9 @@ async function ensurePlan() {
 
 interface TargetReviewForm {
   equipment_note: string;
-  intentLabel: string;
-  skipReason: string;
   tactic_note: string;
+  /** 任务类型标签（tasks 新契约；展示口径替代旧 intentLabel） */
+  taskTypeLabel: string;
   uuid: string;
   verdict: 'reasonable' | 'unreasonable';
 }
@@ -96,14 +96,16 @@ const targetReviews = reactive<TargetReviewForm[]>([]);
 function initReviews(plan: null | SimulationApi.CoaPlanPayload) {
   targetReviews.splice(0);
   for (const tp of plan?.targetPlans ?? []) {
-    targetReviews.push({
-      equipment_note: '',
-      intentLabel: tp.intentLabel ?? '',
-      skipReason: tp.skipReason ?? '',
-      tactic_note: '',
-      uuid: tp.uuid,
-      verdict: 'reasonable',
-    });
+    // 组任务展平逐目标评审（后端校验 uuid ⊆ 实际方案展平集合）
+    for (const uuid of tp.targetUuids ?? []) {
+      targetReviews.push({
+        equipment_note: '',
+        tactic_note: '',
+        taskTypeLabel: tp.taskTypeLabel ?? '',
+        uuid,
+        verdict: 'reasonable',
+      });
+    }
   }
 }
 
@@ -215,10 +217,10 @@ const renderedHtml = computed(() => {
                   <span class="mono tr-tid">{{ tr.uuid }}</span>
                   <span
                     class="tr-tactics"
-                    :class="{ dim: !tr.intentLabel }"
-                    :title="tr.intentLabel || tr.skipReason"
+                    :class="{ dim: !tr.taskTypeLabel }"
+                    :title="tr.taskTypeLabel"
                   >
-                    {{ tr.intentLabel || '不列入处置' }}
+                    {{ tr.taskTypeLabel || '处置任务' }}
                   </span>
                   <ElRadioGroup v-model="tr.verdict" size="small" class="tr-verdict">
                     <ElRadioButton value="reasonable">合理</ElRadioButton>

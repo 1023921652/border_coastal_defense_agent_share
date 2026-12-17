@@ -3,8 +3,9 @@
 流程：意图策略匹配（intentPolicies 直接驱动）→ 能力筛选（特征衰减）→
 包线时序可行性（速度矢量外推进 range 环时刻解 t_in，发射=max(反应,
 t_in−飞行)，软杀伤瞬时）→ 分层预算（软杀伤先导 layer0 → 远程1 → 中程2 →
-末端3；威胁定层数上限、打击力修正）→ 弹药/交战通道逐次审计 → 全场统一
-时间轴（含监视目标）+ 中文方案报告。
+末端3；威胁定层数上限、打击力修正）→ 弹药/交战通道逐次审计 → 逐目标
+任务项（V2.0 tasks 契约：taskType 四态映射 + planText + equipments 聚合；
+跨目标共享 _Ledger 弹药账本——backend 目标组单次调用即组内共享额度）。
 
 知识库三级加载（接口规范 V1.0）：knowledge 请求直传 > knowledgeDir 目录
 （units.json + tactics.json）> 内置知识库 ``operator/data/knowledge/``
@@ -15,25 +16,23 @@ from __future__ import annotations
 import json
 import math
 import os
+from dataclasses import dataclass
 
 from app.errors import OperatorHttpError
 from app.operators.features import Scene, build_scene, dist, velocity_vector
-from app.operators.synthesis import assess_all, global_level_of
+from app.operators.synthesis import assess_all
 from app.schemas import (
     CapabilitySpec,
     DefenseKnowledge,
     DefenseUnit,
-    InterceptionItem,
+    EquipmentItem,
     IntentResult,
-    PlanAction,
     PlanGenerationInput,
     PlanGenerationOutput,
-    PlanSummary,
-    ResourceUsageItem,
-    TargetPlanItem,
+    PlanTask,
     TargetSchema,
-    TimelineEvent,
     ThreatResult,
+    TASK_TYPE_LABELS,
     THREAT_THRESHOLDS,
 )
 
@@ -43,8 +42,6 @@ LAYER_NAMES = {0: "软杀伤先导", 1: "第1层·远程", 2: "第2层·中程",
 # 软杀伤纳入门槛：威胁 ≥ moderate 下界
 _SOFT_MIN_INDEX = THREAT_THRESHOLDS[0]
 
-_MONITOR_ACTOR = "预警雷达/观通体系"
-_MONITOR_ACTION = "对{uuid}持续跟踪监视，不暴露火力单元"
 _SKIP_FRIENDLY = "我方目标，不列入处置"
 
 # 时序容差（s）：浮点解的发射窗口判定余量
@@ -240,6 +237,22 @@ class _Ledger:
         self.usage[uid] = self.usage.get(uid, 0) + 1
 
 
+@dataclass
+class _Engage:
+    """内部分配结果（软杀伤单项 / 拦截层单项；不进输出契约）。"""
+
+    unit: DefenseUnit
+    cap_label: str
+    pk: float
+    layer: int
+    launch: float
+    intercept: float
+
+    @property
+    def layer_name(self) -> str:
+        return LAYER_NAMES.get(self.layer, f"第{self.layer}层")
+
+
 def _unit_pos(unit: DefenseUnit, scene: Scene) -> tuple[float, float]:
     a = next((x for x in scene.assets if x.name == unit.asset), None)
     if a is not None:
@@ -271,11 +284,11 @@ def _allocate(
     scene: Scene,
     ledger: _Ledger,
     soft: bool,
-) -> tuple[InterceptionItem | None, list[InterceptionItem], list[PlanAction], str]:
+) -> tuple[_Engage | None, list[_Engage], str]:
     """单目标软/硬分配。
 
-    返回 (soft_kill, intercept_layers, actions, fail_reason)；
-    fail_reason 非空表示想硬拦截但完全不可行（首原因）。"""
+    返回 (soft_engage, hard_engages, fail_reason)；fail_reason 非空表示
+    想硬拦截但完全不可行（首原因）。soft=True 时只解软杀伤单项。"""
     ctx = _target_context(target, feat)
     tval = target.type.value
 
@@ -292,30 +305,23 @@ def _allocate(
                 candidates.append((unit, cap_name, cap, pk))
 
     if not candidates:
-        return None, [], [], "知识库无适配该类型目标的处置能力"
+        return None, [], "知识库无适配该类型目标的处置能力"
 
-    def _build_item(
+    def _build_engage(
         unit: DefenseUnit, cap_name: str, cap: CapabilitySpec, pk: float
-    ) -> InterceptionItem | None:
+    ) -> _Engage | None:
         ux, uy = _unit_pos(unit, scene)
         sched = schedule_engagement(unit, ux, uy, feat)
         if sched is None:
             return None
-        t_in, launch, intercept, d_km = sched
-        return InterceptionItem(
-            unitUid=unit.uid,
-            unitName=unit.name,
-            unitKind=unit.kind,
-            unitAsset=unit.asset,
-            capability=cap_name,
+        _, launch, intercept, _ = sched
+        return _Engage(
+            unit=unit,
+            cap_label=cap.label,
+            pk=round(pk, 4),
             layer=cap.layer,
-            layerName=LAYER_NAMES.get(cap.layer, f"第{cap.layer}层"),
-            pkEffective=round(pk, 4),
-            distance=round(d_km * 1000.0, 1),
             launch=round(max(launch, unit.reaction_s), 2),
             intercept=round(intercept, 2),
-            feasible=True,
-            reason="",
         )
 
     # ---- 软杀伤：全局 pk 最高且可行（不占弹药：软杀伤经 channel 但 magazine 语义为器材批次，仍扣减） ----
@@ -327,11 +333,11 @@ def _allocate(
         ]
         pool.sort(key=lambda x: -x[3])
         for u, n, c, pk in pool:
-            item = _build_item(u, n, c, pk)
-            if item is not None:
+            engage = _build_engage(u, n, c, pk)
+            if engage is not None:
                 ledger.spend(u.uid)
-                return item, [], [], ""
-        return None, [], [], "软杀伤单元时序/资源不可行"
+                return engage, [], ""
+        return None, [], "软杀伤单元时序/资源不可行"
 
     # ---- 硬杀伤：分层择优（层 1→2→3，同层 pk 最高，跨层分散单元） ----
     # 打击力 = 每层最优可行 pk 之和（预算修正依据）
@@ -347,9 +353,9 @@ def _allocate(
         ]
         pool.sort(key=lambda c: (c[0].uid in used_units, -c[3]))
         for cand in pool:
-            item = _build_item(*cand)
-            if item is not None:
-                return cand, item
+            engage = _build_engage(*cand)
+            if engage is not None:
+                return cand, engage
         return None, None
 
     fire_power = 0.0
@@ -359,43 +365,86 @@ def _allocate(
             fire_power += cand[3]
     n_max = _layer_budget(threat.threatIndex, fire_power)
 
-    layers: list[InterceptionItem] = []
-    actions: list[PlanAction] = []
+    engages: list[_Engage] = []
     used_units: set[str] = set()
     first_fail = ""
     for layer in (1, 2, 3):
-        if len(layers) >= n_max:
+        if len(engages) >= n_max:
             break
-        cand, item = _layer_best(layer, used_units)
-        if item is None:
+        cand, engage = _layer_best(layer, used_units)
+        if engage is None:
             if not first_fail and by_layer.get(layer):
                 first_fail = f"第{layer}层无可行分配（时序/弹药/通道受限）"
             continue
         used_units.add(cand[0].uid)
         ledger.spend(cand[0].uid)
-        layers.append(item)
-        actions.append(
-            PlanAction(
-                tOffsetS=int(item.launch),
-                actor=item.unitName,
-                actorUid=item.unitUid,
-                action=(
-                    f"{item.layerName}·{_cap_label(knowledge, item.capability)}发射"
-                    f"（T+{item.intercept:.0f}s 预计拦截，"
-                    f"有效杀伤概率{item.pkEffective * 100:.0f}%）"
-                ),
-                uuid=target.uuid,
-            )
-        )
-    return None, layers, actions, first_fail
-
-
-def _cap_label(knowledge: DefenseKnowledge, cap_name: str) -> str:
-    cap = knowledge.capabilities.get(cap_name)
-    return cap.label if cap is not None else cap_name
+        engages.append(engage)
+    return None, engages, first_fail
 
 
 # ---- 方案生成核心 ----
+
+
+def _aggregate_equipments(soft: _Engage | None, layers: list[_Engage]) -> list[EquipmentItem]:
+    """任务装备清单：软杀伤 + 各拦截层单元计数聚合（同单元多层计多次）。
+
+    equipmentTypeCode=知识库 uid 原样（真相源已改类编码形态，无实例序号）。"""
+    counts: dict[str, int] = {}
+    units: dict[str, DefenseUnit] = {}
+    for e in ([soft] if soft is not None else []) + layers:
+        counts[e.unit.uid] = counts.get(e.unit.uid, 0) + 1
+        units[e.unit.uid] = e.unit
+    return [
+        EquipmentItem(
+            equipmentType=units[uid].name,
+            equipmentTypeCode=uid,
+            domain=units[uid].domain,
+            quantity=n,
+        )
+        for uid, n in counts.items()
+    ]
+
+
+def _render_task_text(
+    uuid: str,
+    intent_label: str,
+    threat: ThreatResult,
+    feat: dict,
+    note: str,
+    task_type: str,
+    soft: _Engage | None,
+    layers: list[_Engage],
+    reason: str,
+) -> str:
+    """任务级处置文本（V2.0 契约 tasks[].planText）。"""
+    tcpa = feat["primary_asset"]["tcpa_s"]
+    lines = [
+        f"{uuid}（{intent_label}｜威胁{threat.levelLabel} {threat.threatIndex:.2f}｜TCPA {tcpa:.0f}s）",
+        f"策略：{note}",
+    ]
+    if task_type == "monitor":
+        lines.append("处置：仅保持跟踪监视，暂不分配处置资源")
+    elif task_type == "none":
+        lines.append(f"处置：无（{reason or '无需处置'}）")
+    else:
+        if soft is not None:
+            lines.append(
+                f"软杀伤：{soft.unit.name} {soft.cap_label}"
+                f" @T+{soft.launch:.0f}s（Pk {soft.pk:.2f}）"
+            )
+        cum = 1.0
+        for e in ([soft] if soft is not None else []) + layers:
+            cum *= 1.0 - e.pk
+        for e in layers:
+            lines.append(
+                f"梯次拦截：{e.layer_name} {e.unit.name} {e.cap_label}"
+                f" 发射@T+{e.launch:.0f}s 拦截@T+{e.intercept:.0f}s（Pk {e.pk:.2f}）"
+            )
+        if layers:
+            lines.append(f"累计抗击成功率：{1.0 - cum:.2f}")
+        if task_type == "soft kill" and reason:
+            lines.append(f"说明：{reason}，先行软杀伤处置")
+    return "\n".join(lines)
 
 
 def generate_plan(
@@ -405,7 +454,10 @@ def generate_plan(
     intent_results: dict[str, IntentResult] | None = None,
     threat_results: dict[str, ThreatResult] | None = None,
 ) -> PlanGenerationOutput:
-    """确定性方案生成核心（纯函数）。"""
+    """确定性方案生成核心（纯函数）：逐目标产 PlanTask（V2.0 tasks 契约）。
+
+    taskType 映射：硬拦截层非空 → intercept；仅软杀伤 → soft kill；
+    仅监视 → monitor；友方/策略否决/资源不可行 → none（planText 写明原因）。"""
     rows, _, _ = assess_all(targets, scene, intent_results, threat_results)
 
     # 处置顺序：威胁降序 + TCPA 升序（高威胁目标优先抢占资源）
@@ -415,262 +467,71 @@ def generate_plan(
     )
 
     ledger = _Ledger(knowledge)
-    plans: list[TargetPlanItem] = []
-    n_intercepted = n_monitored = n_constrained = n_skipped = 0
+    tasks: list[PlanTask] = []
 
     for r in ordered:
         t, intent, threat, feat = r["target"], r["intent"], r["threat"], r["feat"]
         policy = knowledge.intentPolicies.get(intent.primaryIntent.value)
         note = policy.note if policy is not None else f"按「{intent.primaryLabel}」处置原则动态管控"
-        item = TargetPlanItem(
-            uuid=t.uuid,
-            intentLabel=intent.primaryLabel,
-            threatIndex=threat.threatIndex,
-            threatLevelLabel=threat.levelLabel,
-            tcpa=round(feat["primary_asset"]["tcpa_s"], 2),
-            policyNote=note,
-            monitorOnly=False,
-            assigned=False,
-        )
 
-        # ① 我方目标 → 主动跳过
+        soft: _Engage | None = None
+        layers: list[_Engage] = []
+        reason = ""
+        task_type = "none"
+
         if t.iff == "friendly":
-            item.skipReason = _SKIP_FRIENDLY
-            n_skipped += 1
-            plans.append(item)
-            continue
+            # ① 我方目标 → 主动跳过
+            reason = _SKIP_FRIENDLY
+        else:
+            want_intercept = policy.intercept if policy is not None else threat.threatIndex >= THREAT_THRESHOLDS[1]
+            want_soft = policy.soft if policy is not None else threat.threatIndex >= _SOFT_MIN_INDEX
+            want_monitor = policy.monitor if policy is not None else False
 
-        want_intercept = policy.intercept if policy is not None else threat.threatIndex >= THREAT_THRESHOLDS[1]
-        want_soft = policy.soft if policy is not None else threat.threatIndex >= _SOFT_MIN_INDEX
-        want_monitor = policy.monitor if policy is not None else False
-
-        # ② 策略全否决 → 跳过（如正常通行）
-        if policy is not None and not (want_intercept or want_soft or want_monitor):
-            item.skipReason = note
-            n_skipped += 1
-            plans.append(item)
-            continue
-
-        # ③ 仅监视：策略只要监视 / 威胁未达处置门槛
-        if (want_monitor and not want_intercept and not want_soft) or (
-            not want_intercept and not want_soft and threat.threatIndex < _SOFT_MIN_INDEX
-        ):
-            item.monitorOnly = True
-            n_monitored += 1
-            plans.append(item)
-            continue
-
-        # ④ 软杀伤先导（威胁 ≥ moderate 且策略允许）
-        soft_item: InterceptionItem | None = None
-        soft_actions: list[PlanAction] = []
-        if want_soft and threat.threatIndex >= _SOFT_MIN_INDEX:
-            soft_item, _, soft_actions, soft_fail = _allocate(
-                t, feat, threat, knowledge, scene, ledger, soft=True
-            )
-            if soft_item is not None:
-                item.softKill = soft_item
-                item.assigned = True
-                soft_actions = [
-                    PlanAction(
-                        tOffsetS=int(soft_item.launch),
-                        actor=soft_item.unitName,
-                        actorUid=soft_item.unitUid,
-                        action=(
-                            f"{_cap_label(knowledge, soft_item.capability)}开机"
-                            f"（对{t.uuid}，预计效果{soft_item.pkEffective * 100:.0f}%）"
-                        ),
-                        uuid=t.uuid,
-                    )
-                ]
-
-        # ⑤ 硬杀伤分层
-        if want_intercept:
-            _, layers, hard_actions, hard_fail = _allocate(
-                t, feat, threat, knowledge, scene, ledger, soft=False
-            )
-            item.interceptLayers = layers
-            cum = 1.0
-            if item.softKill is not None:
-                cum *= 1.0 - item.softKill.pkEffective
-            for ly in layers:
-                cum *= 1.0 - ly.pkEffective
-            item.cumulativePk = round(1.0 - cum, 4)
-            item.actions = soft_actions + hard_actions
-            if layers:
-                item.assigned = True
-                n_intercepted += 1
-            elif item.softKill is not None:
-                # 有软无硬 → 受限（软杀伤先行、硬拦截不可行）
-                item.skipReason = hard_fail or "硬拦截资源/时序受限"
-                n_constrained += 1
+            # ② 策略全否决 → 跳过（如正常通行）
+            if policy is not None and not (want_intercept or want_soft or want_monitor):
+                reason = note
+            # ③ 仅监视：策略只要监视 / 威胁未达处置门槛
+            elif (want_monitor and not want_intercept and not want_soft) or (
+                not want_intercept and not want_soft and threat.threatIndex < _SOFT_MIN_INDEX
+            ):
+                task_type = "monitor"
             else:
-                item.skipReason = hard_fail or soft_fail or "处置资源不可行"
-                n_constrained += 1
-        elif item.softKill is not None:
-            # 策略只要软杀伤
-            item.actions = soft_actions
-            n_constrained += 1
-        else:
-            # 想处置但软硬都没分成
-            item.skipReason = "处置资源不可行"
-            n_constrained += 1
-        plans.append(item)
+                # ④ 软杀伤先导（威胁 ≥ moderate 且策略允许）
+                soft_fail = ""
+                if want_soft and threat.threatIndex >= _SOFT_MIN_INDEX:
+                    soft, _, soft_fail = _allocate(
+                        t, feat, threat, knowledge, scene, ledger, soft=True
+                    )
+                # ⑤ 硬杀伤分层
+                hard_fail = ""
+                if want_intercept:
+                    _, layers, hard_fail = _allocate(
+                        t, feat, threat, knowledge, scene, ledger, soft=False
+                    )
+                if layers:
+                    task_type = "intercept"
+                elif soft is not None:
+                    # 有软无硬 → 软杀伤任务（附受限说明）
+                    task_type = "soft kill"
+                    reason = hard_fail or "硬拦截资源/时序受限"
+                else:
+                    # 想处置但软硬都没分成
+                    reason = hard_fail or soft_fail or "处置资源不可行"
 
-    # ---- 全场时间轴（发射/开机事件 + 监视目标 t=0 事件） ----
-    timeline: list[TimelineEvent] = []
-    for item in plans:
-        if item.monitorOnly:
-            timeline.append(
-                TimelineEvent(
-                    tOffsetS=0,
-                    uuid=item.uuid,
-                    actor=_MONITOR_ACTOR,
-                    action=_MONITOR_ACTION.format(uuid=item.uuid),
-                )
+        tasks.append(
+            PlanTask(
+                targetUuids=[t.uuid],
+                taskType=task_type,
+                taskTypeLabel=TASK_TYPE_LABELS[task_type],
+                planText=_render_task_text(
+                    t.uuid, intent.primaryLabel, threat, feat, note,
+                    task_type, soft, layers, reason,
+                ),
+                equipments=_aggregate_equipments(soft, layers),
             )
-        if item.softKill is not None:
-            timeline.append(
-                TimelineEvent(
-                    tOffsetS=int(item.softKill.launch),
-                    uuid=item.uuid,
-                    actor=item.softKill.unitName,
-                    action=(
-                        f"{_cap_label(knowledge, item.softKill.capability)}开机"
-                        f"（对{item.uuid}，预计效果{item.softKill.pkEffective * 100:.0f}%）"
-                    ),
-                )
-            )
-        for ly in item.interceptLayers:
-            timeline.append(
-                TimelineEvent(
-                    tOffsetS=int(ly.launch),
-                    uuid=item.uuid,
-                    actor=ly.unitName,
-                    action=(
-                        f"{ly.layerName}·{_cap_label(knowledge, ly.capability)}发射"
-                        f"（T+{ly.intercept:.0f}s 预计拦截，"
-                        f"有效杀伤概率{ly.pkEffective * 100:.0f}%）"
-                    ),
-                )
-            )
-    timeline.sort(key=lambda e: (e.tOffsetS, e.uuid))
-
-    # ---- 资源占用审计（仅列已消耗单元） ----
-    unit_by_uid = {u.uid: u for u in knowledge.units}
-    resource_usage = [
-        ResourceUsageItem(
-            uid=uid,
-            name=unit_by_uid[uid].name,
-            kind=unit_by_uid[uid].kind,
-            asset=unit_by_uid[uid].asset,
-            used=used,
-            magazine=ledger.remaining[uid],
         )
-        for uid, used in sorted(ledger.usage.items())
-        if used > 0
-    ]
 
-    # ---- 全局等级（与态势算子同一映射口径）----
-    global_lv, global_label = global_level_of(rows)
-
-    # ---- 知识图谱计数（实现口径：nodes=units+capabilities+assets+targets，
-    #      edges=unit→capability 挂载 + unit→asset 部署 + capability→engages 适配） ----
-    graph_nodes = (
-        len(knowledge.units)
-        + len(knowledge.capabilities)
-        + len(scene.assets)
-        + len(targets)
-    )
-    graph_edges = (
-        sum(len(u.capabilities) for u in knowledge.units)
-        + len(knowledge.units)
-        + sum(len(c.engages) for c in knowledge.capabilities.values())
-    )
-
-    summary = PlanSummary(
-        globalThreatLevel=global_lv,
-        globalLevelLabel=global_label,
-        nTargets=len(rows),
-        nIntercepted=n_intercepted,
-        nMonitored=n_monitored,
-        nConstrained=n_constrained,
-        nSkipped=n_skipped,
-        graphNodes=graph_nodes,
-        graphEdges=graph_edges,
-    )
-
-    plan_text = _render_plan_text(summary, plans, timeline, resource_usage)
-    return PlanGenerationOutput(
-        summary=summary,
-        targetPlans=plans,
-        timeline=timeline,
-        resourceUsage=resource_usage,
-        planText=plan_text,
-    )
-
-
-def _render_plan_text(
-    summary: PlanSummary,
-    plans: list[TargetPlanItem],
-    timeline: list[TimelineEvent],
-    resource_usage: list[ResourceUsageItem],
-) -> str:
-    """中文分段方案报告：态势综述 → 逐目标策略 → 统一时间轴 → 资源审计。"""
-    lines: list[str] = []
-    lines.append(f"【防御处置方案】全局威胁等级：{summary.globalLevelLabel}")
-    lines.append("")
-    lines.append("一、态势综述")
-    lines.append(
-        f"本次共研判目标 {summary.nTargets} 个：硬拦截处置 {summary.nIntercepted} 个、"
-        f"跟踪监视 {summary.nMonitored} 个、资源受限 {summary.nConstrained} 个、"
-        f"主动跳过 {summary.nSkipped} 个；"
-        f"知识图谱遍历节点 {summary.graphNodes} 个、关系边 {summary.graphEdges} 条。"
-    )
-    lines.append("")
-    lines.append("二、逐目标处置策略")
-    for p in plans:
-        lines.append(
-            f"■ {p.uuid}（{p.intentLabel}｜威胁{p.threatLevelLabel}"
-            f" {p.threatIndex:.2f}｜TCPA {p.tcpa:.0f}s）"
-        )
-        lines.append(f"  策略：{p.policyNote}")
-        if p.monitorOnly:
-            lines.append("  处置：仅保持跟踪监视，暂不分配处置资源")
-        elif not p.assigned:
-            lines.append(f"  处置：未分配（{p.skipReason}）")
-        else:
-            if p.softKill is not None:
-                lines.append(
-                    f"  软杀伤：{p.softKill.unitName} {p.softKill.layerName}"
-                    f" @T+{p.softKill.launch:.0f}s"
-                    f"（Pk {p.softKill.pkEffective:.2f}）"
-                )
-            for ly in p.interceptLayers:
-                lines.append(
-                    f"  梯次拦截：{ly.layerName} {ly.unitName}"
-                    f" {ly.capability} 发射@T+{ly.launch:.0f}s"
-                    f" 拦截@T+{ly.intercept:.0f}s（Pk {ly.pkEffective:.2f}）"
-                )
-            if p.interceptLayers:
-                lines.append(f"  累计抗击成功率：{p.cumulativePk:.2f}")
-    lines.append("")
-    lines.append("三、统一步调时间轴")
-    if timeline:
-        for e in timeline:
-            lines.append(f"  T+{e.tOffsetS}s  {e.actor}：{e.action}（{e.uuid}）")
-    else:
-        lines.append("  本轮无需处置动作")
-    lines.append("")
-    lines.append("四、资源占用审计")
-    if resource_usage:
-        for ru in resource_usage:
-            lines.append(
-                f"  {ru.name}（{ru.uid}｜依托{ru.asset}）：消耗 {ru.used}，"
-                f"剩余 {'不限' if ru.magazine == -1 else ru.magazine}"
-            )
-    else:
-        lines.append("  本轮未消耗弹药器材")
-    return "\n".join(lines)
+    return PlanGenerationOutput(tasks=tasks)
 
 
 async def generate_defense_plan(req: PlanGenerationInput) -> PlanGenerationOutput:

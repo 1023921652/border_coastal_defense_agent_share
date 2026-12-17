@@ -13,6 +13,7 @@ await 点时语义不漂移）。
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from collections import deque
 
@@ -21,6 +22,21 @@ from app.agent.tracks.schemas import UpstreamTargetIncrement
 EVENT_BUFFER_MAX = 500   # 归一化帧环形缓冲上限（events 增量窗口）
 COA_KEEP = 50            # coa_by_sid 最多保留的态势数（保最近）
 REPORT_KEEP = 50         # report_by_sid 最多保留的态势数（保最近）
+
+# coa 帧幂等比对剔除键（服务端盖章字段，重推必然不同）
+_COA_IDEMPOTENT_SKIP_KEYS = ("createTime",)
+
+
+def _same_coa_frame(a: dict, b: dict) -> bool:
+    """coa 帧内容等价判定：剔除 createTime 后 JSON 全等（sort_keys 消键序影响）。"""
+
+    def _norm(f: dict) -> str:
+        return json.dumps(
+            {k: v for k, v in f.items() if k not in _COA_IDEMPOTENT_SKIP_KEYS},
+            ensure_ascii=False, sort_keys=True, default=str,
+        )
+
+    return _norm(a) == _norm(b)
 
 # 快照单次返回 events 上限（HTTP 轮询单拍体积防线）
 SNAPSHOT_LIMIT_DEFAULT = 100
@@ -37,6 +53,7 @@ class SimulationState:
         self.tracks: dict[str, dict] = {}     # uuid → 最新航迹扁平 dict
         self.latest_card: dict | None = None  # 最近一张态势卡片（单卡槽语义）
         self.coa_by_sid: dict[str, dict] = {} # situationId → 最新 coa_result 帧
+        self._coa_seq: dict[str, int] = {}    # situationId → 该帧入环 seq（幂等短路回执）
         self.report_by_sid: dict[str, dict] = {} # taskId → 最新 report_result 帧
         self.running: bool = False
         self.tick: int = 0
@@ -48,9 +65,18 @@ class SimulationState:
         """归一化帧入环形缓冲并分流：card 刷单卡槽、coa_result 写方案字典、
         report_result 写简报字典。
 
+        coa_result 幂等（接口 3.3 幂等=是）：与 coa_by_sid[sid] 现值内容
+        等价（剔除 createTime）的重推帧跳过入环，直接返回现帧 seq——
+        不重复入 events、不消耗序号。
+
         :return: 本帧 seq（推送端点回给推送方对账 events 游标）。
         """
         async with self._lock:
+            if frame.get("type") == "coa_result":
+                sid = str(frame.get("situationId") or "")
+                prev = self.coa_by_sid.get(sid) if sid else None
+                if prev is not None and _same_coa_frame(prev, frame):
+                    return self._coa_seq.get(sid, self.seq)
             self.seq += 1
             self.events.append({"seq": self.seq, "frame": frame})
             ftype = frame.get("type")
@@ -60,9 +86,12 @@ class SimulationState:
                 sid = str(frame.get("situationId") or "")
                 if sid:
                     self.coa_by_sid[sid] = frame
+                    self._coa_seq[sid] = self.seq
                     if len(self.coa_by_sid) > COA_KEEP:
                         # dict 保插入序，弹出最旧（同 sid 重写不挪位）
-                        self.coa_by_sid.pop(next(iter(self.coa_by_sid)))
+                        oldest = next(iter(self.coa_by_sid))
+                        self.coa_by_sid.pop(oldest)
+                        self._coa_seq.pop(oldest, None)
             elif ftype == "report_result":
                 tid = str(frame.get("taskId") or "")
                 if tid:
@@ -142,6 +171,7 @@ class SimulationState:
         self.tracks.clear()
         self.latest_card = None
         self.coa_by_sid.clear()
+        self._coa_seq.clear()
         self.report_by_sid.clear()
         self.running = False
         self.tick = 0

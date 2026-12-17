@@ -151,14 +151,16 @@ export const TRACE_AGENT_COLORS: Record<string, string> = {
   report: '#FF6B81',
 };
 
-/** 方案帧 source → { label, color }（W5 并行推演来源 tag；三种推演主体色区分） */
-export const COA_SOURCE_LABELS: Record<
+/** 任务类型 taskType → { label, color }（W5 方案卡 tag 着色；tasks 新契约
+ *  帧无 source，改按帧内主导任务类型着色——backend TASK_TYPE_LABELS 镜像） */
+export const TASK_TYPE_STYLES: Record<
   string,
   { color: string; label: string }
 > = {
-  generate: { label: '算子推演', color: '#00E5FF' },
-  agent: { label: '智能体推演', color: '#2ECC71' },
-  override: { label: '指挥员修改', color: '#FFD166' },
+  intercept: { label: '拦截', color: '#FF4757' },
+  'soft kill': { label: '软杀伤', color: '#FF9F43' },
+  monitor: { label: '监视', color: '#00E5FF' },
+  none: { label: '无', color: '#7C93B0' },
 };
 
 /** 海防管控区域 kind → 中文标签（backend app/c2/knowledge.py _ZONE_KIND_INFO 镜像） */

@@ -1,18 +1,18 @@
 <script lang="ts" setup>
 import { computed } from 'vue';
 
-import { COA_SOURCE_LABELS } from '../constants/insight';
+import { TASK_TYPE_STYLES } from '../constants/insight';
 import HudShellPanel from './HudShellPanel.vue';
 import LockButton from './LockButton.vue';
 
 /**
  * V3 W5 行动方案并行推演（数据源=overview coa 节，coa_by_sid 最近 8 帧
- * 倒序=最新在前）：方案卡列表对比算子推演 / 智能体推演 / 指挥员修改三种
- * 来源（tag 色板区分），卡头 situationId + headline + 目标数 + 方案时间
- * （帧 createTime 截短 MM-DD HH:MM；单行放不下时时间先被压缩至隐藏，
- * headline 恒显省略号）。点击展开只显示方案全文 planText（pre-line）；
- * error 帧红色态。锁按钮（「1+N」混排：锁定目标徽标提示——本窗口按帧
- * 展示不按目标过滤）。
+ * 倒序=最新在前）：方案卡列表按帧内主导任务类型着色（tasks 新契约三键帧
+ * 无 source，tag=拦截/软杀伤/监视/无），卡头 situationId + headline + 任务
+ * 数 + 方案时间（帧 createTime 截短 MM-DD HH:MM；单行放不下时时间先被
+ * 压缩至隐藏，headline 恒显省略号）。点击展开逐任务块（taskTypeLabel·
+ * 目标·装备·planText pre-line）；error 帧红色态。锁按钮（「1+N」混排：
+ * 锁定目标徽标提示——本窗口按帧展示不按目标过滤）。
  */
 defineOptions({ name: 'CoaWindow' });
 
@@ -29,17 +29,42 @@ const props = defineProps<{
 
 const emit = defineEmits<{ toggleLock: [] }>();
 type SimulationApi_CoaResult = import('#/api').SimulationApi.CoaResult;
+type SimulationApi_PlanTask = import('#/api').SimulationApi.PlanTask;
 
 /** 倒序（最新在前）+ 展开态键=situationId（同 sid 重写帧顶替旧帧） */
 const framesDesc = computed(
   () => [...(props.frames ?? [])].reverse(),
 );
 
-function sourceOf(frame: SimulationApi_CoaResult) {
-  return COA_SOURCE_LABELS[frame.source ?? ''] ?? {
-    color: '#7C93B0',
-    label: frame.source || '--',
-  };
+/** 主导任务类型优先级（帧内多任务时取最高强度类型着色） */
+const TASK_PRIORITY = ['intercept', 'soft kill', 'monitor', 'none'];
+
+function primaryTypeOf(frame: SimulationApi_CoaResult): string {
+  const types = new Set<string>(
+    (frame.targetPlans ?? []).map((t) => t.taskType ?? 'none'),
+  );
+  return TASK_PRIORITY.find((p) => types.has(p)) ?? 'none';
+}
+
+function typeStyle(taskType?: string) {
+  return (
+    TASK_TYPE_STYLES[taskType ?? 'none'] ?? {
+      color: '#7C93B0',
+      label: taskType || '--',
+    }
+  );
+}
+
+/** 任务块展开文本（taskTypeLabel·目标·装备×数量·planText pre-line） */
+function taskBody(t: SimulationApi_PlanTask): string {
+  const uuids = (t.targetUuids ?? []).join(',');
+  const equips = (t.equipments ?? [])
+    .map((e) => `${e.equipmentType || '?'}×${e.quantity ?? '?'}`)
+    .join('、');
+  const head = `[${t.taskTypeLabel || typeStyle(t.taskType).label}] ${uuids}${
+    equips ? `（${equips}）` : ''
+  }`;
+  return t.planText ? `${head}\n${t.planText}` : head;
 }
 
 /** 方案时间截短显示 MM-DD HH:MM（title 悬浮显全格式） */
@@ -75,18 +100,24 @@ function fmtTime(createTime?: string) {
         class="coa-card"
         :class="{ 'is-first': i === 0 }"
       >
-        <!-- 卡头：来源 tag + situationId + headline + 目标数 + 方案时间
+        <!-- 卡头：主导任务类型 tag + situationId + headline + 任务数 + 方案时间
              （放不下时时间先隐藏——.coa-time 极大 shrink，headline 恒显） -->
         <summary class="coa-head">
-          <span class="coa-tag" :style="{ color: sourceOf(f).color, borderColor: sourceOf(f).color }">
-            {{ sourceOf(f).label }}
+          <span
+            class="coa-tag"
+            :style="{
+              color: typeStyle(primaryTypeOf(f)).color,
+              borderColor: typeStyle(primaryTypeOf(f)).color,
+            }"
+          >
+            {{ typeStyle(primaryTypeOf(f)).label }}
           </span>
           <span class="coa-sid num">SID {{ f.situationId }}</span>
           <span class="coa-title" :title="f.headline ?? ''">
             {{ f.error ? '方案生成失败' : (f.headline ?? '处置方案') }}
           </span>
           <span v-if="!f.error" class="coa-count num">
-            {{ f.targetPlans?.length ?? 0 }} 目标
+            {{ f.targetPlans?.length ?? 0 }} 任务
           </span>
           <span
             v-if="f.createTime"
@@ -97,9 +128,17 @@ function fmtTime(createTime?: string) {
           </span>
         </summary>
 
-        <!-- 展开只显示方案全文（pre-line）；error 帧显示失败原因 -->
+        <!-- 展开逐任务块（pre-line）；error 帧显示失败原因 -->
         <p v-if="f.error" class="coa-error">{{ f.error }}</p>
-        <p v-else-if="f.planText" class="coa-text-body">{{ f.planText }}</p>
+        <div v-else class="coa-tasks">
+          <p
+            v-for="(t, ti) in f.targetPlans ?? []"
+            :key="ti"
+            class="coa-text-body"
+          >
+            {{ taskBody(t) }}
+          </p>
+        </div>
       </details>
     </div>
   </HudShellPanel>
@@ -193,16 +232,25 @@ function fmtTime(createTime?: string) {
   border-top: 1px solid rgba(255, 71, 87, 0.15);
 }
 
-/* 方案全文（条目展开唯一内容，pre-line 保留换行） */
+.coa-tasks {
+  padding: 2px 0 4px;
+  background: var(--bg2);
+  border-top: 1px solid rgba(0, 229, 255, 0.06);
+  border-radius: 0 0 2px 2px;
+}
+
+/* 逐任务块（条目展开内容，pre-line 保留换行） */
 .coa-text-body {
   margin: 0;
-  padding: 6px 8px 8px;
+  padding: 4px 8px;
   font-size: 10.5px;
   line-height: 1.6;
   white-space: pre-line;
   color: var(--txt-dim);
-  background: var(--bg2);
-  border-top: 1px solid rgba(0, 229, 255, 0.06);
-  border-radius: 0 0 2px 2px;
+  border-bottom: 1px dashed rgba(0, 229, 255, 0.05);
+}
+
+.coa-tasks .coa-text-body:last-child {
+  border-bottom: none;
 }
 </style>

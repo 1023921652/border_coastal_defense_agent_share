@@ -1,6 +1,6 @@
 """统一响应信封（仅 /api/v1/c2/* 与 /api/v1/agent/*）。
 
-成功：{"code": 200, "msg": "操作成功！", "data": <原业务体>}   —— EnvelopeMiddleware 包装
+成功：{"code": 200, "msg": "success", "data": <原业务体>}   —— EnvelopeMiddleware 包装
 失败：{"code": <5位业务码>, "msg": "...", "data": null}  —— app/core/errors.py 信封分支
 
 HTTP 语义：失败仍返回真实 4xx/5xx 状态码 + 信封体（前端 catch/降级链路依赖状态码）。
@@ -86,7 +86,7 @@ class EnvelopeMiddleware:
         except (ValueError, TypeError):
             return None
         wrapped = json.dumps(
-            {"code": CODE_OK, "msg": "操作成功！", "data": payload},
+            {"code": CODE_OK, "msg": "success", "data": payload},
             ensure_ascii=False,
         ).encode("utf-8")
         new_headers = [

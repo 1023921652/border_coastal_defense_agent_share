@@ -8,14 +8,16 @@
 - state.py：seq 单调、环形淘汰 truncated、since=-1 尾部窗口、
   coa_by_sid/report_by_sid 各保 50（键 situationId/taskId）
 - situation/coa-result/report-result 推送端点（免鉴权）：入 state 分流、
-  extra 透传、coa 六键|error 恰一、report md|error 恰一、422 边界
+  extra 透传、coa 三键|error 恰一 + 幂等短路、report md|error 恰一、422 边界
 - target-history 端点：窗口取材、lastMinutes 容错、未知 uuid 404、
   全超时 fallback 存量
 - router：未认证 401、/state 响应形状、start 幂等、stop 置停
-- coa-request：targets 派发、超长截断 500/300、免鉴权直连
-- 任务链：POST /agent/task（taskId 指控携带 upsert 回显）、
+- coa-request：异构 targets（str|组）清洗派发、跨元素去重、超长截断 500、
+  免鉴权直连
+- 任务链：POST /agent/coa-post（taskId 指控携带：override 落库含 taskId +
+  upsert_task plan_json 三键 + c2 回环推帧）、
   GET /agent/task-complete（404/500/派发简报）
-- PUT/GET coa（五键 override 回写与回读）+ report-review（uuid 键）
+- GET coa 回读 + report-review（targetUuids 展平交叉校验）
 - publisher：publish channel/payload 合法、单拍失败跳过、结束自动置停
 """
 from __future__ import annotations
@@ -23,7 +25,6 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from datetime import datetime
 
 import pytest
 
@@ -290,29 +291,81 @@ async def test_push_situation_no_auth_and_extras(async_client):
     assert simulation_state.latest_card["situationId"] == "9"
 
 
+def _coa_frame_body(sid: str = "7", headline: str = "T-17,T-21的处置方案") -> dict:
+    """coa-result 成功帧请求体（三键，任务项 7.3 tasks 契约）。"""
+    return {
+        "situationId": sid,
+        "headline": headline,
+        "targetPlans": [
+            {
+                "targetUuids": ["T-17"],
+                "taskType": "intercept",
+                "taskTypeLabel": "拦截",
+                "planText": "T-17 对抗活动，梯次拦截保持 500 米距离。",
+                "equipments": [
+                    {"equipmentType": "无人拦截艇",
+                     "equipmentTypeCode": "UNIT-USV",
+                     "domain": "surface", "quantity": 2},
+                ],
+            },
+            {
+                "targetUuids": ["T-21"],
+                "taskType": "monitor",
+                "taskTypeLabel": "监视",
+                "planText": "T-21 正常过境保持监视。",
+                "equipments": [],
+            },
+        ],
+    }
+
+
 async def test_push_coa_result_success_frame(async_client):
     r = await async_client.post(
-        "/api/v1/c2/coa-result",
-        json={
-            "situationId": "7",
-            "headline": "T-17 处置方案",
-            "source": "generate",
-            "summary": {"globalThreatLevel": 0.72, "globalLevelLabel": "严重"},
-            "targetPlans": [{"uuid": "T-17", "policyNote": "双艇梯次拦截"}],
-            "timeline": [{"tOffsetS": 30, "uuid": "T-17"}],
-            "resourceUsage": [{"uid": "UNIT-CG-01", "used": 1}],
-            "planText": "T-17 双艇梯次拦截；T-21 保持监视。",
-        },
+        "/api/v1/c2/coa-result", json=_coa_frame_body()
     )
     assert r.status_code == 200
     assert r.json()["data"] == {"ok": True, "seq": 1}
     frame = simulation_state.events[-1]["frame"]
     assert frame["type"] == "coa_result"
-    assert frame["targetPlans"][0]["uuid"] == "T-17"
-    assert frame["planText"].startswith("T-17")
+    assert frame["headline"] == "T-17,T-21的处置方案"
+    task = frame["targetPlans"][0]
+    assert task["targetUuids"] == ["T-17"]
+    assert task["taskType"] == "intercept" and task["taskTypeLabel"] == "拦截"
+    assert task["equipments"][0]["equipmentTypeCode"] == "UNIT-USV"
+    assert frame["targetPlans"][1]["equipments"] == []
+    # 帧三键（source 已随 V1.0 契约退役）
+    assert "source" not in frame and "summary" not in frame
     # 服务端盖帧时刻（北京墙上时间表格格式，W5 方案时间数据源）
     assert re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", frame["createTime"])
     assert simulation_state.coa_by_sid["7"] == frame
+
+
+async def test_push_coa_result_idempotent_repush(async_client):
+    """幂等（接口 3.3 幂等=是）：同内容帧重推跳过入环返现帧 seq——
+    服务端重盖 createTime，比对剔除该键后内容等价即短路。"""
+    body = _coa_frame_body()
+    r1 = await async_client.post("/api/v1/c2/coa-result", json=body)
+    assert r1.json()["data"] == {"ok": True, "seq": 1}
+    # 中间插入他 sid 帧推进序号
+    r_mid = await async_client.post(
+        "/api/v1/c2/coa-result", json=_coa_frame_body(sid="8", headline="另案")
+    )
+    assert r_mid.json()["data"]["seq"] == 2
+    # 同内容重推 → 短路返现帧 seq，不重复入 events、不消耗序号
+    r2 = await async_client.post("/api/v1/c2/coa-result", json=body)
+    assert r2.status_code == 200
+    assert r2.json()["data"] == {"ok": True, "seq": 1}
+    assert len(simulation_state.events) == 2
+    sid7_frames = [e for e in simulation_state.events
+                   if e["frame"].get("type") == "coa_result"
+                   and e["frame"]["situationId"] == "7"]
+    assert len(sid7_frames) == 1
+    # 内容变化（headline 定稿）→ 正常入环消耗新 seq
+    r3 = await async_client.post(
+        "/api/v1/c2/coa-result", json=_coa_frame_body(headline="定稿版方案")
+    )
+    assert r3.json()["data"]["seq"] == 3
+    assert simulation_state.coa_by_sid["7"]["headline"] == "定稿版方案"
 
 
 async def test_push_coa_result_error_frame(async_client):
@@ -391,18 +444,19 @@ async def test_push_endpoints_validation_422(async_client):
         "/api/v1/c2/report-result", json={"taskId": "1", "md": "x"}
     )
     assert r.status_code == 422
-    # coa-result 成功帧六键齐全校验：只给部分方案字段
+    # coa-result 成功帧三键齐全校验：只给部分方案字段（无 targetPlans/headline）
     r = await async_client.post(
         "/api/v1/c2/coa-result", json={"situationId": "1", "summary": {"x": 1}}
     )
     assert r.status_code == 422
-    # error 帧不得携带方案字段
-    r = await async_client.post(
-        "/api/v1/c2/coa-result",
-        json={"situationId": "1", "error": "y", "planText": "z"},
-    )
-    assert r.status_code == 422
-    # 旧 md-only 帧：无六键无 error → 拒收
+    # error 帧不得携带方案字段（headline / targetPlans 互斥）
+    for extra in ({"headline": "h"}, {"targetPlans": _coa_frame_body()["targetPlans"]}):
+        r = await async_client.post(
+            "/api/v1/c2/coa-result",
+            json={"situationId": "1", "error": "y", **extra},
+        )
+        assert r.status_code == 422, extra
+    # 旧 md-only 帧：无三键无 error → 拒收
     r = await async_client.post(
         "/api/v1/c2/coa-result", json={"situationId": "1", "md": "x"}
     )
@@ -618,46 +672,51 @@ async def test_coa_request_dispatches_and_truncates(async_client, monkeypatch):
 
     calls: list[tuple] = []
 
-    async def _fake_gen(targets, suggestions="", constraints="") -> str:
-        calls.append((targets, suggestions, constraints))
+    async def _fake_gen(targets, suggestions="") -> str:
+        calls.append((targets, suggestions))
         return "ok"
 
     monkeypatch.setattr(coa_service, "generate_and_dispatch", _fake_gen)
     r = await async_client.post(
         "/api/v1/agent/coa-request",
         json={
-            "targets": [" 42 ", "T-17"],
+            "targets": [" 42 ", [" T-21 ", "T-22"]],
             "suggestions": "指" * 600,
-            "constraints": "约" * 400,
         },
     )
     assert r.status_code == 200
     assert r.json()["data"] == {"dispatched": True}
 
-    # fire-and-forget 任务落地：targets 逐元素 strip + 指令/约束截断 500/300
+    # fire-and-forget 任务落地：str 保形/组保形逐层 strip + 指令截断 500
     for _ in range(20):
         if calls:
             break
         await asyncio.sleep(0.01)
-    assert calls == [(["42", "T-17"], "指" * 500, "约" * 300)]
+    assert calls == [(["42", ["T-21", "T-22"]], "指" * 500)]
 
 
-async def test_coa_request_rejects_blank_targets(async_client):
-    r = await async_client.post(
-        "/api/v1/agent/coa-request", json={"targets": ["   "]}
-    )
-    assert r.status_code == 422
-    r = await async_client.post(
-        "/api/v1/agent/coa-request", json={"targets": []}
-    )
-    assert r.status_code == 422
+async def test_coa_request_rejects_invalid_targets(async_client):
+    """异构 targets 校验：空列表/空白 str/空组/组内空白/跨元素重复。"""
+    for bad in (
+        [],
+        ["   "],
+        [[]],
+        [["T-17", "  "]],
+        ["T-17", ["T-17"]],
+        ["T-17", "T-17"],
+    ):
+        r = await async_client.post(
+            "/api/v1/agent/coa-request", json={"targets": bad}
+        )
+        assert r.status_code == 422, bad
+        assert r.json()["code"] == 40001, bad
 
 
 async def test_coa_request_no_auth_required(async_client, monkeypatch):
     """免鉴权（认证预留）：无 token 直连派发成功（mock 防真算子任务派发）。"""
     from app.agent.subagent.coa_agent import service as coa_service
 
-    async def fake_dispatch(targets, suggestions="", constraints=""):
+    async def fake_dispatch(targets, suggestions=""):
         return "ok"
 
     monkeypatch.setattr(coa_service, "generate_and_dispatch", fake_dispatch)
@@ -668,109 +727,177 @@ async def test_coa_request_no_auth_required(async_client, monkeypatch):
     assert r.json()["data"] == {"dispatched": True}
 
 
-# ============ 任务推送（POST /api/v1/agent/task，taskId 指控携带）============
+# ============ 任务下发（POST /api/v1/agent/coa-post，接口 6.4）============
 
 
-def _override_body(sid: str = "42") -> dict:
-    return {
-        "situationId": sid,
-        "summary": {"globalThreatLevel": 0.72, "globalLevelLabel": "严重"},
-        "targetPlans": [
-            {
-                "uuid": "T-17", "intentLabel": "攻击突防", "threatIndex": 0.82,
-                "policyNote": "双艇梯次拦截", "monitorOnly": False,
-                "softKill": {"unitName": "光电干扰系统", "capability": "光电干扰",
-                             "layerName": "软杀伤", "distance": 1800.0,
-                             "launch": 20.0, "pkEffective": 0.6, "feasible": True},
-                "interceptLayers": [
-                    {"unitUid": "UNIT-CG-01", "unitName": "海警执法艇",
-                     "capability": "拦截管制", "layer": 2, "layerName": "中程",
-                     "pkEffective": 0.78, "distance": 2600.0,
-                     "launch": 30.0, "intercept": 120.0, "feasible": True},
-                ],
-                "cumulativePk": 0.91, "actions": [],
-            }
-        ],
-        "timeline": [{"tOffsetS": 30, "uuid": "T-17", "actor": "海警执法艇",
-                      "action": "VHF 双语通告驱离"}],
-        "resourceUsage": [{"uid": "UNIT-CG-01", "name": "海警执法艇",
-                           "kind": "hard", "asset": "值班警戒锚地",
-                           "used": 1, "magazine": -1}],
-        "planText": "T-17 双艇梯次拦截；T-21 保持监视。",
-    }
+def _coa_post_body(sid: str = "42", task_id: str = "101") -> dict:
+    """coa-post 请求体（taskId + 三键；targetPlans 与帧四处同构）。"""
+    body = _coa_frame_body(sid=sid, headline="T-17,T-21的处置方案")
+    return {"taskId": task_id, **body}
 
 
-def _task_plan() -> dict:
-    return {k: v for k, v in _override_body().items() if k != "situationId"}
-
-
-async def test_task_push_upserts_and_echoes(async_client, monkeypatch):
-    """taskId 由指控载荷携带：backend 校验后按 taskId upsert 落库并回显。"""
+async def test_coa_post_success_writes_and_republishes(async_client, monkeypatch):
+    """成功路径：override 落库（含 taskId 审计）→ upsert_task（plan_json
+    三键）→ c2 回环推三键帧；data.ok=true。"""
     from app.api.v1 import situation as situation_api
+    from app.c2 import client as c2_mod
 
-    written = []
+    async def _record(sid):
+        return {"coa_structured_json": {"headline": "算子版",
+                                        "targetPlans": []},
+                "coa_override_json": None, "card_json": {}}
 
-    async def _upsert(*, task_id, situation_id, plan_json, create_time):
-        written.append((task_id, situation_id, plan_json, create_time))
+    overrides: list[tuple[str, dict]] = []
+    upserts: list[tuple] = []
+    pushes: list[dict] = []
+
+    async def _update(sid, override):
+        overrides.append((sid, override))
         return True
 
+    async def _upsert(*, task_id, situation_id, plan_json, create_time):
+        upserts.append((task_id, situation_id, plan_json, create_time))
+        return True
+
+    async def _push(envelope):
+        pushes.append(dict(envelope))
+        return True
+
+    monkeypatch.setattr(situation_api, "get_coa_record", _record)
+    monkeypatch.setattr(situation_api, "update_coa_override", _update)
     monkeypatch.setattr(situation_api, "upsert_task", _upsert)
-    r = await async_client.post(
-        "/api/v1/agent/task",
-        json={
-            "taskId": "101",
-            "situationId": "37",
-            "createTime": "2026-11-20 15:10:00",
-            "plan": _task_plan(),
-        },
-    )
+    monkeypatch.setattr(c2_mod, "push_coa_result", _push)
+    r = await async_client.post("/api/v1/agent/coa-post", json=_coa_post_body())
     assert r.status_code == 200
-    assert r.json()["data"] == {"ok": True, "taskId": "101"}
-    tid, sid, plan_json, create_time = written[0]
-    assert tid == "101" and sid == "37"
-    assert plan_json["targetPlans"][0]["uuid"] == "T-17"
-    assert plan_json["targetPlans"][0]["softKill"]["unitName"] == "光电干扰系统"
-    assert create_time == datetime(2026, 11, 20, 15, 10)
+    assert r.json()["data"] == {"ok": True}
+
+    # override 落库：taskId 审计 + 三键（targetPlans 已归一为 dict 列表）
+    sid, override = overrides[0]
+    assert sid == "42"
+    assert override["taskId"] == "101"
+    assert override["situationId"] == "42"
+    assert override["headline"] == "T-17,T-21的处置方案"
+    assert override["targetPlans"][0]["targetUuids"] == ["T-17"]
+    assert override["targetPlans"][0]["equipments"][0]["equipmentTypeCode"] == "UNIT-USV"
+    # agent_tasks 落库：plan_json 三键（简报取材真相源，无 taskId）
+    tid, psid, plan_json, _create_time = upserts[0]
+    assert tid == "101" and psid == "42"
+    assert set(plan_json) == {"situationId", "headline", "targetPlans"}
+    assert plan_json["targetPlans"] == override["targetPlans"]
+    # 回环推帧三键（复用 coa-result 端点归一化/幂等）
+    assert pushes == [{"situationId": "42", "headline": "T-17,T-21的处置方案",
+                       "targetPlans": override["targetPlans"]}]
 
 
-async def test_task_push_validation_422(async_client):
-    base = {"taskId": "101", "situationId": "37",
-            "createTime": "2026-11-20 15:10:00", "plan": _task_plan()}
-    # taskId 缺失 / 空白 / createTime 非表格格式 / plan 缺
-    r = await async_client.post(
-        "/api/v1/agent/task",
-        json={k: v for k, v in base.items() if k != "taskId"},
-    )
-    assert r.status_code == 422
-    r = await async_client.post(
-        "/api/v1/agent/task", json={**base, "taskId": ""}
-    )
-    assert r.status_code == 422
-    r = await async_client.post(
-        "/api/v1/agent/task",
-        json={**base, "createTime": "2026-11-20T15:10:00"},
-    )
-    assert r.status_code == 422
-    r = await async_client.post(
-        "/api/v1/agent/task",
-        json={k: v for k, v in base.items() if k != "plan"},
-    )
-    assert r.status_code == 422
+async def test_coa_post_push_failure_still_ok(async_client, monkeypatch):
+    """回环推帧失败仅 WARN——DB 是真相源，端点仍返 ok（下一拍轮询自然刷新）。"""
+    from app.api.v1 import situation as situation_api
+    from app.c2 import client as c2_mod
+
+    async def _record(sid):
+        return {"coa_structured_json": {"targetPlans": []},
+                "coa_override_json": None, "card_json": {}}
+
+    async def _update(sid, override):
+        return True
+
+    async def _upsert(**kw):
+        return True
+
+    async def _push(envelope):
+        return False
+
+    monkeypatch.setattr(situation_api, "get_coa_record", _record)
+    monkeypatch.setattr(situation_api, "update_coa_override", _update)
+    monkeypatch.setattr(situation_api, "upsert_task", _upsert)
+    monkeypatch.setattr(c2_mod, "push_coa_result", _push)
+    r = await async_client.post("/api/v1/agent/coa-post", json=_coa_post_body())
+    assert r.status_code == 200
+    assert r.json()["data"] == {"ok": True}
 
 
-async def test_task_push_db_failure_500(async_client, monkeypatch):
+async def test_coa_post_not_found_404(async_client, monkeypatch):
     from app.api.v1 import situation as situation_api
 
-    async def _boom(**kw):
+    async def _none(sid):
+        return None
+
+    monkeypatch.setattr(situation_api, "get_coa_record", _none)
+    r = await async_client.post("/api/v1/agent/coa-post", json=_coa_post_body())
+    assert r.status_code == 404
+    assert "不存在" in r.json()["msg"]
+
+
+async def test_coa_post_query_failure_500(async_client, monkeypatch):
+    from app.api.v1 import situation as situation_api
+
+    async def _boom(sid):
         raise RuntimeError("db down")
 
-    monkeypatch.setattr(situation_api, "upsert_task", _boom)
-    r = await async_client.post(
-        "/api/v1/agent/task",
-        json={"taskId": "101", "situationId": "37",
-              "createTime": "2026-11-20 15:10:00", "plan": _task_plan()},
-    )
+    monkeypatch.setattr(situation_api, "get_coa_record", _boom)
+    r = await async_client.post("/api/v1/agent/coa-post", json=_coa_post_body())
     assert r.status_code == 500
+
+
+async def test_coa_post_validation_422(async_client):
+    base = _coa_post_body()
+    # 缺 targetPlans / 空数组 / taskType 非枚举 / equipments 域非枚举 /
+    # situationId 超 9999 / taskId 空白
+    r = await async_client.post(
+        "/api/v1/agent/coa-post",
+        json={k: v for k, v in base.items() if k != "targetPlans"},
+    )
+    assert r.status_code == 422
+    r = await async_client.post(
+        "/api/v1/agent/coa-post", json={**base, "targetPlans": []}
+    )
+    assert r.status_code == 422
+    bad_type = {**base["targetPlans"][0], "taskType": "destroy"}
+    r = await async_client.post(
+        "/api/v1/agent/coa-post",
+        json={**base, "targetPlans": [bad_type]},
+    )
+    assert r.status_code == 422
+    bad_domain = {**base["targetPlans"][0]["equipments"][0], "domain": "sea"}
+    bad_task = {**base["targetPlans"][0], "equipments": [bad_domain]}
+    r = await async_client.post(
+        "/api/v1/agent/coa-post",
+        json={**base, "targetPlans": [bad_task]},
+    )
+    assert r.status_code == 422
+    r = await async_client.post(
+        "/api/v1/agent/coa-post", json={**base, "situationId": "10000"}
+    )
+    assert r.status_code == 422
+    r = await async_client.post(
+        "/api/v1/agent/coa-post", json={**base, "taskId": "  "}
+    )
+    assert r.status_code == 422
+    # 信封：422 → 40001
+    assert r.json()["code"] == 40001
+
+
+async def test_coa_post_db_failure_500(async_client, monkeypatch):
+    """落库失败 500 不静默（任务链铁律）：override 写入抛错 / 未命中行两态。"""
+    from app.api.v1 import situation as situation_api
+
+    async def _record(sid):
+        return {"coa_structured_json": {"targetPlans": []},
+                "coa_override_json": None, "card_json": {}}
+
+    async def _boom(sid, override):
+        raise RuntimeError("db down")
+
+    async def _miss(sid, override):
+        return False
+
+    monkeypatch.setattr(situation_api, "get_coa_record", _record)
+    for fake in (_boom, _miss):
+        monkeypatch.setattr(situation_api, "update_coa_override", fake)
+        r = await async_client.post(
+            "/api/v1/agent/coa-post", json=_coa_post_body()
+        )
+        assert r.status_code == 500
 
 
 # ============ 任务终结（GET /api/v1/agent/task-complete）============
@@ -838,115 +965,6 @@ async def test_task_complete_dispatches_report_agent(async_client, monkeypatch):
     assert calls == ["42"]
 
 
-# ============ PUT /api/v1/agent/situation/{sid}/coa（指挥员修改后方案回写） ============
-
-
-async def test_coa_override_requires_auth(async_client):
-    r = await async_client.put(
-        "/api/v1/agent/situation/42/coa", json=_override_body()
-    )
-    assert r.status_code == 401
-
-
-async def test_coa_override_mismatch_sid_422(async_client):
-    from app.auth.deps import get_current_user
-    from app.main import app
-
-    app.dependency_overrides[get_current_user] = _ctx
-    try:
-        r = await async_client.put(
-            "/api/v1/agent/situation/41/coa", json=_override_body("42")
-        )
-        assert r.status_code == 422
-    finally:
-        app.dependency_overrides.pop(get_current_user, None)
-
-
-async def test_coa_override_not_found_404(async_client, monkeypatch):
-    from app.api.v1 import situation as situation_api
-    from app.auth.deps import get_current_user
-    from app.main import app
-
-    async def _none(sid):
-        return None
-
-    monkeypatch.setattr(situation_api, "get_coa_record", _none)
-    app.dependency_overrides[get_current_user] = _ctx
-    try:
-        r = await async_client.put(
-            "/api/v1/agent/situation/42/coa", json=_override_body()
-        )
-        assert r.status_code == 404
-        assert "不存在" in r.json()["msg"]
-    finally:
-        app.dependency_overrides.pop(get_current_user, None)
-
-
-async def test_coa_override_no_structured_400(async_client, monkeypatch):
-    """尚无生成方案（无 structured）→ 400：override 前提是已有方案。"""
-    from app.api.v1 import situation as situation_api
-    from app.auth.deps import get_current_user
-    from app.main import app
-
-    async def _record(sid):
-        return {"coa_structured_json": None,
-                "coa_override_json": None, "card_json": {}}
-
-    monkeypatch.setattr(situation_api, "get_coa_record", _record)
-    app.dependency_overrides[get_current_user] = _ctx
-    try:
-        r = await async_client.put(
-            "/api/v1/agent/situation/42/coa", json=_override_body()
-        )
-        assert r.status_code == 400
-        assert "尚无处置方案" in r.json()["msg"]
-    finally:
-        app.dependency_overrides.pop(get_current_user, None)
-
-
-async def test_coa_override_success_writes_and_pushes(async_client, monkeypatch):
-    """成功路径：写库 + 推帧刷新大屏（五键 override 透传）。"""
-    from app.agent.subagent.coa_agent import service as coa_service
-    from app.api.v1 import situation as situation_api
-    from app.auth.deps import get_current_user
-    from app.main import app
-
-    async def _get(sid):
-        return {"coa_structured_json": {"targetPlans": []},
-                "coa_override_json": None, "card_json": {}}
-
-    written: list[tuple[str, dict]] = []
-
-    async def _update(sid, override):
-        written.append((sid, override))
-        return True
-
-    pushed: list[str] = []
-
-    async def _refresh(sid):
-        pushed.append(sid)
-        return True
-
-    monkeypatch.setattr(situation_api, "get_coa_record", _get)
-    monkeypatch.setattr(situation_api, "update_coa_override", _update)
-    monkeypatch.setattr(coa_service, "refresh_override_and_publish", _refresh)
-    app.dependency_overrides[get_current_user] = _ctx
-    try:
-        r = await async_client.put(
-            "/api/v1/agent/situation/42/coa", json=_override_body()
-        )
-        assert r.status_code == 200
-        assert r.json()["data"] == {"dispatched": True, "situationId": "42"}
-        # 写库收到完整 override（五键透传）
-        assert len(written) == 1 and written[0][0] == "42"
-        assert written[0][1]["targetPlans"][0]["uuid"] == "T-17"
-        assert written[0][1]["targetPlans"][0]["softKill"]["unitName"] == "光电干扰系统"
-        assert written[0][1]["targetPlans"][0]["interceptLayers"][0]["layer"] == 2
-        assert pushed == ["42"]
-    finally:
-        app.dependency_overrides.pop(get_current_user, None)
-
-
 # ============ 专家评审回传（POST report-review）============
 
 
@@ -1012,7 +1030,8 @@ async def test_report_review_unknown_uuid_422(async_client, monkeypatch):
 
     async def _record(sid):
         return {
-            "coa_structured_json": {"targetPlans": [{"uuid": "T-17"}]},
+            "coa_structured_json": {"targetPlans": [
+                {"targetUuids": ["T-17"]}]},
             "coa_override_json": None,
             "card_json": {},
         }
@@ -1064,7 +1083,7 @@ async def test_report_review_not_found_and_success(async_client, monkeypatch):
     async def _record(sid):
         return {
             "coa_structured_json": {"targetPlans": [
-                {"uuid": "T-17"}, {"uuid": "T-01"}]},
+                {"targetUuids": ["T-17"]}, {"targetUuids": ["T-01"]}]},
             "coa_override_json": None,
             "card_json": {},
         }
@@ -1122,10 +1141,17 @@ async def test_coa_record_get_not_found_and_success(async_client, monkeypatch):
 
     async def _record(sid):
         return {
-            "coa_structured_json": {"targetPlans": [
-                {"uuid": "T-17", "policyNote": "p"}]},
-            "coa_override_json": {"targetPlans": [
-                {"uuid": "T-17", "policyNote": "改"}]},
+            "coa_structured_json": {"headline": "算子版方案",
+                                    "targetPlans": [
+                {"targetUuids": ["T-17"], "taskType": "intercept",
+                 "taskTypeLabel": "拦截", "planText": "算子原文",
+                 "equipments": []}]},
+            "coa_override_json": {"taskId": "101", "situationId": "42",
+                                  "headline": "指挥员定稿",
+                                  "targetPlans": [
+                {"targetUuids": ["T-17"], "taskType": "intercept",
+                 "taskTypeLabel": "拦截", "planText": "定稿改",
+                 "equipments": []}]},
             "expert_review": {"score": 4, "target_reviews": []},
             "card_json": {"headline": "h"},
         }
@@ -1134,10 +1160,11 @@ async def test_coa_record_get_not_found_and_success(async_client, monkeypatch):
     r = await async_client.get("/api/v1/agent/situation/42/coa")
     assert r.status_code == 200
     data = r.json()["data"]
-    # 四键直传（评审 UI 取 override ?? structured 为实际下发版）
+    # 四键直传（评审 UI 取 override ?? structured 为实际下发版；override 含 taskId 审计）
     assert data["situationId"] == "42"
-    assert data["structured"]["targetPlans"][0]["policyNote"] == "p"
-    assert data["override"]["targetPlans"][0]["policyNote"] == "改"
+    assert data["structured"]["targetPlans"][0]["planText"] == "算子原文"
+    assert data["override"]["taskId"] == "101"
+    assert data["override"]["targetPlans"][0]["planText"] == "定稿改"
     assert data["expert_review"]["score"] == 4
     assert "card_json" not in data
 

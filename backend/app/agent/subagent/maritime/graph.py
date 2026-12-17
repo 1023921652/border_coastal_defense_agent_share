@@ -259,8 +259,8 @@ async def _maybe_auto_coa(matrix: dict) -> None:
 
     逐目标等级判定（替代旧全局上跳+指数阈值）：matrix 任一目标
     threatLevel ∈ {high, severe} 即触发；全局冷却窗（300s）防持续高威胁
-    剧本每拍重算。suggestions/constraints 传空串 → service 单点路由
-    天然走纯算子链（自动链永不进 LLM）。
+    剧本每拍重算。suggestions 传空串 → service 单点路由天然走纯算子链
+    （自动链永不进 LLM）；扁平列表包成单组（组内共享弹药额度）。
     """
     global _last_auto_coa_ts
     now = time.monotonic()
@@ -281,7 +281,7 @@ async def _maybe_auto_coa(matrix: dict) -> None:
     from app.agent.subagent.coa_agent.service import generate_and_dispatch
 
     task = asyncio.create_task(
-        generate_and_dispatch(targets, "", ""),
+        generate_and_dispatch([targets], ""),
         name=f"coa-auto-{'-'.join(targets)}",
     )
     _AUTO_COA_TASKS.add(task)

@@ -5,8 +5,8 @@
 调用点不动。
 
 六个接口（系统间接口免鉴权，须部署层网络隔离；响应为统一信封
-``{"code":200,"message":"success","data":...}``——真实指控信封码 200，
-见 _unwrap_envelope）：
+``{"code":200,"msg":"success","data":...}``——成功码 200，见
+_unwrap_envelope）：
 - POST /api/v1/c2/situation      态势卡推送（maritime 研判链每轮）
 - POST /api/v1/c2/coa-result     处置方案结果推送（coa_agent 成功帧/error 帧）
 - POST /api/v1/c2/report-result  任务简报推送（report_agent 成功帧/error 帧）
@@ -143,8 +143,8 @@ def _normalize_scenario_polygons(data: dict) -> dict:
 def _unwrap_envelope(resp: httpx.Response) -> dict:
     """解 /api/v1/c2 统一信封：校验 code==200 后返回 data 字段（dict 形态）。
 
-    真实指控信封码为 200（模拟件 EnvelopeMiddleware 仍包 code=0，对接时
-    以真实端为准）；code!=200 / 非信封结构抛 ValueError，由调用方现有
+    信封成功码 200（模拟件 EnvelopeMiddleware 与真实指控同码）；
+    code!=200 / 非信封结构抛 ValueError，由调用方现有
     except 兜底（fetch 转 None / scenario、knowledge 回退本地真相源）。
     data 内多边形字段同步归一（三层 JSON 字符串 → 两层 list，见
     _normalize_scenario_polygons）。

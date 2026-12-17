@@ -489,8 +489,8 @@ class AssessSituationOutput(StrictModel):
 class DefenseUnit(StrictModel):
     """防御装备实体（知识图谱 unit 节点；range 单位 m，域 air|surface）"""
 
-    uid: str = Field(..., min_length=1, description="装备唯一编号 (如 'UNIT-CG-01')")
-    name: str = Field(..., min_length=1, description="装备名称 (如 '海警执法艇')")
+    uid: str = Field(..., min_length=1, description="装备唯一编号 (类编码，如 'UNIT-UAV')")
+    name: str = Field(..., min_length=1, description="装备名称 (如 '舰载侦察无人机')")
     kind: Literal["hard", "soft"] = Field(..., description="硬杀伤 / 软杀伤")
     domain: Literal["air", "surface"] = Field(..., description="适战域（air/surface）")
     asset: str = Field(..., description="驻扎/依托要地名称（坐标经 scenario.assets 匹配）")
@@ -598,96 +598,46 @@ class PlanGenerationInput(StrictModel):
     )
 
 
-class PlanSummary(StrictModel):
-    """全局方案分类统计概要"""
-
-    globalThreatLevel: str = Field(..., description="全局威胁等级")
-    globalLevelLabel: str = Field(..., description="全局威胁等级中文标签")
-    nTargets: int = Field(..., description="全局分析目标总数")
-    nIntercepted: int = Field(..., description="成功分配硬拦截资源的目标数")
-    nMonitored: int = Field(..., description="仅实施跟踪监视的目标数")
-    nConstrained: int = Field(..., description="资源/规则受限未能硬拦截的目标数")
-    nSkipped: int = Field(..., description="主动跳过不处置的目标数")
-    graphNodes: int = Field(..., description="知识图谱节点总数（units+capabilities+assets+targets）")
-    graphEdges: int = Field(..., description="知识图谱引用边总数（unit→capability/unit→asset/capability→engages）")
+# 任务类型枚举（接口文档 V2.0 契约：按文档字面值，"soft kill" 带空格）
+TASK_TYPES = ("monitor", "soft kill", "intercept", "none")
+# taskType → 中文标签（确定性映射单一真相源；backend 对 LLM 输出同款纠偏）
+TASK_TYPE_LABELS = {
+    "monitor": "监视",
+    "soft kill": "软杀伤",
+    "intercept": "拦截",
+    "none": "无",
+}
 
 
-class InterceptionItem(StrictModel):
-    """拦截/软杀伤分配项（softKill 与 interceptLayers 数组元素共用结构；distance 单位 m）"""
+class EquipmentItem(StrictModel):
+    """任务装备需求项（equipmentTypeCode 为知识库 uid 类编码，如 'UNIT-UAV'）"""
 
-    unitUid: str = Field(..., description="执行装备编号")
-    unitName: str = Field(..., description="执行装备名称")
-    unitKind: str = Field(..., description="装备杀伤类型（hard/soft）")
-    unitAsset: str = Field(..., description="装备依托要地")
-    capability: str = Field(..., description="调用能力名")
-    layer: int = Field(..., ge=0, le=3, description="防御层级（0 软杀伤先导 / 1 远程 / 2 中程 / 3 末端）")
-    layerName: str = Field(..., description="层级中文标签（软杀伤先导/第1层·远程/第2层·中程/第3层·末端）")
-    pkEffective: float = Field(..., ge=0.0, le=1.0, description="特征衰减校正后有效杀伤概率")
-    distance: float = Field(..., ge=0.0, description="发射时刻弹目距离 (m)")
-    launch: float = Field(..., ge=0.0, description="发射时刻偏移（s，≥ 装备反应时间）")
-    intercept: float = Field(..., ge=0.0, description="预计拦截时刻偏移 (s)；软杀伤 = launch")
-    feasible: bool = Field(..., description="时序/弹药/通道是否可行")
-    reason: str = Field(..., description="不可行原因（可行 = 空串）")
+    equipmentType: str = Field(..., min_length=1, description="装备类型名称（知识库 units[].name 中文名）")
+    equipmentTypeCode: str = Field(..., min_length=1, description="装备类型编码（知识库 units[].uid 原样，类编码无实例序号）")
+    domain: Literal["air", "surface"] = Field(..., description="装备作战区域（surface 水面 / air 空中）")
+    quantity: int = Field(..., ge=1, description="装备数量")
 
 
-class PlanAction(StrictModel):
-    """单目标行动指令结构（targetPlans[].actions 数组元素）"""
+class PlanTask(StrictModel):
+    """任务项（单目标或目标组的处置安排；接口文档 V2.0 tasks[].* 契约）"""
 
-    tOffsetS: int = Field(..., ge=0, description="相对起始时刻秒数")
-    actor: str = Field(..., description="执行装备名称")
-    actorUid: str = Field(..., description="执行装备编号")
-    action: str = Field(..., description="标准战术动作指令文本")
-    uuid: str = Field(..., description="动作关联的目标标识")
-
-
-class TargetPlanItem(StrictModel):
-    """逐目标方案项明细"""
-
-    uuid: str = Field(..., description="目标唯一标识")
-    intentLabel: str = Field(..., description="意图中文标签")
-    threatIndex: float = Field(..., ge=0.0, le=1.0, description="威胁指数")
-    threatLevelLabel: str = Field(..., description="威胁等级中文标签")
-    tcpa: float = Field(..., description="相遇剩余秒数 TCPA (s)")
-    policyNote: str = Field(..., description="意图策略匹配解释说明")
-    monitorOnly: bool = Field(..., description="是否仅监视跟踪（不暴露火力单元）")
-    assigned: bool = Field(..., description="是否成功分配防御资源")
-    skipReason: Optional[str] = Field(None, description="跳过处置或分配失败的具体原因")
-    softKill: Optional[InterceptionItem] = Field(None, description="软杀伤分配（可null）")
-    interceptLayers: List[InterceptionItem] = Field(default_factory=list, description="分层梯次硬拦截数组")
-    cumulativePk: float = Field(
-        0.0, ge=0.0, le=1.0, description="多层累计抗击成功率: 1 − Π(1 − Pkᵢ)"
+    targetUuids: List[str] = Field(..., min_length=1, description="本任务覆盖的目标批号列表（单目标或目标组）")
+    taskType: Literal["monitor", "soft kill", "intercept", "none"] = Field(
+        ..., description="任务类型：monitor 监视 / soft kill 软杀伤 / intercept 拦截 / none 无"
     )
-    actions: List[PlanAction] = Field(default_factory=list, description="单目标行动指令序列")
-
-
-class TimelineEvent(StrictModel):
-    """全场统一步调行动时间轴（按时刻升序；含监视目标 t=0 事件）"""
-
-    tOffsetS: int = Field(..., ge=0, description="相对起始时刻秒数")
-    uuid: str = Field(..., description="动作关联的目标标识")
-    actor: str = Field(..., description="执行主体装备/体系")
-    action: str = Field(..., description="标准战术动作指令文本")
-
-
-class ResourceUsageItem(StrictModel):
-    """防御资源占用审计（仅列出已调用的装备单元）"""
-
-    uid: str = Field(..., description="装备单元编号")
-    name: str = Field(..., description="装备单元名称")
-    kind: str = Field(..., description="装备杀伤类型（hard/soft）")
-    asset: str = Field(..., description="依托部署的防护要地名称")
-    used: int = Field(..., ge=1, description="本次方案消耗占用量（弹发/批次）")
-    magazine: int = Field(..., ge=-1, description="消耗后剩余库存（-1 不限）")
+    taskTypeLabel: str = Field(..., min_length=1, description="任务类型中文标签（监视/软杀伤/拦截/无，由 taskType 确定性映射）")
+    planText: str = Field(..., min_length=1, description="针对该目标或目标组的处置方案文本描述")
+    equipments: List[EquipmentItem] = Field(
+        default_factory=list, description="装备列表（装备类型、数量；monitor/none 通常为空数组）"
+    )
 
 
 class PlanGenerationOutput(StrictModel):
     """防御方案生成算子 输出参数 (Output)"""
 
-    summary: PlanSummary = Field(..., description="全局方案统计概要")
-    targetPlans: List[TargetPlanItem] = Field(..., description="逐目标方案项明细数组")
-    timeline: List[TimelineEvent] = Field(..., description="全场统一步调行动时间轴")
-    resourceUsage: List[ResourceUsageItem] = Field(..., description="防御资源占用明细")
-    planText: str = Field(..., description="中文决策方案报告全文")
+    tasks: List[PlanTask] = Field(
+        ..., min_length=1, description="逐目标处置方案任务列表（每一项为针对单目标或目标组的处置方案）"
+    )
 
 
 __all__ = [
@@ -715,12 +665,10 @@ __all__ = [
     "IntentPolicy",
     "DefenseKnowledge",
     "PlanGenerationInput",
-    "PlanSummary",
-    "InterceptionItem",
-    "PlanAction",
-    "TargetPlanItem",
-    "TimelineEvent",
-    "ResourceUsageItem",
+    "TASK_TYPES",
+    "TASK_TYPE_LABELS",
+    "EquipmentItem",
+    "PlanTask",
     "PlanGenerationOutput",
     # 枚举与常量
     "TargetTypeEnum",

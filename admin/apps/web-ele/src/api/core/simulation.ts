@@ -66,118 +66,61 @@ export namespace SimulationApi {
     [key: string]: any;
   }
 
-  // ============ 处置方案结构化数据（operator generate_defense_plan 六键；单位 m / s / m/s） ============
+  // ============ 处置方案结构化数据（tasks 新契约：算子输出 / coa-result 帧 / coa-post body / override 落库四处同构） ============
 
-  /** 拦截条目（operator InterceptionItem 同构；layer 0~3：0 软杀伤先导/1 远程/2 中程/3 末端） */
-  export interface InterceptionItem {
-    /** 拦截能力名（知识库 capabilities 键） */
-    capability?: string;
-    /** 距离 m */
-    distance?: number;
-    /** 可行性（false 时 reason 给原因） */
-    feasible?: boolean;
-    /** 拦截时刻（任务开始后偏移 s） */
-    intercept?: number;
-    /** 梯次层号 0~3 */
-    layer?: number;
-    /** 中文层名 */
-    layerName?: string;
-    /** 修正后拦截概率 */
-    pkEffective?: number;
-    reason?: string;
-    unitAsset?: string;
-    unitKind?: string;
-    unitName?: string;
-    unitUid?: string;
+  /** taskType → 确定性中文标签（backend TASK_TYPE_LABELS 镜像，非 LLM 自由发挥） */
+  export const TASK_TYPE_LABELS: Record<string, string> = {
+    intercept: '拦截',
+    monitor: '监视',
+    'soft kill': '软杀伤',
+    none: '无',
+  };
+
+  /** 任务项装备条目（equipmentType=units[].name；equipmentTypeCode=uid 类编码原样透传；domain：air 空中 / surface 水面） */
+  export interface EquipmentItem {
+    domain?: 'air' | 'surface';
+    /** 装备类型编码（知识库 units[].uid 类编码，如 UNIT-UAV） */
+    equipmentTypeCode?: string;
+    /** 装备类型名（知识库 units[].name） */
+    equipmentType?: string;
+    /** 数量 */
+    quantity?: number;
     [key: string]: any;
   }
 
-  /** 方案全局概览（operator summary 键） */
-  export interface PlanSummary {
-    globalLevelLabel?: string;
-    globalThreatLevel?: string;
-    graphEdges?: number;
-    graphNodes?: number;
-    nConstrained?: number;
-    nIntercepted?: number;
-    nMonitored?: number;
-    nSkipped?: number;
-    nTargets?: number;
-    [key: string]: any;
-  }
-
-  /** 逐目标行动指令（时序行动行） */
-  export interface TargetPlanAction {
-    action?: string;
-    actor?: string;
-    actorUid?: string;
-    tOffsetS?: number;
-    uuid?: string;
-  }
-
-  /** 逐目标处置安排（方案核心数据行） */
-  export interface TargetPlanItem {
-    actions?: TargetPlanAction[];
-    assigned?: boolean;
-    /** 累计拦截概率 */
-    cumulativePk?: number;
-    intentLabel?: string;
-    interceptLayers?: InterceptionItem[];
-    monitorOnly?: boolean;
-    policyNote?: string;
-    skipReason?: null | string;
-    /** 软杀伤/警告查证（单条；null=无） */
-    softKill?: InterceptionItem | null;
-    /** TCPA s（≤0 表示远离） */
-    tcpa?: number;
-    threatIndex?: number;
-    threatLevelLabel?: string;
-    uuid: string;
-    [key: string]: any;
-  }
-
-  /** 时间线行 */
-  export interface PlanTimelineItem {
-    action?: string;
-    actor?: string;
-    tOffsetS?: number;
-    uuid?: string;
-  }
-
-  /** 资源消耗行（magazine -1=不限） */
-  export interface ResourceUsageItem {
-    asset?: string;
-    kind?: string;
-    magazine?: number;
-    name?: string;
-    uid?: string;
-    used?: number;
-  }
-
-  /** 算子方案六键载荷（coa_result 帧 / agent_tasks.plan_json / PUT override 同构） */
-  export interface CoaPlanPayload {
+  /** 任务项（四方同构核心行；组任务 targetUuids 多项共享弹药额度） */
+  export interface PlanTask {
+    /** 装备清单（空数组=纯监视/无装备任务） */
+    equipments?: EquipmentItem[];
+    /** 任务级处置文本（必填） */
     planText?: string;
-    resourceUsage?: ResourceUsageItem[];
-    summary?: PlanSummary;
-    targetPlans?: TargetPlanItem[];
-    timeline?: PlanTimelineItem[];
+    /** monitor 监视 | soft kill 软杀伤 | intercept 拦截 | none 无 */
+    taskType?: 'intercept' | 'monitor' | 'none' | 'soft kill';
+    /** taskType 确定性映射标签 */
+    taskTypeLabel?: string;
+    /** 处置目标 uuid（非空；组任务如 ['T01','T02']） */
+    targetUuids?: string[];
     [key: string]: any;
   }
 
-  /** 方案帧（coa_result：方案五键成功 / error 降级；帧 type 由端点注入） */
+  /** 三键方案载荷 {situationId, headline, targetPlans}（override 落库多一 taskId 审计键） */
+  export interface CoaPlanPayload {
+    headline?: string;
+    situationId?: string;
+    targetPlans?: PlanTask[];
+    /** override 落库审计键（coa-post 写入；structured 版无） */
+    taskId?: string;
+    [key: string]: any;
+  }
+
+  /** 方案帧（coa_result 三键 / error 降级恰一；帧 type 由端点注入） */
   export interface CoaResult {
     /** 方案时间：服务端收帧时刻（北京时间 YYYY-MM-DD HH:MM:SS）；调用方自带时以其为准 */
     createTime?: string;
     error?: string;
     headline?: string;
-    planText?: string;
-    resourceUsage?: ResourceUsageItem[];
     situationId: string;
-    /** 帧来源："generate" 新生成（自动弹框）| "override" PUT 回写刷新（不重弹） */
-    source?: string;
-    summary?: PlanSummary;
-    targetPlans?: TargetPlanItem[];
-    timeline?: PlanTimelineItem[];
+    targetPlans?: PlanTask[];
     type: 'coa_result';
   }
 
@@ -321,22 +264,20 @@ export namespace SimulationApi {
     tick: number;
   }
 
-  /** 处置方案生成请求（POST /v1/agent/coa-request；目标 uuid 列表） */
+  /** 处置方案生成请求（POST /v1/agent/coa-request；6.2 异构目标列表） */
   export interface CoaRequestParams {
-    constraints?: string;
     suggestions?: string;
-    targets: string[];
+    /** 异构目标列表：str=单目标各成一组 / string[]=目标组（组内共享弹药额度） */
+    targets: Array<string | string[]>;
   }
 
-  /** 任务推送体（POST /v1/agent/task；taskId 指控侧生成，本端 localStorage 取号） */
-  export interface TaskPushParams {
-    /** `YYYY-MM-DD HH:MM:SS` 北京时间 */
-    createTime: string;
-    /** 指控侧生成的任务号（1~64 字符） */
-    taskId: string;
-    /** 定稿方案（override 优先） */
-    plan: CoaPlanPayload;
+  /** 方案任务下发体（POST /v1/agent/coa-post；无论是否调整过 3.3 推送的方案，下发任务时都调本端点） */
+  export interface CoaPostParams {
+    headline: string;
     situationId: string;
+    targetPlans: PlanTask[];
+    /** 指控侧生成的任务号（本端 localStorage 1~9999 循环取号；同 taskId 重推幂等覆盖） */
+    taskId: string;
   }
 }
 
@@ -374,17 +315,6 @@ export async function requestCoaApi(params: SimulationApi.CoaRequestParams) {
   );
 }
 
-/** 指挥员修改后方案回写（五键整包覆盖 coa_override_json + 推帧刷新大屏） */
-export async function updateCoaApi(
-  sid: string,
-  override: SimulationApi.CoaPlanPayload,
-) {
-  return requestClient.put<{ dispatched: boolean; situationId: string }>(
-    `/v1/agent/situation/${sid}/coa`,
-    { situationId: sid, ...override },
-  );
-}
-
 /** 拉取防御知识库（装备/能力清单，方案展示单位换算来源；
  *  data 直达业务体，无 version 双层嵌套（3.5.6）） */
 export async function fetchKnowledgeApi() {
@@ -393,10 +323,11 @@ export async function fetchKnowledgeApi() {
   );
 }
 
-/** 任务推送（指控下发任务：按 taskId upsert 落库 + 回显） */
-export async function pushTaskApi(params: SimulationApi.TaskPushParams) {
-  return requestClient.post<{ ok: boolean; taskId: string }>(
-    '/v1/agent/task',
+/** 方案任务下发（6.4 coa-post：override + agent_tasks 落库 + 回环推三键帧
+ *  刷新大屏；同 taskId 重推幂等覆盖，简报表列保留） */
+export async function postCoaTaskApi(params: SimulationApi.CoaPostParams) {
+  return requestClient.post<{ ok: boolean }>(
+    '/v1/agent/coa-post',
     params,
   );
 }

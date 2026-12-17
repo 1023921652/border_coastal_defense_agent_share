@@ -1,7 +1,7 @@
 """统一响应信封契约测试（/api/v1/c2/* 与 /api/v1/agent/*）。
 
 锁定（见 app/api/envelope.py 与 backend/docs/api-envelope.md）：
-- 成功：{"code": 200, "msg": "操作成功！", "data": <原业务体>}（真实指控信封对齐）
+- 成功：{"code": 200, "msg": "success", "data": <原业务体>}（真实指控信封对齐）
 - 失败：真实 4xx/5xx 状态码 + {"code": <5位业务码>, "msg", "data": null（或明细）}
 - 分流不串：/v1/chat 仍为 OpenAI {"error"} 体；voice WS 仍走 /api/v3 且 close code 不变
 """
@@ -28,7 +28,7 @@ async def test_success_envelope_card_push(async_client):
     body = r.json()
     assert set(body) == {"code", "msg", "data"}
     assert body["code"] == 200
-    assert body["msg"] == "操作成功！"
+    assert body["msg"] == "success"
     assert body["data"]["ok"] is True
     assert isinstance(body["data"]["seq"], int)
 

@@ -7,7 +7,7 @@ degradedTargets/type 等全透传）。校验失败 422 → 信封 40001。
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Annotated, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -51,14 +51,36 @@ class SituationCardPush(BaseModel):
         return self
 
 
-class CoaResultPush(BaseModel):
-    """方案结果推送体（接口文档 V1.0 3.3.4：算子 generate_defense_plan 7.3
-    原文六键直推）。
+class EquipmentPush(BaseModel):
+    """任务装备清单项（7.3：equipmentType 中文名 / equipmentTypeCode=知识库
+    uid 类编码原样 / domain 适战域 / quantity≥1）。"""
 
-    成功帧七键完整（headline + summary/targetPlans/timeline/resourceUsage/
-    planText 由算子输出透传）；error 帧仅 situationId+error（自有扩展）。
-    source 标识帧来源，前端据此决定是否自动弹方案模态框（"generate" 自动弹 /
-    "override" 不重弹）。situationId 同 3.1.4 口径：1~9999 纯数字。
+    equipmentType: str = Field(min_length=1)
+    equipmentTypeCode: str = Field(min_length=1)
+    domain: Literal["air", "surface"]
+    quantity: int = Field(ge=1)
+
+
+class TargetPlanPush(BaseModel):
+    """任务项（7.3 tasks[] 契约；与算子输出 / coa-post body / override 落库
+    四处同构）。"""
+
+    targetUuids: list[Annotated[str, Field(min_length=1, max_length=64)]] = Field(
+        min_length=1, description="目标 uuid（组任务多元素）"
+    )
+    taskType: Literal["monitor", "soft kill", "intercept", "none"]
+    taskTypeLabel: str = Field(min_length=1)
+    planText: str = Field(min_length=1)
+    equipments: list[EquipmentPush] = Field(default_factory=list)
+
+
+class CoaResultPush(BaseModel):
+    """方案结果推送体（接口文档 3.3：三键帧 {situationId, headline,
+    targetPlans}）。
+
+    成功帧三键（targetPlans 任务项 7.3 结构逐项校验——不合规 422→40001）；
+    error 帧仅 situationId+error（自有扩展）。端点幂等：同内容帧重推不重复
+    入 events（state 层比对短路）。situationId 同 3.1.4 口径：1~9999 纯数字。
     """
 
     model_config = ConfigDict(extra="allow")
@@ -66,29 +88,19 @@ class CoaResultPush(BaseModel):
     situationId: str = Field(min_length=1, max_length=4, pattern=r"^[0-9]+$")
     headline: Optional[str] = None
     error: Optional[str] = None
-    summary: Optional[dict] = None
-    targetPlans: Optional[list] = None
-    timeline: Optional[list] = None
-    resourceUsage: Optional[list] = None
-    planText: Optional[str] = None
-    source: Optional[str] = None
+    targetPlans: Optional[list[TargetPlanPush]] = None
 
     @model_validator(mode="after")
     def _payload_or_error(self) -> "CoaResultPush":
-        """error 与方案六键互斥；成功帧 headline 必填非空（3.3.4 必填列）。"""
+        """error 与方案字段互斥；成功帧 headline + targetPlans 必填非空。"""
         if not 1 <= int(self.situationId) <= 9999:
             raise ValueError("situationId 须为 1~9999 纯数字")
         if self.error is not None:
-            if any(
-                v is not None
-                for v in (self.summary, self.targetPlans, self.timeline,
-                          self.resourceUsage, self.planText)
-            ):
+            if self.targetPlans is not None or self.headline is not None:
                 raise ValueError("error 帧不得携带方案字段")
             return self
-        for name in ("summary", "targetPlans", "timeline", "resourceUsage", "planText"):
-            if getattr(self, name) is None:
-                raise ValueError(f"成功帧缺少方案字段 {name}")
+        if self.targetPlans is None or not self.targetPlans:
+            raise ValueError("成功帧缺少 targetPlans")
         if not self.headline:
             raise ValueError("成功帧缺少 headline")
         return self

@@ -32,7 +32,7 @@ async def test_endpoints_no_auth_envelope(async_client):
     body = r.json()
     assert set(body) == {"code", "msg", "data"}
     assert body["code"] == 200
-    assert body["msg"] == "操作成功！"
+    assert body["msg"] == "success"
     # 模拟件与真实指控数据结构同步：多边形字段为三层 JSON 字符串
     # （"[[[lon,lat],...]]"），loads 剥集合层后与真相源两层格式一致
     data = body["data"]

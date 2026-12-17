@@ -142,8 +142,8 @@ class Scenario(_StrictModel):
 class DefenseUnit(_StrictModel):
     """防御装备实体（知识图谱 unit 节点；range 单位 m，域 air|surface）"""
 
-    uid: str = Field(..., min_length=1, description="装备唯一编号 (如 'UNIT-CG-01')")
-    name: str = Field(..., min_length=1, description="装备名称 (如 '海警执法艇')")
+    uid: str = Field(..., min_length=1, description="装备类编码 (如 'UNIT-UAV')")
+    name: str = Field(..., min_length=1, description="装备名称 (如 '舰载侦察无人机')")
     kind: Literal["hard", "soft"] = Field(..., description="硬杀伤 / 软杀伤")
     domain: Literal["air", "surface"] = Field(..., description="适战域（air/surface）")
     asset: str = Field(..., description="驻扎/依托要地名称（坐标经 scenario.assets 匹配）")
@@ -301,18 +301,13 @@ DEFAULT_SCENARIO: dict = {
 # 登临检查=3 末端（执法场景无远程火力，layer 1 空）。
 DEFAULT_DEFENSE_KNOWLEDGE: dict = {
     "units": [
-        # 海警执法艇（指挥母船）：23kn≈12m/s，登检/通告处置批次 4
-        {"uid": "UNIT-CG-01", "name": "海警执法艇", "kind": "hard", "domain": "surface",
-         "asset": "值班警戒锚地", "capabilities": ["VHF双语通告", "抵近引导", "登临检查"],
-         "range": 12000.0, "reaction": 120.0, "interceptSpeed": 12.0,
-         "magazine": 4, "simultaneous": 2},
         # 舰载侦察无人机（大疆 M300 RTK·H20T 吊舱）：~82km/h≈23m/s，软杀伤瞬时
-        {"uid": "UNIT-UAV-01", "name": "舰载侦察无人机", "kind": "soft", "domain": "air",
+        {"uid": "UNIT-UAV", "name": "舰载侦察无人机", "kind": "soft", "domain": "air",
          "asset": "值班警戒锚地", "capabilities": ["红外广域搜索", "抵近成像侦察", "LED照明警告"],
          "range": 15000.0, "reaction": 30.0, "interceptSpeed": 0.0,
          "magazine": 6, "simultaneous": 2},
         # 无人拦截艇（云洲 L30·光电转塔+声光警告器）：30kn≈15m/s
-        {"uid": "UNIT-USV-01", "name": "无人拦截艇", "kind": "hard", "domain": "surface",
+        {"uid": "UNIT-USV", "name": "无人拦截艇", "kind": "hard", "domain": "surface",
          "asset": "值班警戒锚地",
          "capabilities": ["声光警告驱离", "航线封堵拦截", "S形航线压缩截停", "引导停船管控"],
          "range": 8000.0, "reaction": 60.0, "interceptSpeed": 15.0,

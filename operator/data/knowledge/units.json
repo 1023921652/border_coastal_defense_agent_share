@@ -1,20 +1,7 @@
 {
   "units": [
     {
-      "uid": "UNIT-CG-01",
-      "name": "海警执法艇",
-      "kind": "hard",
-      "domain": "surface",
-      "asset": "值班警戒锚地",
-      "capabilities": ["VHF双语通告", "抵近引导", "登临检查"],
-      "range": 12000.0,
-      "reaction": 120.0,
-      "interceptSpeed": 12.0,
-      "magazine": 4,
-      "simultaneous": 2
-    },
-    {
-      "uid": "UNIT-UAV-01",
+      "uid": "UNIT-UAV",
       "name": "舰载侦察无人机",
       "kind": "soft",
       "domain": "air",
@@ -27,7 +14,7 @@
       "simultaneous": 2
     },
     {
-      "uid": "UNIT-USV-01",
+      "uid": "UNIT-USV",
       "name": "无人拦截艇",
       "kind": "hard",
       "domain": "surface",

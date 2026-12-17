@@ -1,20 +1,18 @@
-"""处置方案与任务链 HTTP 入口（接口文档 V1.0 6.3/6.4/6.5）。
+"""处置方案与任务链 HTTP 入口（接口文档 6.2/6.4/6.5）。
 
 方案生成入口之一（另一入口为主控对话 route_to_coa @tool，自动研判
 威胁跃变为第三入口）：admin「指控平台仿真」页「生成方案」按钮确认后
-下发 ``POST /api/v1/agent/coa-request``（目标 uuid 列表）。结果经
-``POST /api/v1/c2/coa-result`` 端点回流（c2 客户端推送入
-/api/v1/c2/state，admin 轮询展示）。
+下发 ``POST /api/v1/agent/coa-request``（targets 目标/目标组异构列表
++ suggestions）。结果经 ``POST /api/v1/c2/coa-result`` 端点回流（c2
+客户端推送入 /api/v1/c2/state，admin 轮询展示）。
 
-指挥员编辑链路：``PUT /api/v1/agent/situation/{sid}/coa`` 回写修改后
-方案（与算子方案同构五键，同行覆盖 coa_override_json）+ 推 coa_result
-帧刷新大屏。
-
-任务链（V1.0 6.4/6.5）：
-- ``POST /api/v1/agent/task`` 指控下发任务推送——**taskId 由指控载荷
-  携带**（backend 校验后按 taskId upsert 落库回显，不取号；同 taskId
-  重推覆盖 plan_json/create_time，report 列保留）。同步推送无人协同
-  平台本期不实现（文档第 4 章空，转发点预留 no-op 注释）。
+任务链（6.4/6.5）：
+- ``POST /api/v1/agent/coa-post`` 方案任务下发——指控员下发任务时调用
+  （无论是否调整过 3.3 推送的方案）。**taskId 由指控侧生成**（admin
+  本地取号 1~9999 循环 / 真实指控系统自有编号体系），backend 按 taskId
+  upsert 落库（同 taskId 重推覆盖，report 列保留）+ override 落库（含
+  taskId 审计）+ c2 客户端回环推三键帧刷新大屏（失败仅 WARN——DB 是
+  真相源）。
 - ``GET /api/v1/agent/task-complete?taskId=`` 任务终结通知（预校验任务
   存在 404 快速失败后 fire-and-forget 激活文书与报告生成智能体，简报
   经 report_result 帧回流 admin 模态框）。
@@ -23,30 +21,30 @@
 - ``GET /api/v1/agent/situation/{sid}/coa`` 回读方案与已评审内容（评审
   弹窗刷新/回看的数据源，MySQL 真相源）。响应统一信封见 app/api/envelope.py。
 
-鉴权：coa-request / task / task-complete / report-review / GET coa 端点
-免鉴权（系统间接口，须部署层网络隔离；认证预留本期不实现）；PUT coa
-保留 CurrentUser（指挥员内部操作，admin 携 token）。
+鉴权：本文件端点全部免鉴权（系统间接口，须部署层网络隔离；认证预留
+本期不实现）。
 
-防御语义：targets 逐元素 strip（全空 422）；suggestions/constraints 由
-pydantic 声明 str 类型兜底，strip + 截断 500/300 字；create_task
-fire-and-forget 入 _COA_TASKS/_REPORT_TASKS 防 GC。
+防御语义：targets 异构元素逐层 strip（空白/空组/跨组重复 422→40001）；
+suggestions 由 pydantic 声明 str 类型兜底，strip + 截断 500 字；
+create_task fire-and-forget 入 _COA_TASKS/_REPORT_TASKS 防 GC。
 """
 from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime
-from typing import Any, Literal, Optional
+from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    field_validator,
     model_validator,
 )
 
-from app.auth.deps import CurrentUser
+from app.core.time import now_bj_naive
+from app.simulation.schemas import TargetPlanPush
 from app.situation.repository import (
     get_coa_record,
     get_task,
@@ -66,11 +64,8 @@ _COA_TASKS: set[asyncio.Task] = set()
 # fire-and-forget 简报生成任务集（防 GC；结果经 report-result 端点回流）
 _REPORT_TASKS: set[asyncio.Task] = set()
 
-# 值班员处置指令/约束上限（与前端输入 maxlength 对齐；服务端兜底防滥用）
+# 值班员处置指令上限（与前端输入 maxlength 对齐；服务端兜底防滥用）
 _SUGGESTION_MAX_CHARS = 500
-_CONSTRAINTS_MAX_CHARS = 300
-
-_DATETIME_FMT = "%Y-%m-%d %H:%M:%S"
 
 
 def _on_coa_task_done(task: asyncio.Task) -> None:
@@ -86,21 +81,31 @@ def _on_report_task_done(task: asyncio.Task) -> None:
 
 
 class CoaRequestIn(BaseModel):
-    """HTTP coa-request 请求体（admin 仿真页消费，接口文档 6.3）。
+    """HTTP coa-request 请求体（admin 仿真页消费，接口文档 6.2）。
 
-    targets 为目标 uuid 列表（研判卡片 targets[].uuid）；键名 suggestions/
-    constraints 按文档（服务内部与算子追加段消费）。
+    targets 为目标/目标组异构列表：元素 str=单目标 uuid（研判卡片
+    targets[].uuid），list[str]=目标组（组内单次算子调用共享弹药额度）。
     """
 
-    targets: list[str] = Field(min_length=1, max_length=50)
+    targets: list[str | list[str]] = Field(min_length=1, max_length=50)
     suggestions: str = ""
-    constraints: str = ""
 
     @model_validator(mode="after")
     def _targets_non_blank(self) -> "CoaRequestIn":
-        cleaned = [t.strip() for t in self.targets if t and t.strip()]
-        if not cleaned:
-            raise ValueError("targets 须含至少一个非空白目标 uuid")
+        """逐元素清洗：str strip 非空；组非空且内部 strip 非空；跨元素
+        uuid 全局去重（同一目标不得重复出现在单目标/组之间）。"""
+        cleaned: list[str | list[str]] = []
+        seen: set[str] = set()
+        for item in self.targets:
+            group = [item] if isinstance(item, str) else item
+            stripped = [str(g).strip() for g in group]
+            if not stripped or any(not g for g in stripped):
+                raise ValueError("targets 元素与组内 uuid 均须非空白")
+            for g in stripped:
+                if g in seen:
+                    raise ValueError(f"目标 uuid 跨元素重复：{g}")
+                seen.add(g)
+            cleaned.append(stripped[0] if isinstance(item, str) else stripped)
         self.targets = cleaned
         return self
 
@@ -113,91 +118,125 @@ async def coa_request_http(payload: CoaRequestIn) -> dict:
     端点回流 coa_result 帧（admin 仿真页按帧消费弹方案模态框）。
     """
     suggestions = payload.suggestions.strip()[:_SUGGESTION_MAX_CHARS]
-    constraints = payload.constraints.strip()[:_CONSTRAINTS_MAX_CHARS]
+    flat = [g if isinstance(g, str) else "-".join(g) for g in payload.targets]
     logger.info(
-        "[situation-http] coa_request targets=%s caller=anonymous "
-        "suggestions=%d字 constraints=%d字",
-        payload.targets, len(suggestions), len(constraints),
+        "[situation-http] coa_request targets=%s caller=anonymous suggestions=%d字",
+        flat, len(suggestions),
     )
 
     # 延迟 import 断环：api 层 → service → 算子客户端
     from app.agent.subagent.coa_agent.service import generate_and_dispatch
 
     task = asyncio.create_task(
-        generate_and_dispatch(payload.targets, suggestions, constraints),
-        name=f"coa-http-{'-'.join(payload.targets)}",
+        generate_and_dispatch(payload.targets, suggestions),
+        name=f"coa-http-{'-'.join(flat)}",
     )
     _COA_TASKS.add(task)
     task.add_done_callback(_on_coa_task_done)
     return {"dispatched": True}
 
 
-# ============ 任务推送（V1.0 6.4：指控下发任务） ============
+# ============ 任务下发（coa-post，接口 6.4：指控员下发任务） ============
 
 
-class TaskPlanPush(BaseModel):
-    """任务定稿方案（指控侧方案模态框「下发任务」提交的定稿版）。
+class CoaPostIn(BaseModel):
+    """方案任务下发体（接口文档 6.4：无论指控员是否调整过 3.3 推送的
+    方案，下发任务时都调本端点）。
 
-    与算子方案六键同构；宽松校验透传落库（plan_json 原文是简报取材
-    真相源），extra=allow 容忍字段演进。
-    """
-
-    model_config = ConfigDict(extra="allow")
-
-    headline: Optional[str] = None
-    summary: Optional[dict] = None
-    targetPlans: Optional[list] = None
-    timeline: Optional[list] = None
-    resourceUsage: Optional[list] = None
-    planText: Optional[str] = None
-
-
-class TaskPush(BaseModel):
-    """任务推送体（POST /api/v1/agent/task，接口文档 6.4）。
-
-    taskId 由指控侧生成（admin 本地取号 1~9999 循环 / 真实指控系统
-    自有编号体系），backend 只校验回显不取号。createTime 为北京时间
-    表格格式字符串。
+    targetPlans 与算子输出/coa-result 帧/override 落库四处同构
+    （TargetPlanPush 逐项校验，不合规 422→信封 40001）。幂等：同 taskId
+    重推覆盖，简报表列保留。
     """
 
     taskId: str = Field(min_length=1, max_length=64)
-    situationId: str = Field(min_length=1, max_length=16)
-    createTime: str
-    plan: TaskPlanPush
+    situationId: str = Field(min_length=1, max_length=4, pattern=r"^[0-9]+$")
+    headline: str = Field(min_length=1, max_length=60)
+    targetPlans: list[TargetPlanPush] = Field(min_length=1)
+
+    @field_validator("taskId")
+    @classmethod
+    def _task_id_not_blank(cls, v: str) -> str:
+        # 纯空白 taskId 落库后永远无法终结（task-complete 侧 strip 即拒），
+        # 入口统一 strip 拒绝 + 归一（与 task-complete 语义对齐）
+        v = v.strip()
+        if not v:
+            raise ValueError("taskId 不能为空白")
+        return v
 
     @model_validator(mode="after")
-    def _check_create_time(self) -> "TaskPush":
-        try:
-            datetime.strptime(self.createTime, _DATETIME_FMT)
-        except ValueError as e:
-            raise ValueError(f"createTime 须为 {_DATETIME_FMT} 格式") from e
+    def _check_sid(self) -> "CoaPostIn":
+        """situationId 1~9999 循环取号口径（同态势卡/coa-result）。"""
+        if not 1 <= int(self.situationId) <= 9999:
+            raise ValueError("situationId 须为 1~9999 纯数字")
         return self
 
 
-@router.post("/api/v1/agent/task")
-async def task_push_http(payload: TaskPush) -> dict:
-    """任务推送（指控下发任务时调用；免鉴权，须部署层网络隔离）。
+@router.post("/api/v1/agent/coa-post")
+async def coa_post_http(payload: CoaPostIn) -> dict:
+    """方案任务下发（免鉴权，须部署层网络隔离）。
 
-    按 taskId upsert 落库（同 taskId 重推覆盖 situation_id/plan_json/
-    create_time，report 列保留——简报对既往执行负责）+ 回显 taskId。
-    无人协同平台转发本期不实现（文档第 4 章空；落地时在此追加转发调用）。
+    三步（落库失败 500 不静默，对齐任务链铁律）：
+    ① override 落库（含 taskId 审计；卡片行不存在 404——态势可能已被
+       顶替）；
+    ② agent_tasks 按 taskId upsert（plan_json 三键，简报取材真相源；
+       同 taskId 重推覆盖 plan_json/create_time，report_md/report_at
+       保留——简报对既往执行负责）；
+    ③ c2 客户端回环推 coa-result 三键帧入 state（大屏刷新；复用端点
+       归一化/createTime 盖章/幂等短路；失败仅 WARN——DB 是真相源，
+       下一拍轮询自然刷新）。
     """
-    # 同步推送无人协同平台：接口文档第 4 章预留，本期 no-op
-    logger.info(
-        "[situation-http] task_push taskId=%s situationId=%s caller=anonymous",
-        payload.taskId, payload.situationId,
-    )
+    sid = payload.situationId
     try:
+        record = await get_coa_record(sid)
+    except Exception:  # noqa: BLE001 —— 预校验查询故障走 500（快速失败）
+        logger.exception("[situation-http] coa-post 预校验查询失败 sid=%s", sid)
+        raise HTTPException(status_code=500, detail="态势记录查询失败，请稍后重试")
+    if record is None:
+        raise HTTPException(status_code=404, detail="态势记录不存在或已过期")
+
+    target_plans = [tp.model_dump() for tp in payload.targetPlans]
+    override = {
+        "taskId": payload.taskId,
+        "situationId": sid,
+        "headline": payload.headline,
+        "targetPlans": target_plans,
+    }
+    plan_json = {
+        "situationId": sid,
+        "headline": payload.headline,
+        "targetPlans": target_plans,
+    }
+    try:
+        ok = await update_coa_override(sid, override)
+        if not ok:
+            raise RuntimeError("override 写入未命中行")
         await upsert_task(
             task_id=payload.taskId,
-            situation_id=payload.situationId,
-            plan_json=payload.plan.model_dump(),
-            create_time=datetime.strptime(payload.createTime, _DATETIME_FMT),
+            situation_id=sid,
+            plan_json=plan_json,
+            create_time=now_bj_naive(),
         )
     except Exception:  # noqa: BLE001 —— 落库是本端点核心语义
-        logger.exception("[situation-http] task_push 落库失败 taskId=%s", payload.taskId)
+        logger.exception("[situation-http] coa_post 落库失败 taskId=%s sid=%s",
+                         payload.taskId, sid)
         raise HTTPException(status_code=500, detail="任务落库失败，请稍后重试")
-    return {"ok": True, "taskId": payload.taskId}
+
+    logger.info(
+        "[situation-http] coa_post taskId=%s sid=%s headline=%s tasks=%d caller=anonymous",
+        payload.taskId, sid, payload.headline, len(target_plans),
+    )
+
+    # 延迟 import 断环（同 coa_request_http）：回环推帧刷新大屏（失败仅 WARN）
+    from app.c2 import client as c2
+
+    frame = {"situationId": sid, "headline": payload.headline,
+             "targetPlans": target_plans}
+    if not await c2.push_coa_result(frame):
+        logger.warning(
+            "[situation-http] coa-post 帧推送失败（写库已成功）taskId=%s sid=%s",
+            payload.taskId, sid,
+        )
+    return {"ok": True}
 
 
 # ============ 任务终结（V1.0 6.5：task-complete → 简报） ============
@@ -234,75 +273,16 @@ async def task_complete_http(taskId: str = Query(min_length=1, max_length=64)) -
     return {"ok": True}
 
 
-# ============ 指挥员修改后方案回写（PUT override） ============
-
-
-class CoaOverrideIn(BaseModel):
-    """指挥员修改后方案提交体（与算子方案五键同构，同行覆盖
-    coa_override_json）。
-
-    extra=allow 宽松透传——指挥员有最高决策权，backend 不强校验装备/
-    弹药约束；展示类字段由前端原样回传。定稿版作为 POST /agent/task 的
-    plan 载荷下发。"""
-
-    model_config = ConfigDict(extra="allow")
-
-    situationId: str = Field(min_length=1, max_length=16)
-    summary: Optional[dict] = None
-    targetPlans: Optional[list] = None
-    timeline: Optional[list] = None
-    resourceUsage: Optional[list] = None
-    planText: Optional[str] = None
-
-
-@router.put("/api/v1/agent/situation/{sid}/coa")
-async def coa_override_http(
-    sid: str, payload: CoaOverrideIn, ctx: CurrentUser
-) -> dict:
-    """指挥员修改后方案回写（同行覆盖 coa_override_json）+ 推 coa_result 帧刷新大屏。
-
-    写库成功即 200（推送失败仅 WARN——写库是真相源，大屏下一拍轮询自然刷新）；
-    行不存在 404（态势可能已被顶替）；尚无生成方案 400（修改的前提是已有
-    方案）；路径 sid 与 body 不一致 422。
-    """
-    if sid != payload.situationId:
-        raise HTTPException(status_code=422, detail="路径 sid 与 body.situationId 不一致")
-
-    record = await get_coa_record(sid)
-    if record is None:
-        raise HTTPException(status_code=404, detail="态势记录不存在或已过期")
-    if not record.get("coa_structured_json"):
-        raise HTTPException(status_code=400, detail="该态势尚无处置方案，不能修改")
-
-    override = payload.model_dump()
-    logger.info(
-        "[situation-http] coa_override sid=%s eid=%s uid=%s",
-        sid, ctx.tenant_id, ctx.user_id,
-    )
-
-    try:
-        ok = await update_coa_override(sid, override)
-    except Exception:  # noqa: BLE001 —— SQL 故障走 500（写库是本端点核心语义）
-        logger.exception("[situation-http] override 写库失败 sid=%s", sid)
-        raise HTTPException(status_code=500, detail="回写数据库失败，请稍后重试")
-    if not ok:
-        raise HTTPException(status_code=500, detail="回写未命中行")
-
-    # 延迟 import 断环（同 coa_request_http）：推帧刷新大屏（失败仅 WARN）
-    from app.agent.subagent.coa_agent.service import refresh_override_and_publish
-
-    if not await refresh_override_and_publish(sid):
-        logger.warning("[situation-http] override 帧推送失败 sid=%s（写库已成功）", sid)
-
-    return {"dispatched": True, "situationId": sid}
+# ============ 方案回读 ============
 
 
 @router.get("/api/v1/agent/situation/{sid}/coa")
 async def coa_record_http(sid: str) -> dict:
     """处置方案与专家评审回读（评审弹窗刷新/回看数据源；免鉴权，认证预留）。
 
-    MySQL 真相源直传四键：structured（算子生成版五键）/ override（指挥员
-    修改版，None=未修改）/ expert_review（已评审内容，None=未评审）。
+    MySQL 真相源直传四键：structured（算子生成版 {situationId, headline,
+    targetPlans}）/ override（coa-post 下发版，含 taskId 审计，
+    None=未下发）/ expert_review（已评审内容，None=未评审）。
     卡片不存在 404（态势可能已被顶替）；查询故障 500。评审 UI 的方案
     展示取 override ?? structured（实际下发版）。
     """
@@ -404,9 +384,10 @@ async def report_review_http(payload: ExpertReviewIn) -> dict:
     plan = record.get("coa_override_json") or record.get("coa_structured_json")
     if not plan:
         raise HTTPException(status_code=400, detail="该态势尚无处置方案，不能评审")
-    plan_uuids = {
-        tp.get("uuid") for tp in (plan.get("targetPlans") or []) if isinstance(tp, dict)
-    }
+    plan_uuids: set[str] = set()
+    for tp in (plan.get("targetPlans") or []):
+        if isinstance(tp, dict):
+            plan_uuids.update(tp.get("targetUuids") or ())
     unknown = [item.uuid for item in payload.target_reviews if item.uuid not in plan_uuids]
     if unknown:
         raise HTTPException(
