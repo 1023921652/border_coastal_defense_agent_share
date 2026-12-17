@@ -416,8 +416,8 @@ class Settings(BaseSettings):
 
     # ============ 指控平台 C2（Command and Control，C2） 接口客户端（app/agent/tool/_shared/c2.py）============
     # 当前指向本服务的指控平台模拟（app/simulation）；真实指控系统对接时只改 base_url
-    # c2_base_url: str = "http://127.0.0.1:8000"
-    c2_base_url: str = "http://192.168.139.39:10010"
+    c2_base_url: str = "http://127.0.0.1:8000"
+    # c2_base_url: str = "http://192.168.139.39:10010"
     c2_connect_timeout_sec: float = 3.0   # 连不上快速失败（回环 localhost 近乎即时）
     c2_request_timeout_sec: float = 10.0  # read：模拟端点纯内存写，放宽防偶发抖动
 

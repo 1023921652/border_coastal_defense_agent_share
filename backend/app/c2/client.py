@@ -233,8 +233,8 @@ async def _post_once_inner(endpoint: str, payload: dict) -> tuple[bool, dict]:
 async def push_situation(card: dict) -> bool:
     """态势卡推送（maritime 研判链每轮，V1.0 3.1.5 载荷）。失败 WARN 返
     False——与旧 Redis publish 失败仅 WARN 语义等价，落库主链路不受影响。"""
-    # return await _post_once("/api/v1/c2/situation", card)
-    return await _post_once("/defense/agent/situationCard", card)
+    return await _post_once("/api/v1/c2/situation", card)
+    # return await _post_once("/defense/agent/situationCard", card)
 
 async def push_coa_result(envelope: dict) -> bool:
     """方案结果帧推送（成功帧/error 帧共用，envelope 含 type 键）。失败 WARN
@@ -295,8 +295,8 @@ async def aget_scenario() -> dict:
         t0 = time.perf_counter()
         try:
             client = await get_c2_client()
-            # resp = await client.get("/api/v1/c2/scenario")
-            resp = await client.get("/defense/agent/scenario")
+            resp = await client.get("/api/v1/c2/scenario")
+            # resp = await client.get("/defense/agent/scenario")
             resp.raise_for_status()
             _scenario_cache = _unwrap_envelope(resp)
             recorder.record_span(

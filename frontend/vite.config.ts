@@ -1,4 +1,4 @@
-import { defineConfig } from 'vite'
+import { defineConfig, loadEnv } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import AutoImport from 'unplugin-auto-import/vite'
 import Components from 'unplugin-vue-components/vite'
@@ -10,6 +10,12 @@ import { resolve } from 'node:path'
 // - `vite build --mode lib`：library mode（输出 dist/defense-assistant.[js|css] 供宿主嵌入）
 export default defineConfig(({ mode }) => {
   const isLib = mode === 'lib'
+  // backend 地址单一来源 .env（VITE_BACKEND_ORIGIN）：dev proxy 反代目标，
+  // 改 ip/port 只改 .env 不动代码；src 运行时不消费（运行时 base 走 VITE_API_URL）。
+  // 默认 127.0.0.1 而非 localhost：node/vite 优先把 localhost 解析为 IPv6 ::1，
+  // backend 常绑 0.0.0.0（仅 IPv4）会导致 proxy 502
+  const env = loadEnv(mode, process.cwd(), '')
+  const backendOrigin = env.VITE_BACKEND_ORIGIN || 'http://127.0.0.1:8000'
 
   return {
     // lib 产物面向纯浏览器 <script> 引入：内嵌依赖（pinia/element-plus 等）含裸
@@ -41,11 +47,11 @@ export default defineConfig(({ mode }) => {
       proxy: {
         // OpenAI 兼容端点：后端原生路由是 /v1/...（无 /api 前缀），直接反代
         '/v1': {
-          target: 'http://localhost:8000',
+          target: backendOrigin,
           changeOrigin: true,
         },
         '/api': {
-          target: 'http://localhost:8000',
+          target: backendOrigin,
           changeOrigin: true,
           // /api/v3/voice/session 是 WebSocket：代理需显式透传协议升级
           ws: true,
