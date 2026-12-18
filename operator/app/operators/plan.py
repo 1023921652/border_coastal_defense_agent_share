@@ -4,7 +4,8 @@
 包线时序可行性（速度矢量外推进 range 环时刻解 t_in，发射=max(反应,
 t_in−飞行)，软杀伤瞬时）→ 分层预算（软杀伤先导 layer0 → 远程1 → 中程2 →
 末端3；威胁定层数上限、打击力修正）→ 弹药/交战通道逐次审计 → 逐目标
-任务项（V2.0 tasks 契约：taskType 四态映射 + planText + equipments 聚合；
+任务项（V2.0 tasks 契约：taskType 四态映射 + equipments 聚合；planText
+不在本算子输出——由 backend coa_agent 根据研判材料总结生成；
 跨目标共享 _Ledger 弹药账本——backend 目标组单次调用即组内共享额度）。
 
 知识库三级加载（接口规范 V1.0）：knowledge 请求直传 > knowledgeDir 目录
@@ -405,48 +406,6 @@ def _aggregate_equipments(soft: _Engage | None, layers: list[_Engage]) -> list[E
     ]
 
 
-def _render_task_text(
-    uuid: str,
-    intent_label: str,
-    threat: ThreatResult,
-    feat: dict,
-    note: str,
-    task_type: str,
-    soft: _Engage | None,
-    layers: list[_Engage],
-    reason: str,
-) -> str:
-    """任务级处置文本（V2.0 契约 tasks[].planText）。"""
-    tcpa = feat["primary_asset"]["tcpa_s"]
-    lines = [
-        f"{uuid}（{intent_label}｜威胁{threat.levelLabel} {threat.threatIndex:.2f}｜TCPA {tcpa:.0f}s）",
-        f"策略：{note}",
-    ]
-    if task_type == "monitor":
-        lines.append("处置：仅保持跟踪监视，暂不分配处置资源")
-    elif task_type == "none":
-        lines.append(f"处置：无（{reason or '无需处置'}）")
-    else:
-        if soft is not None:
-            lines.append(
-                f"软杀伤：{soft.unit.name} {soft.cap_label}"
-                f" @T+{soft.launch:.0f}s（Pk {soft.pk:.2f}）"
-            )
-        cum = 1.0
-        for e in ([soft] if soft is not None else []) + layers:
-            cum *= 1.0 - e.pk
-        for e in layers:
-            lines.append(
-                f"梯次拦截：{e.layer_name} {e.unit.name} {e.cap_label}"
-                f" 发射@T+{e.launch:.0f}s 拦截@T+{e.intercept:.0f}s（Pk {e.pk:.2f}）"
-            )
-        if layers:
-            lines.append(f"累计抗击成功率：{1.0 - cum:.2f}")
-        if task_type == "soft kill" and reason:
-            lines.append(f"说明：{reason}，先行软杀伤处置")
-    return "\n".join(lines)
-
-
 def generate_plan(
     targets: list[TargetSchema],
     scene: Scene,
@@ -457,7 +416,7 @@ def generate_plan(
     """确定性方案生成核心（纯函数）：逐目标产 PlanTask（V2.0 tasks 契约）。
 
     taskType 映射：硬拦截层非空 → intercept；仅软杀伤 → soft kill；
-    仅监视 → monitor；友方/策略否决/资源不可行 → none（planText 写明原因）。"""
+    仅监视 → monitor；友方/策略否决/资源不可行 → none（原因由 backend 总结）。"""
     rows, _, _ = assess_all(targets, scene, intent_results, threat_results)
 
     # 处置顺序：威胁降序 + TCPA 升序（高威胁目标优先抢占资源）
@@ -523,10 +482,6 @@ def generate_plan(
                 targetUuids=[t.uuid],
                 taskType=task_type,
                 taskTypeLabel=TASK_TYPE_LABELS[task_type],
-                planText=_render_task_text(
-                    t.uuid, intent.primaryLabel, threat, feat, note,
-                    task_type, soft, layers, reason,
-                ),
                 equipments=_aggregate_equipments(soft, layers),
             )
         )

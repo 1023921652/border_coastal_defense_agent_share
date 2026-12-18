@@ -3,11 +3,13 @@
 本文件锁定：render 计数摘要 / headline 模板·追加段·分组展平纯函数 /
 generate_and_dispatch 算子链（无卡 / 卡无 sid / 全 missing / 部分
 missing / 组剔空 / 回灌降级 / 想定不可达 / 单组算子失败跳过 / 空 tasks /
-成功三键帧+回填 / 推送与回填失败降级 / 多组逐组调用）+ **路径路由**
-（suggestions 空 → 纯算子不触 LLM；非空 → 智能体链：七段材料 /
+契约漂移可识别 / 单组异常聚合首因 / 成功三键帧+回填 / 推送与回填失败
+降级 / 多组逐组调用）+ **planText 填充**（算子严格四字段 → LLM 单次总结
+按 key 回填 / 整体失败全模板 / 部分 key 缺失逐项模板）+ **路径路由**
+（suggestions 空 → 快速路径不触完整链 LLM；非空 → 智能体链：八段材料 /
 意图·威胁单目标降级 / 成功帧（智能体）headline / taskTypeLabel 纠偏 /
 失败回退算子链）+ in-flight 去重（键=分组展平元组）/ route_to_coa
-@tool 两参 / 逐目标威胁自动推方案（_maybe_auto_coa——正向用例归本
+@tool 两参 / 逐目标威胁上跳自动推方案（_maybe_auto_coa——正向用例归本
 文件，test_maritime 的 autouse fixture 已将其 no-op 打桩）。
 
 纯内存（service 命名空间 mock，不触 MySQL/Redis/LLM/HTTP）。
@@ -15,6 +17,7 @@ missing / 组剔空 / 回灌降级 / 想定不可达 / 单组算子失败跳过 
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 
 import pytest
@@ -22,7 +25,11 @@ import pytest
 from app.agent.subagent.coa_agent import service as svc
 from app.agent.subagent.coa_agent import tools as tools_mod
 from app.agent.subagent.coa_agent.exceptions import CoaAgentError, PlanAgentError
-from app.agent.subagent.coa_agent.render import summarize_plan
+from app.agent.subagent.coa_agent.render import (
+    fallback_task_plan_text,
+    summarize_plan,
+)
+from app.agent.subagent.coa_agent.schemas import PlanTextItem, PlanTextSummaries
 from app.c2 import client as c2_mod
 from app.trace import recorder
 
@@ -30,17 +37,11 @@ pytestmark = pytest.mark.no_db_reset
 
 SID = "37"
 
-# 算子 generate_defense_plan 输出（V1.0 7.3 tasks 契约：任务项五键）
+# 算子 generate_defense_plan 输出（严格四字段——planText 由 coa_agent 总结）
 TASK_INTERCEPT = {
     "targetUuids": ["T-17"],
     "taskType": "intercept",
     "taskTypeLabel": "拦截",
-    "planText": (
-        "T-17（对抗活动｜威胁高 0.82｜TCPA 420s）\n"
-        "策略：梯次拦截\n"
-        "软杀伤：电子干扰分队 电子压制 @T+10s（Pk 0.35）\n"
-        "梯次拦截：第2层·中程 无人拦截艇 @T+60s"
-    ),
     "equipments": [
         {"equipmentType": "舰载侦察无人机", "equipmentTypeCode": "UNIT-UAV",
          "domain": "air", "quantity": 1},
@@ -52,10 +53,22 @@ TASK_MONITOR = {
     "targetUuids": ["T-21"],
     "taskType": "monitor",
     "taskTypeLabel": "监视",
-    "planText": "T-21（正常过境｜威胁低 0.30）：保持雷达监视，动态记录航迹。",
     "equipments": [],
 }
 PLAN = {"tasks": [TASK_INTERCEPT, TASK_MONITOR]}
+
+# planText LLM 总结成功路径输出（key=targetUuids 逗号串；行式格式）
+PLAN_TEXT_T17 = (
+    "T-17（对抗活动｜威胁严重 0.82）\n策略：LLM 总结梯次拦截处置\n"
+    "装备：舰载侦察无人机×1、无人拦截艇×2"
+)
+PLAN_TEXT_T21 = "T-21（正常过境｜威胁低 0.30）\n策略：LLM 总结持续监视"
+PLAN_TEXT_BY_KEY = {"T-17": PLAN_TEXT_T17, "T-21": PLAN_TEXT_T21}
+# 快速路径推帧/落库的 targetPlans 期望：四字段 + planText 回填
+FILLED_TASKS = [
+    dict(TASK_INTERCEPT, planText=PLAN_TEXT_T17),
+    dict(TASK_MONITOR, planText=PLAN_TEXT_T21),
+]
 
 # af_assess_situation 返回体（回灌链用：targetSummaries 携带 intent/threat 子 dict）
 SITUATION_RESULT = {
@@ -74,7 +87,7 @@ SITUATION_RESULT = {
     ],
 }
 
-SUMMARY = summarize_plan({"targetPlans": PLAN["tasks"]})
+SUMMARY = summarize_plan({"targetPlans": FILLED_TASKS})
 
 # af_assess_intent / af_evaluate_threat 返回体（智能体路径材料源）
 INTENT_RESULT = {
@@ -165,13 +178,14 @@ class TestPureBuilders:
         assert len(svc._build_headline(many)) <= 60
 
     def test_append_section_empty_suggestion_untouched(self):
-        tasks = [dict(TASK_INTERCEPT)]
+        tasks = [dict(TASK_INTERCEPT, planText=PLAN_TEXT_T17)]
         svc._append_operator_section(tasks, "")
-        assert tasks[0]["planText"] == TASK_INTERCEPT["planText"]
+        assert tasks[0]["planText"] == PLAN_TEXT_T17
 
     def test_append_section_per_task(self):
         """逐任务 planText 尾部追加（rstrip 后接空行，原文多任务各自命中）。"""
-        tasks = [dict(TASK_INTERCEPT), dict(TASK_MONITOR)]
+        tasks = [dict(TASK_INTERCEPT, planText=PLAN_TEXT_T17),
+                 dict(TASK_MONITOR, planText=PLAN_TEXT_T21)]
         svc._append_operator_section(tasks, "派艇前出查证")
         for t in tasks:
             assert t["planText"].endswith("## 值班员处置指令\n派艇前出查证")
@@ -183,6 +197,46 @@ class TestPureBuilders:
         assert tasks[0]["planText"] == ""
 
 
+class TestFallbackPlanText:
+    """render.fallback_task_plan_text：行式格式与 LLM 总结输出同构（无人
+    平台按行解析），缺研判数据降级 uuid 裸行。"""
+
+    _INTENT = {"primaryLabel": "对抗活动", "ambiguous": False}
+    _THREAT = {"threatIndex": 0.82, "levelLabel": "严重"}
+
+    def test_full_material_lines(self):
+        text = fallback_task_plan_text(TASK_INTERCEPT, self._INTENT, self._THREAT)
+        lines = text.splitlines()
+        assert lines[0] == "T-17（对抗活动｜威胁严重 0.82）"
+        assert lines[1] == "策略：分配拦截梯次，梯次封堵处置"
+        assert lines[2] == "装备：舰载侦察无人机×1、无人拦截艇×2"
+
+    def test_monitor_no_equipment_line(self):
+        text = fallback_task_plan_text(
+            TASK_MONITOR, {"primaryLabel": "正常过境"}, self._THREAT)
+        assert "策略：仅保持跟踪监视" in text
+        assert "装备：" not in text
+
+    def test_none_task_reason_line(self):
+        task = {"targetUuids": ["T-01"], "taskType": "none", "equipments": []}
+        text = fallback_task_plan_text(task, None, None)
+        assert text == "T-01\n策略：不列入处置（我方目标或政策否决）"
+
+    def test_missing_research_degrades_to_uuid_line(self):
+        """研判数据 None/畸形：首行降级 uuid 裸行（解析不受影响）。"""
+        text = fallback_task_plan_text(TASK_INTERCEPT, None, None)
+        assert text.splitlines()[0] == "T-17"
+        assert fallback_task_plan_text(
+            TASK_INTERCEPT, "畸形", {"threatIndex": "x"}
+        ).splitlines()[0] == "T-17"
+
+    def test_ambiguous_intent_marked(self):
+        text = fallback_task_plan_text(
+            TASK_INTERCEPT, {"primaryLabel": "侦察窥探", "ambiguous": True},
+            self._THREAT)
+        assert "侦察窥探（意图待定）" in text.splitlines()[0]
+
+
 # ============ generate_and_dispatch：全态 + 去重 ============
 
 
@@ -190,21 +244,26 @@ def _install_service_mocks(
     monkeypatch, *, card="unset", schemas=None, plan="unset",
     plan_exc=None, situation_exc=None, fail_publish=False, update_false=False,
     intent_exc=False, threat_exc=False, agent_out="unset", agent_exc=None,
+    plan_texts="unset", plan_texts_exc=None,
 ):
     """mock service 命名空间（svc 内 from-import 直绑，须打 svc 属性）+ c2 推送。
 
     card："unset"→{situationId:37}；None→无卡；Exception→DB 故障；dict→变体。
     schemas：{uuid: schema|None}（默认返回占位 schema——窗口重建成功）。
     plan："unset"→PLAN；"echo"→按组 uuids 回显监视任务（逐组调用断言）；
-          Exception→算子抛错；dict→变体（如空 tasks）。
+          Exception→算子抛错；dict→变体（如空 tasks / 旧契约 targetPlans）。
     situation_exc：af_assess_situation 抛错（回灌降级路径）。
     fail_publish：推送返 False；update_false：update_coa 返 False。
     intent_exc/threat_exc：智能体路径逐目标意图/威胁算子抛错（材料降级 None）。
     agent_out："unset"→AGENT_PLAN；dict→变体；agent_exc：ainvoke_plan_agent 抛错。
+    plan_texts："unset"→按材料 key 全命中（LLM 成功路径）；dict→只回所含
+    key（部分缺失走模板回退）；plan_texts_exc：ainvoke_plan_texts 抛错
+    （整体失败全模板）。
     """
     published: list[dict] = []
     updates: list[tuple[str, dict]] = []
-    calls = {"plan": [], "situation": 0, "intent": [], "threat": [], "agent": []}
+    calls = {"plan": [], "situation": 0, "intent": [], "threat": [],
+             "agent": [], "plan_text": []}
     the_card = {"situationId": SID} if card == "unset" else card
     the_agent = AGENT_PLAN if agent_out == "unset" else agent_out
 
@@ -269,6 +328,22 @@ def _install_service_mocks(
             raise agent_exc
         return AgentPlanOutput.model_validate(the_agent)
 
+    async def fake_plan_texts(material):
+        calls["plan_text"].append(material)
+        if plan_texts_exc:
+            raise plan_texts_exc
+        # 从材料行提任务 key（- key=T-17 taskType=… 格式，与生产构建器对齐）
+        if isinstance(plan_texts, dict):
+            items = [PlanTextItem(key=k, planText=v) for k, v in plan_texts.items()]
+        else:
+            keys = re.findall(r"key=([^\s]+)", material)
+            items = [
+                PlanTextItem(key=k, planText=PLAN_TEXT_BY_KEY.get(
+                    k, f"{k}（LLM 总结）\n策略：LLM 总结处置策略"))
+                for k in keys
+            ]
+        return PlanTextSummaries(plans=items)
+
     async def fake_update(sid, structured):
         updates.append((sid, structured))
         return not update_false
@@ -288,6 +363,7 @@ def _install_service_mocks(
     monkeypatch.setattr(svc, "af_assess_intent", fake_intent)
     monkeypatch.setattr(svc, "af_evaluate_threat", fake_threat)
     monkeypatch.setattr(svc, "ainvoke_plan_agent", fake_agent)
+    monkeypatch.setattr(svc, "ainvoke_plan_texts", fake_plan_texts)
     monkeypatch.setattr(svc, "update_coa", fake_update)
     monkeypatch.setattr(c2_mod, "push_coa_result", fake_push)
     return published, updates, calls
@@ -335,7 +411,7 @@ class TestGenerateAndDispatch:
         r = await svc.generate_and_dispatch(["T-17", "T-21"])
         assert r == SUMMARY
         assert calls["plan"][0]["targets"] == ["T-17"]
-        assert published[0]["targetPlans"] == PLAN["tasks"]
+        assert published[0]["targetPlans"] == FILLED_TASKS
 
     async def test_group_fully_missing_drops_group(self, monkeypatch):
         """组内目标全 missing → 整组消失；其余组照常进算子。"""
@@ -411,20 +487,91 @@ class TestGenerateAndDispatch:
         assert updates == []
         assert set(published[0]) == {"situationId", "error"}
 
+    async def test_contract_mismatch_error_frame(self, monkeypatch):
+        """算子 200 但返回旧契约（targetPlans/summary 无 tasks 键）→
+        error 帧文案可诊断「契约不匹配」（曾静默误报「未返回任务条目」）。"""
+        published, updates, calls = _install_service_mocks(
+            monkeypatch,
+            plan={"targetPlans": [{"targetUuids": ["T-17"], "planText": "旧"}],
+                  "summary": "旧契约"},
+        )
+        r = await svc.generate_and_dispatch(["T-17"])
+        assert r.startswith("⚠️") and "契约不匹配" in r
+        assert "契约不匹配" in published[0]["error"]
+        assert "旧版本" in published[0]["error"]
+        assert updates == [] and calls["plan_text"] == []
+
+    async def test_group_failure_aggregated_first_cause(self, monkeypatch):
+        """全组算子异常 → error 帧聚合首因（组名+异常类型，非笼统文案）。"""
+        from app.agent.tool._shared.exceptions import OperatorTimeoutError
+
+        published, _, _ = _install_service_mocks(
+            monkeypatch, plan_exc=OperatorTimeoutError("重试耗尽")
+        )
+        r = await svc.generate_and_dispatch(["T-17"])
+        assert r.startswith("⚠️") and "方案算子调用失败" in r
+        assert "T-17：OperatorTimeoutError" in r
+        assert "T-17：OperatorTimeoutError" in published[0]["error"]
+        assert set(published[0]) == {"situationId", "error"}
+
+    async def test_plan_text_llm_material_and_fill(self, monkeypatch):
+        """LLM 成功：材料（任务清单四字段+研判摘要）→ planText 按 key 回填。"""
+        published, updates, calls = _install_service_mocks(monkeypatch)
+        r = await svc.generate_and_dispatch([["T-17", "T-21"]])
+        assert r == SUMMARY and len(calls["plan_text"]) == 1
+        mat = calls["plan_text"][0]
+        assert "【任务清单】" in mat and "【研判材料·意图】" in mat
+        assert "【研判材料·威胁】" in mat
+        assert "key=T-17 taskType=intercept" in mat
+        assert "对抗活动" in mat and "0.82" in mat
+        # 帧任务五字段：四字段原样 + LLM 总结 planText
+        for t, filled in zip(published[0]["targetPlans"], FILLED_TASKS):
+            assert t == filled and t["planText"]
+        assert updates[0][1]["targetPlans"] == FILLED_TASKS
+
+    async def test_plan_text_llm_failure_falls_back_template(self, monkeypatch):
+        """LLM 整体失败（异常/超时/校验拒）→ 全模板渲染（行式含「策略：」，
+        方案必达：planText 永不为空）。"""
+        published, _, _ = _install_service_mocks(
+            monkeypatch, plan_texts_exc=PlanAgentError("LLM 超时")
+        )
+        r = await svc.generate_and_dispatch([["T-17", "T-21"]])
+        assert r == SUMMARY
+        for t in published[0]["targetPlans"]:
+            assert t["planText"] and "策略：" in t["planText"]
+        # 模板取回灌研判数据：首行态势摘要（意图/威胁等级/指数）
+        texts = {",".join(t["targetUuids"]): t["planText"]
+                 for t in published[0]["targetPlans"]}
+        assert "对抗活动" in texts["T-17"] and "威胁严重 0.82" in texts["T-17"]
+        assert "装备：舰载侦察无人机×1、无人拦截艇×2" in texts["T-17"]
+        assert "威胁低 0.30" in texts["T-21"]
+
+    async def test_plan_text_partial_keys_template_per_task(self, monkeypatch):
+        """LLM 只回部分 key：命中用总结、缺失逐项模板（粒度回退不断链）。"""
+        published, _, _ = _install_service_mocks(
+            monkeypatch, plan_texts={"T-17": PLAN_TEXT_T17}
+        )
+        r = await svc.generate_and_dispatch([["T-17", "T-21"]])
+        assert r == SUMMARY
+        texts = {",".join(t["targetUuids"]): t["planText"]
+                 for t in published[0]["targetPlans"]}
+        assert texts["T-17"] == PLAN_TEXT_T17
+        assert "策略：" in texts["T-21"] and "威胁低 0.30" in texts["T-21"]
+
     async def test_success_publishes_three_key_frame(self, monkeypatch):
         published, updates, calls = _install_service_mocks(monkeypatch)
         # 单组两目标（组内共享弹药额度）→ 一次算子调用出双任务
         r = await svc.generate_and_dispatch([["T-17", "T-21"]])
         assert r == SUMMARY
-        # 回填：三键（headline 模板 + tasks 原文；无追加段时 planText=原文）
+        # 回填：三键（headline 模板 + planText 填充后的任务）
         assert updates == [(SID, {"headline": "T-17,T-21的处置方案",
-                                  "targetPlans": PLAN["tasks"]})]
-        # 帧：situationId + headline 模板 + tasks 原文（无 source）
+                                  "targetPlans": FILLED_TASKS})]
+        # 帧：situationId + headline 模板 + 填充后任务（无 source）
         frame = published[0]
         assert set(frame) == {"situationId", "headline", "targetPlans"}
         assert frame["situationId"] == SID
         assert frame["headline"] == "T-17,T-21的处置方案"
-        assert frame["targetPlans"] == PLAN["tasks"]
+        assert frame["targetPlans"] == FILLED_TASKS
         assert "error" not in frame
         assert [c["targets"] for c in calls["plan"]] == [["T-17", "T-21"]]
 
@@ -528,20 +675,23 @@ class TestGenerateAndDispatch:
 
 
 class TestGenerateAgentRoute:
-    async def test_empty_inputs_never_touch_llm(self, monkeypatch):
-        """指令空 → 纯算子链（自动链语义）：LLM 零调用，帧三键。"""
+    async def test_empty_inputs_never_touch_full_agent(self, monkeypatch):
+        """指令空 → 快速路径（自动链语义）：完整链 LLM 零调用，算子四字段
+        + planText LLM 单次总结，帧三键。"""
         published, updates, calls = _install_service_mocks(monkeypatch)
         r = await svc.generate_and_dispatch(["T-17"])
         assert r == SUMMARY and calls["agent"] == [] and calls["plan"]
+        assert len(calls["plan_text"]) == 1
         assert set(published[0]) == {"situationId", "headline", "targetPlans"}
         assert len(updates) == 1
 
     async def test_suggestion_routes_to_agent(self, monkeypatch):
-        """指令非空 → 智能体链：算子 plan 不调用，材料/研判全并行取。"""
+        """指令非空 → 智能体链：算子 plan 仅作预案参考（第八段材料）调用一次，
+        材料/研判全并行取。"""
         published, _, calls = _install_service_mocks(monkeypatch)
         r = await svc.generate_and_dispatch(["T-17", "T-21"], "派艇前出查证")
         assert r == AGENT_SUMMARY
-        assert calls["plan"] == [] and len(calls["agent"]) == 1
+        assert len(calls["plan"]) == 1 and len(calls["agent"]) == 1
         assert sorted(calls["intent"]) == ["T-17", "T-21"]
         assert sorted(calls["threat"]) == ["T-17", "T-21"]
         # 回灌契约：威胁算子收到的是 intent 子对象（IntentResult）而非
@@ -550,20 +700,23 @@ class TestGenerateAgentRoute:
                                       "T-21": INTENT_RESULT}
         assert published[0]["headline"].endswith("（智能体）")
 
-    async def test_agent_material_seven_sections(self, monkeypatch):
-        """七段材料标题 + 指令/目标（组语义）注入 HumanMessage 材料。"""
+    async def test_agent_material_eight_sections(self, monkeypatch):
+        """八段材料标题 + 指令/目标（组语义）/算子预案参考注入材料。"""
         _, _, calls = _install_service_mocks(monkeypatch)
         sug = "派艇前出查证，保持 500 米安全距离"
         await svc.generate_and_dispatch(["T-17", ["T-21", "T-22"]], sug)
         mat = calls["agent"][0]
         for section in ("【防御知识图谱】", "【想定上下文】", "【目标航迹】",
                         "【意图研判结果】", "【威胁评估结果】",
-                        "【值班员处置指令】", "【处置目标】"):
+                        "【值班员处置指令】", "【算子预案参考】", "【处置目标】"):
             assert section in mat, section
         assert "【处置约束】" not in mat
         assert f"【值班员处置指令】\n{sug}" in mat
         assert "- 单目标：T-17" in mat
         assert "T-21、T-22" in mat and "合并为一个任务项" in mat
+        # 算子预案参考：四字段任务 JSON 注入（无 planText）
+        assert '"taskType": "intercept"' in mat and "T-17" in mat
+        assert "【算子预案参考】" in mat
         # 研判摘要与威胁全量注入
         assert "对抗活动" in mat and "0.82" in mat
 
@@ -591,7 +744,7 @@ class TestGenerateAgentRoute:
         # 回退后摘要=算子方案摘要（方案必达）
         assert r == SUMMARY and calls["plan"]
         assert published[0]["headline"] == "T-17的处置方案"
-        assert updates[0][1]["targetPlans"] == PLAN["tasks"]
+        assert updates[0][1]["targetPlans"][0]["targetUuids"] == ["T-17"]
         assert "## 值班员处置指令" in updates[0][1]["targetPlans"][0]["planText"]
 
     async def test_agent_no_card_falls_back(self, monkeypatch):
@@ -785,20 +938,22 @@ class TestRouteToCoa:
         assert out.startswith("⚠️") and "C_UNKNOWN" in out
 
 
-# ============ 逐目标威胁自动推方案（graph._maybe_auto_coa 正向用例） ============
+# ============ 逐目标威胁上跳自动推方案（graph._maybe_auto_coa 正向用例） ============
 
 
 @pytest.fixture()
 def auto_coa_state():
-    """隔离 graph 模块级状态（_last_auto_coa_ts/任务集）。"""
+    """隔离 graph 模块级状态（上轮等级记忆/冷却起点/任务集）。"""
     from app.agent.subagent.maritime import graph as graph_mod
 
     saved = graph_mod._last_auto_coa_ts
     graph_mod._last_auto_coa_ts = 0.0
+    graph_mod._prev_levels.clear()
     yield graph_mod
     for t in list(graph_mod._AUTO_COA_TASKS):
         t.cancel()
     graph_mod._AUTO_COA_TASKS.clear()
+    graph_mod._prev_levels.clear()
     graph_mod._last_auto_coa_ts = saved
 
 
@@ -809,9 +964,11 @@ _MATRIX = {
 
 
 class TestAutoCoa:
-    """存在 threatLevel∈{high,severe} 目标 + 冷却窗外 → fire-and-forget
-    调 generate_and_dispatch（扁平列表包单组——组内共享弹药额度；指令
-    空串 → service 单点路由恒走纯算子链，自动链永不进 LLM）。"""
+    """逐目标威胁上跳自动推方案：与上轮比较任一目标等级**上升**（任何档位
+    上跳，含 low→moderate），或**首轮**（无上轮记录）threatLevel∈{high,
+    severe} → fire-and-forget 调 generate_and_dispatch（fired 逐目标各成
+    一组——弹药额度独立核算、任务不合并；指令空串走快速路径）。记忆恒推进
+    （冷却挡推不回滚）；300s 冷却防多目标交替上跳风暴。"""
 
     @staticmethod
     def _patch_dispatch(monkeypatch):
@@ -824,17 +981,18 @@ class TestAutoCoa:
         monkeypatch.setattr(svc, "generate_and_dispatch", fake_dispatch)
         return calls
 
-    async def test_high_level_triggers_dispatch(
+    async def test_first_round_high_triggers_dispatch(
         self, monkeypatch, auto_coa_state
     ):
+        """首轮（无上轮基准）：high/severe 达标触发、low/moderate 不触发。"""
         graph_mod = auto_coa_state
         calls = self._patch_dispatch(monkeypatch)
         await graph_mod._maybe_auto_coa(_MATRIX)
         await asyncio.gather(*graph_mod._AUTO_COA_TASKS)
-        # 目标筛选：仅 threatLevel=high 的 T-17，扁平列表包单组下发；指令空串
+        # 目标筛选：仅首轮 high 的 T-17，fired 逐目标各成一组下发；指令空串
         assert calls == [([["T-17"]], "")]
 
-    async def test_severe_level_triggers_dispatch(
+    async def test_first_round_severe_triggers_dispatch(
         self, monkeypatch, auto_coa_state
     ):
         graph_mod = auto_coa_state
@@ -845,10 +1003,12 @@ class TestAutoCoa:
         }
         await graph_mod._maybe_auto_coa(matrix)
         await asyncio.gather(*graph_mod._AUTO_COA_TASKS)
-        assert calls == [([["T-17", "T-21"]], "")]
+        assert calls == [([["T-17"], ["T-21"]], "")]
 
-    async def test_all_moderate_no_dispatch(self, monkeypatch, auto_coa_state):
-        """全目标 moderate/low：无达标目标不触发（宁可漏推不瞎推）。"""
+    async def test_first_round_moderate_no_dispatch(
+        self, monkeypatch, auto_coa_state
+    ):
+        """首轮 moderate/low：未达 {high,severe} 档不触发（宁可漏推不瞎推）。"""
         graph_mod = auto_coa_state
         calls = self._patch_dispatch(monkeypatch)
         matrix = {
@@ -859,17 +1019,85 @@ class TestAutoCoa:
         await asyncio.gather(*graph_mod._AUTO_COA_TASKS)
         assert calls == [] and not graph_mod._AUTO_COA_TASKS
 
-    async def test_cooldown_blocks_repeat(self, monkeypatch, auto_coa_state):
-        """冷却窗（5min）内达标目标反复出现不重推（T-17 剧本恒 high 防风暴）。"""
+    async def test_same_level_second_round_no_dispatch(
+        self, monkeypatch, auto_coa_state
+    ):
+        """恒 high 第二轮不触发（上跳语义核心：无上升即不推，T-17 剧本
+        恒 high 只推首轮）。"""
         graph_mod = auto_coa_state
         calls = self._patch_dispatch(monkeypatch)
         await graph_mod._maybe_auto_coa(_MATRIX)
         await asyncio.gather(*graph_mod._AUTO_COA_TASKS)
         assert len(calls) == 1
+        await graph_mod._maybe_auto_coa(_MATRIX)  # 同等级第二轮
+        await asyncio.gather(*graph_mod._AUTO_COA_TASKS)
+        assert len(calls) == 1
+
+    async def test_uplift_triggers_dispatch(self, monkeypatch, auto_coa_state):
+        """moderate→high 上跳触发（上升即推）。"""
+        graph_mod = auto_coa_state
+        calls = self._patch_dispatch(monkeypatch)
+        await graph_mod._maybe_auto_coa({
+            "T-17": {"uuid": "T-17", "threatLevel": "moderate"},
+            "T-21": {"uuid": "T-21", "threatLevel": "low"},
+        })
+        await asyncio.gather(*graph_mod._AUTO_COA_TASKS)
+        assert calls == []
+        await graph_mod._maybe_auto_coa(_MATRIX)  # T-17 moderate→high
+        await asyncio.gather(*graph_mod._AUTO_COA_TASKS)
+        assert calls == [([["T-17"]], "")]
+
+    async def test_low_to_moderate_uplift_triggers(
+        self, monkeypatch, auto_coa_state
+    ):
+        """最小档位上跳（low→moderate）也触发（任何上升即推）。"""
+        graph_mod = auto_coa_state
+        calls = self._patch_dispatch(monkeypatch)
+        await graph_mod._maybe_auto_coa(
+            {"T-21": {"uuid": "T-21", "threatLevel": "low"}})
+        await asyncio.gather(*graph_mod._AUTO_COA_TASKS)
+        assert calls == []
+        await graph_mod._maybe_auto_coa(
+            {"T-21": {"uuid": "T-21", "threatLevel": "moderate"}})
+        await asyncio.gather(*graph_mod._AUTO_COA_TASKS)
+        assert calls == [([["T-21"]], "")]
+
+    async def test_cooldown_blocks_but_memory_advances(
+        self, monkeypatch, auto_coa_state
+    ):
+        """冷却窗内上跳挡推但记忆恒推进：冷却期内跃变丢失由下一次跃变兜底
+        （防风暴优先）；冷却后同等级不重推（记忆已是高档）。"""
+        graph_mod = auto_coa_state
+        calls = self._patch_dispatch(monkeypatch)
+        await graph_mod._maybe_auto_coa(
+            {"T-17": {"uuid": "T-17", "threatLevel": "moderate"}})
+        await asyncio.gather(*graph_mod._AUTO_COA_TASKS)
+        assert calls == []
         graph_mod._last_auto_coa_ts = time.monotonic()  # 模拟刚触发过
+        await graph_mod._maybe_auto_coa(_MATRIX)  # 冷却内上跳：挡推
+        await asyncio.gather(*graph_mod._AUTO_COA_TASKS)
+        assert calls == []
+        assert graph_mod._prev_levels == {"T-17": "high", "T-21": "low"}
+        graph_mod._last_auto_coa_ts = 0.0  # 冷却结束
+        await graph_mod._maybe_auto_coa(_MATRIX)  # 同等级无上跳不推
+        await asyncio.gather(*graph_mod._AUTO_COA_TASKS)
+        assert calls == []
+
+    async def test_target_reappear_judged_as_first_round(
+        self, monkeypatch, auto_coa_state
+    ):
+        """目标消失（记忆清除）后重现按首轮判：重现 high 再触发。"""
+        graph_mod = auto_coa_state
+        calls = self._patch_dispatch(monkeypatch)
         await graph_mod._maybe_auto_coa(_MATRIX)
         await asyncio.gather(*graph_mod._AUTO_COA_TASKS)
         assert len(calls) == 1
+        await graph_mod._maybe_auto_coa({})  # 目标消失
+        assert graph_mod._prev_levels == {}
+        graph_mod._last_auto_coa_ts = 0.0
+        await graph_mod._maybe_auto_coa(_MATRIX)  # 重现按首轮判
+        await asyncio.gather(*graph_mod._AUTO_COA_TASKS)
+        assert len(calls) == 2
 
     async def test_empty_matrix_safe(self, monkeypatch, auto_coa_state):
         graph_mod = auto_coa_state

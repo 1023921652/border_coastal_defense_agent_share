@@ -11,10 +11,11 @@ targets 为目标/目标组异构列表（接口 6.2）：元素 str=单目标�
 （组内单次算子调用共享弹药额度）；逐组调算子拼接 tasks。
 
 **路径路由（用户裁定，service 单点）**：suggestions 空 → `_generate`
-纯算子链（逐组确定性 tasks，自动链天然走此路）；非空 →
-`_generate_agent` 方案生成智能体（LLM 七段材料 → AgentPlanOutput
-tasks 同构契约，融合值班员指令）——**失败（构建/LLM/超时/校验拒）
-WARN 回退 `_generate`**（作战语义：指挥端永远有方案）。
+快速路径（算子产严格四字段 tasks（无 planText）→ coa_agent LLM 单次
+总结逐任务 planText，失败/缺项回退模板渲染保底；自动链天然走此路）；
+非空 → `_generate_agent` 方案生成智能体（LLM 八段材料 → AgentPlanOutput
+tasks 同构契约，融合值班员指令与算子预案参考）——**失败（构建/LLM/
+超时/校验拒）WARN 回退 `_generate`**（作战语义：指挥端永远有方案）。
 
 输出四处同构（算子输出 / coa-result 帧 / coa-post body / override
 落库）：``{situationId, headline, targetPlans[]}``，任务项
@@ -34,9 +35,9 @@ import logging
 import time
 from typing import Iterable
 
-from app.agent.subagent.coa_agent.agent import ainvoke_plan_agent
+from app.agent.subagent.coa_agent.agent import ainvoke_plan_agent, ainvoke_plan_texts
 from app.agent.subagent.coa_agent.exceptions import PlanAgentError
-from app.agent.subagent.coa_agent.render import summarize_plan
+from app.agent.subagent.coa_agent.render import fallback_task_plan_text, summarize_plan
 from app.agent.tool._shared.operators import (
     af_assess_intent,
     af_assess_situation,
@@ -233,6 +234,8 @@ async def _generate(targets: list[str | list[str]], suggestions: str) -> str:
                            situation_id, e)
         knowledge = await aget_knowledge()
         tasks: list[dict] = []
+        group_failures: list[str] = []   # 单组失败首因（诊断透出进 error 帧）
+        contract_stale = False           # 算子返回旧契约（版本陈旧识别）
         for g in groups:
             g_schemas = [schema_by_uuid[u] for u in g]
             try:
@@ -240,10 +243,28 @@ async def _generate(targets: list[str | list[str]], suggestions: str) -> str:
                     g_schemas, scenario, knowledge, intent_results, threat_results
                 )
             except Exception as e:  # noqa: BLE001 —— 单组失败跳过，其余组照常
+                group_failures.append(f"{','.join(g)}：{type(e).__name__}")
                 logger.warning("[coa] 组方案算子失败跳过 sid=%s group=%s: %r",
                                situation_id, g, e)
                 continue
-            tasks.extend(r.get("tasks") or [])
+            got = r.get("tasks") if isinstance(r, dict) else None
+            if isinstance(got, list) and got:
+                tasks.extend(got)
+                continue
+            # 空/畸形：旧契约键识别——算子服务版本陈旧时 HTTP 200 但无 tasks
+            # 键（曾致「未返回任务条目」误报，重启算子服务即恢复）
+            if isinstance(r, dict) and ("targetPlans" in r or "summary" in r):
+                contract_stale = True
+                logger.error(
+                    "[coa] 方案算子返回旧契约结构（疑似算子服务版本陈旧）"
+                    " sid=%s keys=%s", situation_id, list(r)[:8],
+                )
+            else:
+                logger.warning(
+                    "[coa] 组方案算子 tasks 空/畸形 sid=%s group=%s resp=%s",
+                    situation_id, g,
+                    list(r)[:8] if isinstance(r, dict) else type(r).__name__,
+                )
     except Exception as e:  # noqa: BLE001 —— 核心永不抛
         logger.warning(
             "[coa] 方案算子不可达 sid=%s elapsed=%.2fs: %r",
@@ -253,13 +274,18 @@ async def _generate(targets: list[str | list[str]], suggestions: str) -> str:
         return f"⚠️ 态势 {situation_id} 方案生成失败（方案算子不可达：{type(e).__name__}）"
 
     if not tasks:
-        msg = "方案算子未返回任务条目"
+        if contract_stale:
+            msg = "方案算子返回契约不匹配（算子服务疑似运行旧版本，请重启算子服务后重试）"
+        elif group_failures:
+            msg = f"方案算子调用失败（{group_failures[0][:80]}），请稍后重试"
+        else:
+            msg = "方案算子未返回任务条目"
         await _try_publish_error(situation_id, msg)
         return f"⚠️ 态势 {situation_id} {msg}"
 
-    # 4. 值班员指令非空时逐任务尾部追加纯文本段（智能体路径失败回退到此
-    #    同样受益）
-    _append_operator_section(tasks, suggestions)
+    # 4. planText 填充：算子输出严格四字段，coa_agent LLM 逐任务总结
+    #    （失败/缺项回退模板渲染——行式格式同构，无人平台解析不受影响）
+    await _fill_plan_texts(tasks, intent_results, threat_results, situation_id)
     headline = _build_headline(targets)
 
     # 5. 回填 MySQL
@@ -290,6 +316,86 @@ async def _generate(targets: list[str | list[str]], suggestions: str) -> str:
             situation_id, time.monotonic() - t0,
         )
     return summarize_plan(structured)
+
+
+# ============ 快速路径 planText 填充（LLM 总结 → 模板回退） ============
+
+
+def _build_plan_text_material(
+    tasks: list[dict],
+    intent_results: dict[str, dict | None],
+    threat_results: dict[str, dict | None],
+) -> str:
+    """planText 总结材料（任务清单四字段 + 逐目标研判摘要行）。"""
+    task_lines = [
+        f"- key={','.join(t.get('targetUuids') or [])}"
+        f" taskType={t.get('taskType')} taskTypeLabel={t.get('taskTypeLabel')}"
+        f" equipments={_dump_json(t.get('equipments') or [])}"
+        for t in tasks
+    ]
+    intent_lines = [
+        f"- {uid}：{_intent_summary(ir)}" for uid, ir in intent_results.items()
+    ]
+    threat_lines = [
+        f"- {uid}：{_threat_summary(tr)}" for uid, tr in threat_results.items()
+    ]
+    return "\n\n".join([
+        "【任务清单】\n" + "\n".join(task_lines),
+        "【研判材料·意图】\n" + ("\n".join(intent_lines) or "（无）"),
+        "【研判材料·威胁】\n" + ("\n".join(threat_lines) or "（无）"),
+        "请按输出契约逐任务总结 planText（key 原样回传，一个任务一项不重不漏）。",
+    ])
+
+
+async def _fill_plan_texts(
+    tasks: list[dict],
+    intent_results: dict[str, dict | None],
+    threat_results: dict[str, dict | None],
+    situation_id: str,
+) -> None:
+    """逐任务 planText 填充（原地）：LLM 单次总结 → 缺项/整体失败模板回退。
+
+    逐任务粒度回退——LLM 输出 key 命中的用总结文本，缺失的按任务首目标
+    研判数据模板渲染；整体失败（异常/超时/校验拒）WARN 后全模板（方案
+    必达铁律：planText 永不为空）。回灌失败（态势算子降级）时入参为
+    None——入口归一空 dict，材料段降级「（无）」、模板按缺研判渲染。
+    """
+    intent_results = intent_results or {}
+    threat_results = threat_results or {}
+    t0 = time.monotonic()
+    summaries: dict[str, str] = {}
+    err: str | None = None
+    try:
+        parsed = await ainvoke_plan_texts(
+            _build_plan_text_material(tasks, intent_results, threat_results)
+        )
+        summaries = {p.key: p.planText for p in parsed.plans}
+    except PlanAgentError as e:
+        err = str(e.detail or e)
+        logger.warning(
+            "[coa] planText 总结失败回退模板渲染 sid=%s: %s", situation_id, err
+        )
+    n_llm = 0
+    for t in tasks:
+        key = ",".join(t.get("targetUuids") or [])
+        text = summaries.get(key, "").strip() if key else ""
+        if text:
+            t["planText"] = text[:600]
+            n_llm += 1
+        else:
+            first = (t.get("targetUuids") or [None])[0]
+            t["planText"] = fallback_task_plan_text(
+                t, intent_results.get(first), threat_results.get(first)
+            )
+    recorder.record_span(
+        interface="plan_text", name="planText 总结",
+        agent="plan_agent", stage_no=4,
+        ok=err is None and n_llm == len(tasks),
+        duration_ms=(time.monotonic() - t0) * 1000,
+        input_summary=f"tasks={len(tasks)}",
+        output_summary=f"llm={n_llm}/{len(tasks)}",
+        error=err,
+    )
 
 
 # ============ 方案生成智能体路径（LLM，suggestions 非空）============
@@ -341,11 +447,13 @@ def _build_plan_material(
     intent_results: dict[str, dict | None],
     threat_results: dict[str, dict | None],
     suggestions: str,
+    operator_tasks: list[dict] | None = None,
 ) -> str:
-    """智能体七段材料 md（知识图谱/想定/航迹/意图/威胁/指令/目标）。
+    """智能体八段材料 md（知识图谱/想定/航迹/意图/威胁/指令/算子预案/目标）。
 
     航迹逐点平铺（t/经纬度/高度/速度——算子同源输入）；意图摘要、威胁
-    全量（见 _intent_summary/_threat_summary 取舍注释）。【处置目标】按
+    全量（见 _intent_summary/_threat_summary 取舍注释）。【算子预案参考】
+    为确定性规则分配的四字段任务（可优化调整）。【处置目标】按
     组呈现（同组须合并为一个任务项）。
     """
     lines = [f"【防御知识图谱】\n{_dump_json(knowledge)}"]
@@ -371,6 +479,11 @@ def _build_plan_material(
     ]
     lines.append("【威胁评估结果】\n" + "\n".join(threat_lines))
     lines.append(f"【值班员处置指令】\n{suggestions or '（无）'}")
+    if operator_tasks:
+        lines.append(
+            "【算子预案参考】（确定性规则分配的参考任务，可结合指令优化调整，"
+            "装备必须取自知识库）\n" + _dump_json(operator_tasks)
+        )
     goal_lines = [
         "- 目标组（组内协同、共享处置资源额度，须合并为一个任务项）："
         + "、".join(g) if len(g) > 1 else f"- 单目标：{g[0]}"
@@ -465,10 +578,22 @@ async def _generate_agent(targets: list[str | list[str]], suggestions: str) -> s
     ])
     threat_results = {s["uuid"]: tr for s, tr in zip(schemas, threat_list)}
 
-    # 4. 七段材料 → LLM（LLM 段单独计时——耗时大头，超时诊断关键）
+    # 3.5 算子预案参考（材料第八段）：确定性规则分配的参考任务（四字段）
+    #     注入——LLM 融合算子建议与值班员指令；失败仅 WARN 材料降级无此段
+    operator_tasks: list[dict] = []
+    try:
+        op_schemas = [schema_by_uuid[u] for g in groups for u in g]
+        r = await af_plan_generation(
+            op_schemas, scenario, knowledge, intent_results, threat_results
+        )
+        operator_tasks = r.get("tasks") or []
+    except Exception as e:  # noqa: BLE001 —— 参考段是增强不是前置条件
+        logger.warning("[coa-agent] 算子预案参考获取失败（材料降级无此段）: %r", e)
+
+    # 4. 八段材料 → LLM（LLM 段单独计时——耗时大头，超时诊断关键）
     material = _build_plan_material(
         groups, schema_by_uuid, scenario, knowledge,
-        intent_results, threat_results, suggestions,
+        intent_results, threat_results, suggestions, operator_tasks,
     )
     t_llm = time.monotonic()
     try:

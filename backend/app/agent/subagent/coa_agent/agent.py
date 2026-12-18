@@ -43,14 +43,17 @@ from app.agent.subagent.coa_agent.exceptions import PlanAgentError
 from app.agent.subagent.coa_agent.prompts import (
     PLAN_AGENT_NAME,
     PLAN_AGENT_SYSTEM_PROMPT,
+    PLAN_TEXT_AGENT_NAME,
+    PLAN_TEXT_SYSTEM_PROMPT,
 )
-from app.agent.subagent.coa_agent.schemas import AgentPlanOutput
+from app.agent.subagent.coa_agent.schemas import AgentPlanOutput, PlanTextSummaries
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
 # thread_id 无冒号（chat history 文件持久化拿它当文件名，Windows 非法）
 PLAN_AGENT_THREAD_ID = "plan-auto"
+PLAN_TEXT_THREAD_ID = "plan-text-once"
 
 _agent = None
 _build_lock = asyncio.Lock()
@@ -182,3 +185,120 @@ async def ainvoke_plan_agent(material_md: str) -> AgentPlanOutput:
             f"invoke failed: {type(e).__name__}: {e}", cause=e
         ) from e
     return parsed
+
+
+# ============ 快速路径 planText 总结（一次性实例，无记忆） ============
+
+_plan_text_agent = None
+_plan_text_build_lock = asyncio.Lock()
+
+
+async def _build_plan_text_agent():
+    """一次性总结实例：**无 checkpointer**（report_agent 范式）。
+
+    快速路径含高频自动推送（逐目标威胁上跳触发），若共享 plan-auto
+    thread 记忆会被总结轮冲刷——完整链的推演连贯性记忆必须隔离。
+    """
+    agent = create_agent(
+        model=get_llm_no_thinking(),
+        tools=[],
+        middleware=[
+            ToolErrorMiddleware(),
+            ModelCallLimitMiddleware(),
+            OrphanToolCallSanitizerMiddleware(),
+            ModelRetryMiddleware(),
+        ],
+        name=PLAN_TEXT_AGENT_NAME,
+        system_prompt=PLAN_TEXT_SYSTEM_PROMPT,
+    )
+    logger.info("[plan-text-agent] plan_text_agent built (one-shot, no memory)")
+    return agent
+
+
+async def get_plan_text_agent():
+    """懒加载双检锁单例。构建失败 raise → service 层回退模板渲染。"""
+    global _plan_text_agent
+    if _plan_text_agent is not None:
+        return _plan_text_agent
+    async with _plan_text_build_lock:
+        if _plan_text_agent is not None:
+            return _plan_text_agent
+        try:
+            _plan_text_agent = await _build_plan_text_agent()
+        except Exception:
+            logger.exception("[plan-text-agent] 构建失败（本次回退模板渲染，下次重建）")
+            raise
+    return _plan_text_agent
+
+
+def reset_plan_text_agent() -> None:
+    """测试用：重置单例。"""
+    global _plan_text_agent
+    _plan_text_agent = None
+
+
+def _parse_plan_text_output(text: str) -> PlanTextSummaries:
+    """LLM 文本 → PlanTextSummaries（整包校验，失败抛 PlanAgentError）。
+
+    防御链与 _parse_plan_output 同范式：剥围栏 → json.loads → 正则回退 →
+    model_validate（key/planText 缺失或越界一律整包拒绝——service 层按
+    逐任务粒度回退模板渲染，残缺不部分采纳）。
+    """
+    if not text or not text.strip():
+        raise PlanAgentError("plan-text invoke returned empty answer")
+    s = text.strip()
+    m = re.search(r"```(?:json)?\s*(.+?)```", s, re.DOTALL)
+    if m:
+        s = m.group(1).strip()
+    obj = None
+    try:
+        obj = json.loads(s)
+    except json.JSONDecodeError:
+        m2 = re.search(r"\{.*\}", s, re.DOTALL)
+        if m2:
+            try:
+                obj = json.loads(m2.group(0))
+            except json.JSONDecodeError:
+                obj = None
+    if not isinstance(obj, dict):
+        raise PlanAgentError("plan-text output is not a JSON object")
+    try:
+        return PlanTextSummaries.model_validate(obj)
+    except ValidationError as e:
+        raise PlanAgentError(
+            f"plan-text output failed PlanTextSummaries validation: {e}"
+        ) from e
+
+
+async def ainvoke_plan_texts(material_md: str) -> PlanTextSummaries:
+    """任务清单+研判材料 md → 逐任务 planText 总结（失败抛 PlanAgentError）。
+
+    限时 coa_plan_text_timeout_sec（远小于完整链墙钟——快速路径定位）；
+    无 checkpointer 无记忆语义，不持 _invoke_lock（无并发写 checkpoint
+    风险，自动推送多目标上跳可并行总结）。
+    """
+    config = {
+        "configurable": {
+            "thread_id": PLAN_TEXT_THREAD_ID,
+            "tenant_id": settings.tracks_system_tenant_id,
+            "user_id": settings.tracks_system_user_id,
+            "scopes": [],
+        },
+        "recursion_limit": 4,
+    }
+    try:
+        agent = await get_plan_text_agent()
+        async with propagate_tenant_context_from_config(config):
+            final = await asyncio.wait_for(
+                agent.ainvoke(
+                    {"messages": [HumanMessage(content=material_md)]}, config=config
+                ),
+                timeout=settings.coa_plan_text_timeout_sec,
+            )
+            return _parse_plan_text_output(last_ai_text(final))
+    except PlanAgentError:
+        raise
+    except Exception as e:  # noqa: BLE001 —— 统一转 PlanAgentError（service 回退模板）
+        raise PlanAgentError(
+            f"plan-text invoke failed: {type(e).__name__}: {e}", cause=e
+        ) from e

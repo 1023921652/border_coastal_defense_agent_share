@@ -27,10 +27,8 @@ from app.operators.features import (
 from app.operators.intent import fuse_intent
 from app.operators.plan import (
     _Engage,
-    _SKIP_FRIENDLY,
     _aggregate_equipments,
     _layer_budget,
-    _render_task_text,
     generate_plan,
     solve_entry_time,
 )
@@ -697,7 +695,6 @@ class TestPlan:
         for task in out.tasks:
             assert task.taskType in TASK_TYPES
             assert task.taskTypeLabel == TASK_TYPE_LABELS[task.taskType]
-            assert task.planText
 
     def test_task_type_labels_literal(self):
         """taskType/标签映射按接口文档字面（soft kill 带空格）。"""
@@ -707,16 +704,15 @@ class TestPlan:
         }
 
     def test_friendly_none_task(self):
-        """友方目标 → none：planText 写明原因、equipments 空。"""
+        """友方目标 → none：equipments 空（原因不进算子输出）。"""
         out = self._run()
         task = self._task(out, "T-03")
         assert task.taskType == "none"
-        assert "我方目标" in task.planText
         assert task.equipments == []
 
     def test_hostile_intercept_with_equipments(self):
         """T-06 远处逼近（存在发射窗口）→ intercept：装备 equipmentTypeCode=uid
-        原样、名称/域与知识库一致、planText 含策略与梯次拦截。"""
+        原样、名称/域与知识库一致。"""
         out = self._run([T06])
         task = out.tasks[0]
         assert task.taskType == "intercept"
@@ -726,16 +722,14 @@ class TestPlan:
             assert e.equipmentType == unit.name
             assert e.domain == unit.domain
             assert e.quantity >= 1
-        assert "策略：" in task.planText and "梯次拦截" in task.planText
 
     def test_hard_fail_degrades_to_soft_kill(self):
         """T-17 已突入硬杀伤包线（发射窗口丧失）→ 降级 soft kill：
-        软杀伤装备保留，planText 附硬拦截受限说明。"""
+        软杀伤装备保留。"""
         out = self._run([T17])
         task = out.tasks[0]
         assert task.taskType == "soft kill"
         assert task.equipments
-        assert "说明" in task.planText
 
     def test_low_threat_monitor_or_none(self):
         """过路商船（低威胁沿基线平行）不占处置资源：monitor/none 二态。"""
@@ -787,31 +781,6 @@ class TestPlan:
         assert by_code["UNIT-CG-01"].equipmentType == cg.name
         assert by_code["UNIT-CG-01"].domain == "surface"
 
-    def test_render_task_text_sections(self):
-        """任务级 planText：首行态势摘要 + 策略；intercept 含软杀伤/梯次/累计；
-        monitor 含监视说明；none 写明原因。"""
-        threat = SimpleNamespace(threatIndex=0.72, levelLabel="高")
-        feat = {"primary_asset": {"tcpa_s": 420.0}}
-        soft = _Engage(unit=KNOWLEDGE.units[2], cap_label="电子压制", pk=0.35,
-                       layer=0, launch=10.0, intercept=10.0)
-        layers = [_Engage(unit=KNOWLEDGE.units[0], cap_label="航线封堵拦截", pk=0.70,
-                          layer=2, launch=60.0, intercept=120.0)]
-        text = _render_task_text("T-17", "对抗活动", threat, feat, "软硬梯次",
-                                 "intercept", soft, layers, "")
-        assert text.startswith("T-17（对抗活动｜威胁高 0.72｜TCPA 420s）")
-        assert "策略：软硬梯次" in text
-        assert "软杀伤：电子干扰分队 电子压制 @T+10s（Pk 0.35）" in text
-        assert "梯次拦截：第2层·中程" in text
-        assert "累计抗击成功率" in text
-
-        monitor_text = _render_task_text("T-05", "正常通行", threat, feat, "仅监视",
-                                         "monitor", None, [], "")
-        assert "仅保持跟踪监视" in monitor_text
-
-        none_text = _render_task_text("T-03", "我方", threat, feat, "备注",
-                                      "none", None, [], _SKIP_FRIENDLY)
-        assert "无（我方目标，不列入处置）" in none_text
-
     def test_snake_degrades_pk(self):
         """蛇形机动命中 featureRules → 航线封堵拦截 pk 衰减（0.70×0.7=0.49）；
         隐身（rcs<0.1）另衰减 0.8。集成路径 maneuver 分类近段敏感，故直接锁
@@ -841,7 +810,7 @@ class TestPlan:
         assert len(tasks) == len(ALL_TARGETS)
         for t in tasks:
             assert set(t) == {"targetUuids", "taskType", "taskTypeLabel",
-                              "planText", "equipments"}
+                              "equipments"}
             assert t["taskType"] in TASK_TYPES
             assert t["taskTypeLabel"] == TASK_TYPE_LABELS[t["taskType"]]
             for e in t["equipments"]:
@@ -888,7 +857,6 @@ class TestPlan:
         tasks = r.json()["tasks"]
         assert len(tasks) == 1
         assert tasks[0]["taskType"] in TASK_TYPES
-        assert tasks[0]["planText"]
         codes = {e["equipmentTypeCode"] for e in tasks[0]["equipments"]}
         assert codes <= {"UNIT-UAV", "UNIT-USV"}
 

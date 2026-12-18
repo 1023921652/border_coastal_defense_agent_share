@@ -236,14 +236,20 @@ async def assemble_node(state: MaritimeState) -> dict:
 # ============ analyze_node：态势分析智能体（AI 文案 + 最终卡片 + 推送） ============
 
 
-# ============ 逐目标威胁自动推方案（接口文档 3.3.1「威胁上升自动推送」） ============
+# ============ 逐目标威胁上跳自动推方案（接口文档 3.3.1「威胁上升自动推送」） ============
 
-# 自动触发目标筛选：逐目标威胁等级（operator THREAT_LEVEL_LABELS：
-# high=重要 / severe=严重）
-_AUTO_COA_LEVELS = ("high", "severe")
+# 威胁等级序（operator THREAT_LEVEL_LABELS：low 低/moderate 一般/
+# high 重要/severe 严重）——上跳判定基准
+_LEVEL_ORDER = {"low": 0, "moderate": 1, "high": 2, "severe": 3}
+# 首轮（目标无上轮记录）推送档位：重要/严重（用户裁定）
+_AUTO_COA_FIRST_LEVELS = ("high", "severe")
+# 逐目标上轮等级记忆（uuid → threatLevel；模块级跨轮，目标消失自然清除）
+_prev_levels: dict[str, str] = {}
 # 冷却窗起点（monotonic，不受系统时钟跳变）
 _last_auto_coa_ts: float = 0.0
-_AUTO_COA_COOLDOWN_SEC = 300.0   # 冷却 5min（T-17 剧本恒 high，无冷却会每 10s 一拍方案风暴）
+# 冷却 5min（多目标交替上跳防风暴阀；上跳检测天然防持续高威胁重推——
+# 恒 high 不再触发，冷却是叠加兜底）
+_AUTO_COA_COOLDOWN_SEC = 300.0
 # fire-and-forget 任务集（防 GC）
 _AUTO_COA_TASKS: set[asyncio.Task] = set()
 
@@ -254,35 +260,60 @@ def _on_auto_coa_done(task: asyncio.Task) -> None:
         logger.error("[maritime] 逐目标威胁自动推方案任务异常", exc_info=task.exception())
 
 
-async def _maybe_auto_coa(matrix: dict) -> None:
-    """存在威胁「重要/严重」目标 → fire-and-forget 调方案算子（失败 WARN 不重试不阻塞研判轮）。
+def reset_auto_coa_state() -> None:
+    """测试用：清零上轮等级记忆与冷却起点。"""
+    global _last_auto_coa_ts
+    _prev_levels.clear()
+    _last_auto_coa_ts = 0.0
 
-    逐目标等级判定（替代旧全局上跳+指数阈值）：matrix 任一目标
-    threatLevel ∈ {high, severe} 即触发；全局冷却窗（300s）防持续高威胁
-    剧本每拍重算。suggestions 传空串 → service 单点路由天然走纯算子链
-    （自动链永不进 LLM）；扁平列表包成单组（组内共享弹药额度）。
+
+async def _maybe_auto_coa(matrix: dict) -> None:
+    """逐目标威胁上跳 → fire-and-forget 推处置方案（失败 WARN 不重试不阻塞研判轮）。
+
+    触发（用户裁定）：与上轮比较任一目标等级**上升**（任何档位上跳，
+    含 low→moderate）；首轮（目标无上轮记录）threatLevel ∈ {high, severe}
+    （重要/严重）。记忆恒推进（冷却挡推不回滚——冷却期内跃变丢失由
+    下一次跃变兜底，防风暴优先；目标消失自然清除，重现按首轮判）。
+    suggestions 传空串 → service 单点路由走快速路径（算子四字段 +
+    planText LLM 总结）；触发目标**逐目标各成一组**（弹药额度独立核算、
+    任务不合并——每目标威胁上跳是独立事件，各自独立响应；显式嵌套
+    不传扁平，防与值班员 route_to_coa 单组语义混淆）。
     """
     global _last_auto_coa_ts
     now = time.monotonic()
-    if now - _last_auto_coa_ts < _AUTO_COA_COOLDOWN_SEC:
-        return
-    targets = [
-        m.get("uuid")
+    cur = {
+        m["uuid"]: m.get("threatLevel") or "low"
         for m in matrix.values()
-        if m.get("uuid") and m.get("threatLevel") in _AUTO_COA_LEVELS
+        if m.get("uuid")
+    }
+    fired = [
+        uid
+        for uid, lv in cur.items()
+        if (
+            uid not in _prev_levels
+            and lv in _AUTO_COA_FIRST_LEVELS
+        ) or (
+            uid in _prev_levels
+            and _LEVEL_ORDER.get(lv, -1) > _LEVEL_ORDER.get(_prev_levels[uid], -1)
+        )
     ]
-    if not targets:
+    # 记忆恒推进（全量替换：消失目标清除；无论本轮是否触发/冷却挡推）
+    _prev_levels.clear()
+    _prev_levels.update(cur)
+    if not fired:
         return
+    # if now - _last_auto_coa_ts < _AUTO_COA_COOLDOWN_SEC:
+    #     return
     _last_auto_coa_ts = now
     logger.info(
-        "[maritime] 目标威胁达重要/严重，自动推方案 targets=%s", targets
+        "[maritime] 目标威胁上跳/首轮达重要或严重，自动推方案 targets=%s", fired
     )
     # 延迟 import 断环：graph → coa service → 算子客户端（maritime 与 coa 互不依赖）
     from app.agent.subagent.coa_agent.service import generate_and_dispatch
 
     task = asyncio.create_task(
-        generate_and_dispatch([targets], ""),
-        name=f"coa-auto-{'-'.join(targets)}",
+        generate_and_dispatch([[uid] for uid in fired], ""),
+        name=f"coa-auto-{'-'.join(fired)}",
     )
     _AUTO_COA_TASKS.add(task)
     task.add_done_callback(_on_auto_coa_done)

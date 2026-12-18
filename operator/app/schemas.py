@@ -626,7 +626,6 @@ class PlanTask(StrictModel):
         ..., description="任务类型：monitor 监视 / soft kill 软杀伤 / intercept 拦截 / none 无"
     )
     taskTypeLabel: str = Field(..., min_length=1, description="任务类型中文标签（监视/软杀伤/拦截/无，由 taskType 确定性映射）")
-    planText: str = Field(..., min_length=1, description="针对该目标或目标组的处置方案文本描述")
     equipments: List[EquipmentItem] = Field(
         default_factory=list, description="装备列表（装备类型、数量；monitor/none 通常为空数组）"
     )

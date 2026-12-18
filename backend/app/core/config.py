@@ -474,6 +474,9 @@ class Settings(BaseSettings):
     # 想定/航迹全量 ~8-15k tokens，窗口再大会顶爆时间预算；6 轮足以支撑
     # 处置沿革连贯性参考）
     coa_agent_memory_max_messages: int = 12     # thread 记忆滑窗上限（按完整轮删）
+    # 快速路径（suggestions 空）planText LLM 总结限时：材料紧凑输出短 JSON，
+    # 远小于完整链墙钟；超时回退模板渲染保底（方案必达）
+    coa_plan_text_timeout_sec: float = 20.0
 
     # ============ 文书与报告生成智能体（app/agent/subagent/report_agent/）============
     # 一次性任务（无 checkpointer/无工具）：单条 HumanMessage（执行日志 JSON +

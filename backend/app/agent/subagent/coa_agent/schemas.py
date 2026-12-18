@@ -61,3 +61,32 @@ class AgentPlanOutput(BaseModel):
 def plan_schema_json() -> str:
     """由 AgentPlanOutput 生成嵌入 prompt 的输出契约（schema 单一真相源）。"""
     return json.dumps(AgentPlanOutput.model_json_schema(), ensure_ascii=False)
+
+
+class PlanTextItem(BaseModel):
+    """快速路径 planText 总结输出项（key=任务 targetUuids 逗号串）。"""
+
+    key: str = Field(
+        min_length=1, description="任务键（=材料中该任务的 targetUuids 逗号串，原样回传）"
+    )
+    planText: str = Field(
+        min_length=1, max_length=600,
+        description="任务级处置文本（行式结构，按材料总结）",
+    )
+
+
+class PlanTextSummaries(BaseModel):
+    """快速路径（suggestions 空）planText LLM 总结输出契约。
+
+    算子输出严格四字段（无 planText），本契约承载 coa_agent 对逐任务
+    处置方案的总结；service 层按 key 回填、缺项/整体失败回退模板渲染。
+    """
+
+    plans: list[PlanTextItem] = Field(
+        min_length=1, description="逐任务 planText 总结（材料中每个任务一项）"
+    )
+
+
+def plan_text_schema_json() -> str:
+    """由 PlanTextSummaries 生成嵌入 prompt 的输出契约（schema 单一真相源）。"""
+    return json.dumps(PlanTextSummaries.model_json_schema(), ensure_ascii=False)
