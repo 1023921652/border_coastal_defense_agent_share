@@ -96,6 +96,7 @@ class Settings(BaseSettings):
     # ============ LLM provider ============
     llm_provider: str = "deepseek"  # deepseek / dashscope / token_plan
     # DeepSeek
+    deepseek_api_key: str = ""  # env DEEPSEEK_API_KEY 同名自动命中
     deepseek_model_name: str = "deepseek-chat"
     deepseek_temperature: float = 0.0
     # DashScope（Qwen）
@@ -112,6 +113,11 @@ class Settings(BaseSettings):
     )
     token_plan_model_name: str = "qwen3.7-plus"  # 平台无 qwen3.6-plus；plus 系在售版本
     token_plan_temperature: float = 0.0
+    # 智谱 bigmodel（glm，OpenAI 兼容 coding 端点，key 独立）
+    bigmodel_api_key: str = ""  # env BIGMODEL_API_KEY 同名自动命中
+    bigmodel_base_url: str = "https://open.bigmodel.cn/api/coding/paas/v4"
+    bigmodel_model_name: str = "glm-5.3-flash"
+    bigmodel_temperature: float = 0.0
 
     # ============ Voice 实时语音对话（dashscope SDK 流式 ASR/TTS）============
     # ASR 走 wss 流式（Recognition），TTS 走 SpeechSynthesizer v2 streaming_call
@@ -456,6 +462,11 @@ class Settings(BaseSettings):
     # pydantic 校验失败拒绝启动（fail-fast）；空则用内置常量 DEFAULT_*
     simulation_scenario_file: str = ""
     simulation_knowledge_file: str = ""
+    # 仿真剧本未知目标总数（含剧本 T-17/T-21；超出部分确定性生成 T-Uxx）。
+    # 1~197（= 200 契约批上限 - 3 友方，满配总目标恰 200 不超批）；
+    # 0 会让全窗只剩友方 → 研判链恒无数据不推卡，压测无意义。
+    # 非法值启动期 fail-fast。
+    simulation_unknown_target_count: int = Field(default=2, ge=1, le=197)
 
     # ============ 海防研判子图（app/agent/subagent/maritime/）============
     # 整图墙钟（N 目标 × 2 算子 + 海防智能体 LLM + 主控回写的最坏路径）

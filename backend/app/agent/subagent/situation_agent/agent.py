@@ -574,12 +574,14 @@ async def ainvoke_situation_agent(
         agent = await get_situation_agent()
         config = _agent_config()
         async with propagate_tenant_context_from_config(config):
+            t10 = time.perf_counter()
             final = await asyncio.wait_for(
                 agent.ainvoke(
                     {"messages": [HumanMessage(content=user)]}, config=config
                 ),
                 timeout=settings.maritime_agent_timeout_sec,
             )
+            logger.info(f"态势智能体响应耗时{time.perf_counter() - t10}")
     except Exception as e:  # noqa: BLE001 —— 降级铁律：任何异常返 None 不抛
         logger.warning("[situation-agent] 分析降级（无 AI 文案，模板兜底）", exc_info=True)
         _record(False, error=f"invoke failed: {type(e).__name__}: {e}")

@@ -337,7 +337,6 @@ async def analyze_node(state: MaritimeState) -> dict:
     t0 = time.perf_counter()
 
     agent_result = await ainvoke_situation_agent(matrix, synthesis)
-
     card, analysis_md = await assemble_and_publish(
         matrix=matrix,
         card_targets=state.get("card_targets") or [],

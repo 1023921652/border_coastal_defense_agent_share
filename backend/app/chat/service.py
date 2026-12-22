@@ -353,18 +353,26 @@ def _map_messages(openai_msgs) -> list[BaseMessage]:
 
     多模态处理：
     - user 消息含 image_url 等非 text part → 保留 list 结构透传给 LangChain
-      HumanMessage（LangChain 接受同形态 list）。当前若底层 LLM 是纯文本模型
-      （如 deepseek-chat），LLM 调用阶段会报错——这是预期行为，提示需要切到
-      vision 模型。
+      HumanMessage（LangChain 接受同形态 list）。纯文本 provider（deepseek /
+      bigmodel coding 端点均无 image_url 能力）快速失败抛中文 ValueError
+      （流式走 SSE error chunk 兜底）——优于透传到远端后的模糊 400；
+      多模态请切换 dashscope。
     - 其余情况（system / assistant，或 user 仅含 text）→ 用 content_to_text
       归一化为字符串。
     """
+    _no_vision = settings.llm_provider.strip().lower() in {"deepseek", "bigmodel"}
     mapped: list[BaseMessage] = []
     for m in openai_msgs:
         cls = _ROLE_MAP.get(m.role)
         if cls is None:
             raise ValueError(f"Unsupported role: {m.role}")
         if cls is HumanMessage and _content_has_multimodal(m.content):
+            if _no_vision:
+                raise ValueError(
+                    f"当前 LLM_PROVIDER={settings.llm_provider} 不支持图片等"
+                    "多模态输入，请切换 dashscope（.env LLM_PROVIDER）"
+                    "或移除图片后重试"
+                )
             mapped.append(cls(content=m.content))
         else:
             mapped.append(cls(content=content_to_text(m.content) or ""))
@@ -698,7 +706,12 @@ async def _nonstream_chat_inner(
     await _resolve_asset_urls_in_messages(
         _take_last(req.messages), enterprise_id=ctx.tenant_id,
     )
-    lc_msgs = _map_messages(_take_last(req.messages))
+    try:
+        lc_msgs = _map_messages(_take_last(req.messages))
+    except ValueError as e:
+        # 多模态守卫（deepseek 无 image_url 能力）等入参层拒绝：400 带中文
+        # 明细，优于裸 ValueError 冒泡成模糊 500
+        raise HTTPException(status_code=400, detail=str(e))
     agent_config = {
         "configurable": {
             "thread_id": thread_id,

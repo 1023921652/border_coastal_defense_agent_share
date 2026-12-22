@@ -53,16 +53,18 @@ async def get_simulation_state(
 async def start_script(ctx: CurrentUser) -> dict:
     """启动/重启剧本（幂等：已运行返回现状不重复拉起；重开重置 tick=0）。"""
     already_running = simulation_state.running
-    if not already_running:
-        # 延迟 import：api → simulation.publisher → script/state，保持模块头轻加载
-        from app.simulation.publisher import start_publisher
+    # 延迟 import：api → simulation.publisher → script/state，保持模块头轻加载
+    from app.simulation.publisher import start_publisher
+    from app.simulation.script import current_target_count
 
+    if not already_running:
         start_publisher()
     return {
         "already_running": already_running,
         "running": simulation_state.running,
         "tick": simulation_state.tick,
         "started_at": simulation_state.started_at,
+        "target_count": current_target_count(),
     }
 
 

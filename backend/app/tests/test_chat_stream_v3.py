@@ -451,10 +451,19 @@ def test_sanitize_stream_chunk_strips_empty_name_id():
 
 
 def test_all_providers_carry_sanitizer():
-    """provider 实例（含 token_plan 后台非流式单例）必须挂 V3StreamSanitizerMixin（防重构丢失）。"""
+    """provider 实例（含 deepseek/bigmodel/token_plan 后台非流式单例）必须挂 V3StreamSanitizerMixin（防重构丢失）。"""
+    from app.agent.llm.bigmodel import bigmodel_bg_llm, bigmodel_llm
     from app.agent.llm.dashscope import dashscope_llm
-    from app.agent.llm.deepseek import deepseek_llm
+    from app.agent.llm.deepseek import deepseek_bg_llm, deepseek_llm
     from app.agent.llm.token_plan import token_plan_bg_llm, token_plan_llm
 
-    for llm in (dashscope_llm, deepseek_llm, token_plan_llm, token_plan_bg_llm):
+    for llm in (
+        dashscope_llm,
+        deepseek_llm,
+        deepseek_bg_llm,
+        bigmodel_llm,
+        bigmodel_bg_llm,
+        token_plan_llm,
+        token_plan_bg_llm,
+    ):
         assert isinstance(llm, V3StreamSanitizerMixin), type(llm).__mro__

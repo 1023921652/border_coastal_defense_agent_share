@@ -7,18 +7,22 @@ assemble→analyze_node 段，逻辑同 backend 态势生成智能体 situation_
     确定性目标工厂（N 个敌方目标）
       → POST /api/v1/operators/assess_situation（态势装配算子，唯一算子调用）
       → 材料构造（复刻 situation_agent user 材料格式化，**不截断全量注入**）
-      → LLM 双源（token_plan / deepseek 官方，均 deepseek-flash 系模型、禁推理）
+      → LLM 三源·create_agent 智能体 + InMemorySaver checkpoint（借鉴
+        situation_agent：tools=[] + system_prompt 静态注入，同组合多轮共
+        thread 跨轮记忆累积——LLM 凭历轮 (材料, 结论) 对产出轮间变化/
+        前兆预警；InMemorySaver 进程内，每运行 thread 全新零残留。
+        token_plan / deepseek 官方禁推理；bigmodel 智谱 coding 端点实测
+        无法禁思考、配最低强度 enabled+low——LLM 段耗时含 ~180 思考 token）
       → 输出解析（复刻 _parse_card_text 四步链）
       → 追加式 Markdown 压测报告
 
 铁律：
 - **不 import 任何 app.* 生产代码**（仅借鉴，schema/prompt/材料格式手工复刻，
   脚本文件名 stress_ 前缀保证 pytest 不收集）；`uv run python` 直跑不经 conftest
-- **计时口径（用户裁定）**：单轮总耗时 = 算子段（POST 发起→响应完成）+
-  LLM 段（ainvoke 发起→输出完成）分段求和；目标构造/材料构造/结果解析
-  均在计时窗口外
-- **双源测试数据一致**：目标工厂纯函数零随机 + 算子确定性纯函数 + 材料
-  时间戳固定占位 → 两源材料字节级一致
+- **计时口径（用户裁定）**：单轮总耗时 = LLM 段（ainvoke 发起→输出完成）
+  单独计时；算子调用/目标构造/材料构造/结果解析均在计时窗口外
+- **多源测试数据一致**：目标工厂纯函数零随机 + 算子确定性纯函数 + 材料
+  时间戳固定占位 → 三源材料字节级一致
 - 上下文超限 → 终端醒目提示并跳过该源该组合剩余轮（超限是确定性的）
 
 运行（backend 目录）：
@@ -41,6 +45,9 @@ from pathlib import Path
 import httpx
 import openai
 from dotenv import load_dotenv
+from langchain.agents import create_agent
+from langchain_core.messages import HumanMessage
+from langgraph.checkpoint.memory import InMemorySaver
 from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, Field, ValidationError
 
@@ -59,31 +66,43 @@ ASSESS_PATH = "/api/v1/operators/assess_situation"
 HEALTH_PATH = "/api/v1/health"
 
 # 压测组合：目标数量 × 模型源 × 每组合重复次数
-TARGET_COUNTS: list[int] = [20]
+TARGET_COUNTS: list[int] = [2,5,10,20,50,100,150,200]
 REPEATS_PER_COMBO = 3
 
 # 超时（秒）：算子为确定性纯函数毫秒级，30s 足够；LLM 对齐生产 120s
 OPERATOR_TIMEOUT_SEC = 30.0
 LLM_TIMEOUT_SEC = 120.0
 
-# 双 LLM 源（顺序执行；测试模型均为 deepseek-v4.1-flash-1214，两源模型名不同）：
-# - token_plan 源：模型名传 deepseek-v4.1-flash-1214；禁思考 extra_body enable_thinking
-# - deepseek 官方源：模型名传 deepseek-flash；禁推理 extra_body thinking disabled
-# 两源共用同一份确定性目标数据与材料（需求：测试数据保持一样）
+# 三 LLM 源（顺序执行；token_plan/deepseek 禁推理对齐生产铁律，bigmodel 例外见下）：
+# - token_plan 源：模型 deepseek-v4.1-flash-1214；extra_body enable_thinking=False
+# - deepseek 官方源：模型 deepseek-flash；extra_body thinking disabled
+# - bigmodel 智谱源：模型 glm-5.3-flash（coding 端点）；extra_body enabled+low。
+#   实测（2026-12-21）：该端点对 thinking 参数 200 接受但忽略——disabled/
+#   enabled+low/裸调三种 reasoning_tokens 均 ~180、恒出 reasoning_content，
+#   即 glm-5.3-flash 在 coding 端点无法禁思考；按「不能禁则最低强度」裁定配
+#   enabled+low（参数当前无效但无害，端点日后支持即自动生效为最低档）
+# 三源共用同一份确定性目标数据与材料（需求：测试数据保持一样）
 MODEL_SOURCES: list[dict] = [
     {
         "name": "token_plan",
         "base_url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
         "model": "deepseek-v4.1-flash-1214",
         "api_key_env": "TOKEN_PLAN_API_KEY",
-        "disable_thinking": {"enable_thinking": False},
+        "extra_body": {"enable_thinking": False},
     },
     {
         "name": "deepseek",
         "base_url": "https://api.deepseek.com/v1",
         "model": "deepseek-flash",
         "api_key_env": "DEEPSEEK_API_KEY",
-        "disable_thinking": {"thinking": {"type": "disabled"}},
+        "extra_body": {"thinking": {"type": "disabled"}},
+    },
+    {
+        "name": "bigmodel",
+        "base_url": "https://open.bigmodel.cn/api/coding/paas/v4",
+        "model": "glm-5.3-flash",
+        "api_key_env": "BIGMODEL_API_KEY",
+        "extra_body": {"thinking": {"type": "enabled"}, "reasoning_effort": "low"},
     },
 ]
 
@@ -175,7 +194,7 @@ SCENARIO: dict = {
 }
 
 # ==============================================================================
-# 三、确定性目标工厂（纯函数零随机——双源/多次运行字节级一致）
+# 三、确定性目标工厂（纯函数零随机——三源/多次运行字节级一致）
 # ==============================================================================
 
 
@@ -482,7 +501,7 @@ def parse_card_text(text: str) -> AnalysisCardText | None:
 
 
 # ==============================================================================
-# 七、算子调用层（httpx 计时；统一错误体 {"error":{code,message,operator}}）
+# 七、算子调用层（统一错误体 {"error":{code,message,operator}}）
 # ==============================================================================
 
 
@@ -498,7 +517,7 @@ class OperatorFailure(Exception):
 async def call_operator(client: httpx.AsyncClient, targets: list[dict]) -> dict:
     """POST assess_situation（intentResults/threatResults 不传——算子内部自算）。
 
-    非 2xx / 不可达 / 关键字段缺失 → OperatorFailure；计时由调用方包裹。
+    非 2xx / 不可达 / 关键字段缺失 → OperatorFailure。
     """
     body = {"targets": targets, "scenario": SCENARIO}
     try:
@@ -528,7 +547,9 @@ async def call_operator(client: httpx.AsyncClient, targets: list[dict]) -> dict:
 
 
 # ==============================================================================
-# 八、LLM 层（ChatOpenAI 双源；temperature=0.0 对齐生产，max_retries=0 保真实耗时）
+# 八、LLM 层（create_agent 智能体三源 + checkpoint 跨轮记忆，借鉴
+#     situation_agent：tools=[] + system_prompt 静态注入不进 checkpoint；
+#     temperature=0.0 对齐生产，max_retries=0 保真实耗时）
 # ==============================================================================
 
 
@@ -540,8 +561,31 @@ def build_llm(src: dict, api_key: str) -> ChatOpenAI:
         temperature=0.0,
         timeout=LLM_TIMEOUT_SEC,
         max_retries=0,
-        extra_body=src["disable_thinking"],
+        extra_body=src["extra_body"],
     )
+
+
+def build_agent(src: dict, api_key: str, saver: InMemorySaver):
+    """create_agent 智能体（借鉴 situation_agent 构建方式）。
+
+    checkpointer 用进程内 InMemorySaver 替代生产 Redis saver：脚本自包含
+    不依赖 Redis，进程退出记忆即散（跨运行零残留）。生产 4 中间件不搬
+    （app.* 禁 import）：tools=[] 无工具循环、max_retries=0 本就不重试、
+    单轮 1 次 model call 不可达调用上限——纯文本快路径零影响。
+    """
+    return create_agent(
+        model=build_llm(src, api_key),
+        tools=[],
+        checkpointer=saver,
+        name=f"stress_{src['name']}",
+        system_prompt=SYSTEM_PROMPT,
+    )
+
+
+def _last_ai_text(result: dict) -> str:
+    """agent.ainvoke 返回 → 末条消息文本（借鉴 _shared.last_ai_text 自写）。"""
+    content = result["messages"][-1].content
+    return content if isinstance(content, str) else str(content)
 
 
 # ==============================================================================
@@ -605,13 +649,29 @@ def _report_row(row: dict) -> str:
     note = row.get("note") or ""
     if not note and row["status"] == ST_OK:
         note = (row.get("headline") or "")[:20]
-    return (
+    table = (
         f"| {row['n_targets']} | {row['source']} | {row['repeat']} "
-        f"| {_fmt_sec(row.get('op_sec'))} | {_fmt_sec(row.get('llm_sec'))} "
-        f"| {_fmt_sec(row.get('total_sec'))} "
+        f"| {_fmt_sec(row.get('llm_sec'))} "
         f"| {row.get('material_chars') or '-'} | {row.get('prompt_tokens') or '-'} "
         f"| {row.get('output_chars') or '-'} | {row['status']} | {_md_escape(note)} |\n"
     )
+    # 折叠块：本轮实际收发的消息全文（复现三要素 system+user+output，system 见节头）。
+    # 围栏用四反引号——AI 原文常含 ```json 围栏（PARSE_FAIL 排障关键），三反引号会被提前闭合
+    details = [
+        f"<details><summary>n={row['n_targets']} src={row['source']} r={row['repeat']}"
+        f" · 材料 {row.get('material_chars') or '-'} 字 · 输出 {row.get('output_chars') or '-'} 字"
+        f"</summary>\n",
+    ]
+    material = row.get("material")
+    details.append("\n**user 消息（材料）**\n\n````text\n"
+                   + (material if material else "（本轮未构造——算子段失败）")
+                   + "\n````\n")
+    if "ai_raw" in row:
+        # 记解析前原文（异常轮无 resp：超时/401/LLM_ERROR/超限，不设该键）
+        details.append("\n**AI 原始输出（解析前）**\n\n````json\n"
+                       + row["ai_raw"] + "\n````\n")
+    details.append("\n</details>\n")
+    return table + "".join(details)
 
 
 def _stats_block(rows: list[dict]) -> str:
@@ -624,8 +684,8 @@ def _stats_block(rows: list[dict]) -> str:
 
     lines = [
         "\n## 统计（仅 OK 轮；avg/min/max）\n",
-        "| 目标数 | 源 | 成功数 | 算子 avg/min/max (s) | LLM avg/min/max (s) | 总 avg/min/max (s) |",
-        "|---|---|---|---|---|---|",
+        "| 目标数 | 源 | 成功数 | LLM avg/min/max (s) |",
+        "|---|---|---|---|",
     ]
     keys: list[tuple[int, str]] = []
     for r in rows:
@@ -635,10 +695,8 @@ def _stats_block(rows: list[dict]) -> str:
     for n, src in keys:
         ok = [r for r in rows
               if r["n_targets"] == n and r["source"] == src and r["status"] == ST_OK]
-        op = [r["op_sec"] for r in ok if isinstance(r.get("op_sec"), float)]
         llm = [r["llm_sec"] for r in ok if isinstance(r.get("llm_sec"), float)]
-        tot = [r["total_sec"] for r in ok if isinstance(r.get("total_sec"), float)]
-        lines.append(f"| {n} | {src} | {len(ok)} | {_agg(op)} | {_agg(llm)} | {_agg(tot)} |")
+        lines.append(f"| {n} | {src} | {len(ok)} | {_agg(llm)} |")
     return "\n".join(lines) + "\n"
 
 
@@ -677,19 +735,21 @@ async def _preflight(client: httpx.AsyncClient) -> bool:
 
 async def run_round(
     http: httpx.AsyncClient,
-    llm: ChatOpenAI,
+    agent,
+    thread_id: str,
     src_name: str,
     n_targets: int,
     repeat: int,
 ) -> dict:
-    """单轮：目标构造 → 算子（计时①）→ 材料构造（不计时）→ LLM（计时②）→
-    解析（停表后）。返回行记录；异常按分类矩阵落状态，不向上抛。"""
+    """单轮：目标构造 → 算子（不计时）→ 材料构造（不计时）→ LLM（计时）→
+    解析（停表后）。同组合多轮共 thread——checkpoint 记忆跨轮累积（借鉴
+    situation_agent：r1 首轮无记忆，r2+ 凭历轮 (材料, 结论) 对产出轮间
+    变化/前兆预警）。返回行记录；异常按分类矩阵落状态，不向上抛。"""
     row: dict = {"n_targets": n_targets, "source": src_name, "repeat": repeat,
                  "status": ST_OK, "note": ""}
     targets = build_targets(n_targets)  # 计时窗口外
 
-    # ---- 计时①：算子段（POST 发起 → 响应完成） ----
-    t0 = time.perf_counter()
+    # ---- 算子段（毫秒级纯函数，不计时） ----
     try:
         synthesis = await call_operator(http, targets)
     except OperatorFailure as e:
@@ -697,16 +757,20 @@ async def run_round(
                          "OP_5XX": ST_OP_5XX}[e.kind]
         row["note"] = e.detail[:160]
         return row
-    row["op_sec"] = time.perf_counter() - t0
 
     # ---- 材料构造（计时窗口外；不截断全量注入） ----
     material = build_material(synthesis)
     row["material_chars"] = len(material)
+    row["material"] = material  # 报告折叠块全文记录（用户消息）
 
-    # ---- 计时②：LLM 段（ainvoke 发起 → 输出完成） ----
+    # ---- 计时：LLM 段（ainvoke 发起 → 输出完成；记忆注入/checkpoint 读写
+    #      含在内——对齐生产 situation_agent 耗时语义） ----
     t1 = time.perf_counter()
     try:
-        resp = await llm.ainvoke([("system", SYSTEM_PROMPT), ("user", material)])
+        resp = await agent.ainvoke(
+            {"messages": [HumanMessage(content=material)]},
+            config={"configurable": {"thread_id": thread_id}, "recursion_limit": 8},
+        )
     except openai.AuthenticationError as e:
         row["status"] = ST_LLM_AUTH
         row["note"] = f"401 认证失败：{str(e)[:120]}"
@@ -730,16 +794,15 @@ async def run_round(
         return row
     row["llm_sec"] = time.perf_counter() - t1
 
-    # ---- 总耗时 = 算子段 + LLM 段（构造/解析不计时） ----
-    row["total_sec"] = row["op_sec"] + row["llm_sec"]
-
-    raw = resp.content if isinstance(resp.content, str) else str(resp.content)
+    raw = _last_ai_text(resp)
     row["output_chars"] = len(raw)
-    # prompt_tokens 观测（超限分析用）：usage_metadata 缺席时回退
-    # response_metadata.token_usage（各网关/版本回填位置不一）
-    usage = getattr(resp, "usage_metadata", None)
+    row["ai_raw"] = raw  # 报告折叠块全文记录（解析前 AI 原文）
+    # prompt_tokens 观测（超限分析用）：末条 AIMessage 的 usage_metadata
+    # 缺席时回退 response_metadata.token_usage（各网关/版本回填位置不一）
+    last_msg = resp["messages"][-1]
+    usage = getattr(last_msg, "usage_metadata", None)
     if not (isinstance(usage, dict) and usage.get("prompt_tokens")):
-        meta = getattr(resp, "response_metadata", None) or {}
+        meta = getattr(last_msg, "response_metadata", None) or {}
         usage = meta.get("token_usage") if isinstance(meta, dict) else None
     if isinstance(usage, dict) and usage.get("prompt_tokens"):
         row["prompt_tokens"] = usage["prompt_tokens"]
@@ -758,8 +821,8 @@ def _print_row(row: dict) -> None:
     head = f" headline={row['headline'][:24]}" if row.get("headline") else ""
     note = f" {row['note']}" if row.get("note") else ""
     print(f"[n={row['n_targets']:>3} src={row['source']:<10} r={row['repeat']}] "
-          f"op={_fmt_sec(row.get('op_sec'))}s llm={_fmt_sec(row.get('llm_sec'))}s "
-          f"total={_fmt_sec(row.get('total_sec'))}s {row['status']}{head}{note}")
+          f"llm={_fmt_sec(row.get('llm_sec'))}s "
+          f"{row['status']}{head}{note}")
 
 
 async def main() -> int:
@@ -773,29 +836,37 @@ async def main() -> int:
             return 1
 
         # 报告节头（本次运行的组合与口径说明；明细行逐轮追加）
+        run_id = datetime.now().strftime("%Y%m%d-%H%M%S")
+        saver = InMemorySaver()
         src_desc = "、".join(f"{s['name']}({s['model']})" for s in MODEL_SOURCES)
         _append_report(
             f"\n---\n\n# 态势链路压测 · 运行 {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
             f"- 算子：`{OPERATOR_BASE_URL}{ASSESS_PATH}`（assess_situation 态势装配算子）\n"
             f"- 模型源：{src_desc}\n"
             f"- 目标数量：{TARGET_COUNTS}；每组合重复：{REPEATS_PER_COMBO}\n"
-            f"- 耗时口径：总耗时 = 算子段（POST 发起→响应完成）+ LLM 段（调用发起→输出完成）"
-            f"分段求和；目标/材料构造与结果解析不计入\n\n"
+            f"- 记忆：create_agent 智能体 + InMemorySaver checkpoint（进程内）——每源每"
+            f"组合独立 thread `stress-{run_id}-{{源}}-n{{目标数}}`，运行内跨轮累积"
+            f"（r1 首轮无记忆，r2+ 凭记忆产出轮间变化/前兆预警）、运行间零残留\n"
+            f"- 耗时口径：总耗时 = LLM 段（ainvoke 发起→输出完成）单独计时（含记忆注入"
+            f"与 checkpoint 读写）；算子/目标构造/材料构造/结果解析不计入\n\n"
             f"## 明细\n\n"
-            f"| 目标数 | 源 | 轮 | 算子s | LLMs | 总s | 材料字 | prompt_tok | 输出字 | 状态 | 备注 |\n"
-            f"|---|---|---|---|---|---|---|---|---|---|---|\n"
+            f"<details><summary>SYSTEM_PROMPT（固定，复现三要素 system+user+output）</summary>\n"
+            f"\n````text\n{SYSTEM_PROMPT}\n````\n\n</details>\n"
+            f"| 目标数 | 源 | 轮 | LLMs | 材料字 | prompt_tok | 输出字 | 状态 | 备注 |\n"
+            f"|---|---|---|---|---|---|---|---|---|\n"
         )
 
         try:
             for n in TARGET_COUNTS:
                 for src in MODEL_SOURCES:
-                    llm = build_llm(src, api_keys[src["name"]])
+                    agent = build_agent(src, api_keys[src["name"]], saver)
+                    thread_id = f"stress-{run_id}-{src['name']}-n{n}"
                     op_fail_streak = 0
                     skip_rest = False
                     for r in range(1, REPEATS_PER_COMBO + 1):
                         if skip_rest:
                             break
-                        row = await run_round(http, llm, src["name"], n, r)
+                        row = await run_round(http, agent, thread_id, src["name"], n, r)
                         rows.append(row)
                         _append_report(_report_row(row))
                         _print_row(row)

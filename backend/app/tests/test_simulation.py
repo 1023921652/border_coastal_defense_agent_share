@@ -1,10 +1,12 @@
 """指控平台仿真（app/simulation + HTTP 端点）测试——纯内存，不起 Redis/MySQL。
 
 覆盖（契约对齐接口文档 V1.0）：
-- script.py 剧本数学（海警跨域协同五目标，type 两值 uav/boat）：
+- script.py 剧本数学（海警跨域协同，type 两值 uav/boat；未知目标数
+  SIMULATION_UNKNOWN_TARGET_COUNT 参数化，默认 2 = 原五目标零漂移）：
   tick=0 起点、T-02 t=60 发现降高转向、T-03 t=120 前出占位、
   T-17 t=180 警告生效减速、T-21 背景恒速、全程 payload 可过
-  UpstreamEventStream 校验（heading 已停报——方向断言改经纬航迹）
+  UpstreamEventStream 校验（heading 已停报——方向断言改经纬航迹）；
+  生成目标（T-Uxx）确定性/画布边界/数量守卫
 - state.py：seq 单调、环形淘汰 truncated、since=-1 尾部窗口、
   coa_by_sid/report_by_sid 各保 50（键 situationId/taskId）
 - situation/coa-result/report-result 推送端点（免鉴权）：入 state 分流、
@@ -31,6 +33,7 @@ import pytest
 from app.agent.tracks.schemas import UpstreamEventStream
 from app.core.config import settings
 from app.simulation import publisher as publisher_mod
+from app.simulation import script as script_mod
 from app.simulation import state as state_mod
 from app.simulation.script import (
     COS_LAT,
@@ -39,6 +42,7 @@ from app.simulation.script import (
     ORIGIN_LAT,
     ORIGIN_LON,
     SCRIPT_MAX_TICKS,
+    _build_target_specs,
     build_tick_payload,
 )
 from app.simulation.state import simulation_state
@@ -51,6 +55,13 @@ def _reset_singleton():
     simulation_state.reset_for_test()
     yield
     simulation_state.reset_for_test()
+
+
+@pytest.fixture(autouse=True)
+def _baseline_script_targets(monkeypatch):
+    """剧本目标表固定基线（3 友方 + T-17/T-21）——本机 .env 设了
+    SIMULATION_UNKNOWN_TARGET_COUNT 时既有用例语义不受影响。"""
+    monkeypatch.setattr(script_mod, "_TARGET_SPECS", _build_target_specs(2))
 
 
 # ============ script.py 剧本数学 ============
@@ -175,6 +186,60 @@ def test_script_payload_validates_all_ticks():
                 assert t.altitude == 0.0
             assert 121.4 < t.longitude < 121.9
             assert 31.0 < t.latitude < 31.4
+
+
+def test_script_default_baseline_five_targets():
+    """N=2（默认）零漂移：目标集合恰为原五目标，生成器不介入。"""
+    specs = _build_target_specs(2)
+    assert [s.target_id for s in specs] == [
+        "T-01", "T-02", "T-03", "T-17", "T-21",
+    ]
+
+
+def test_script_single_unknown_keeps_t17_only():
+    """N=1 只留查缉目标 T-17（剧本未知目标顺序即优先级）。"""
+    specs = _build_target_specs(1)
+    assert [s.target_id for s in specs] == ["T-01", "T-02", "T-03", "T-17"]
+
+
+def test_script_generated_specs_deterministic_and_in_canvas():
+    """N=10：13 目标 = 3 友方 + T-17/T-21 + T-U01~T-U08；确定性可复现、
+    生成目标全 unknown、uav/boat 域自洽、起讫两拍均在 ±20km 画布内。"""
+    specs = _build_target_specs(10)
+    ids = [s.target_id for s in specs]
+    assert len(specs) == 13
+    assert len(set(ids)) == 13  # uuid 唯一
+    assert ids[:5] == ["T-01", "T-02", "T-03", "T-17", "T-21"]
+    assert ids[5:] == [f"T-U{i:02d}" for i in range(1, 9)]
+
+    # 确定性：两次构建逐字段全等（跨运行可复现）
+    again = _build_target_specs(10)
+    keys = lambda seq: [(s.target_id, s.type, round(s.start_x, 9),
+                         round(s.start_y, 9), s.domain) for s in seq]
+    assert keys(specs) == keys(again)
+
+    generated = specs[5:]
+    assert any(s.type == "uav" for s in generated)  # air 域混合被覆盖
+    for s in generated:
+        assert s.state_at(0)[2] == "unknown"          # iff 恒 unknown
+        assert s.state_at(0)[1] > 0.0                 # 速度恒正
+        if s.type == "uav":
+            assert s.domain == "air"
+            assert s.alt_at is not None and s.alt_at(0) > 0.0
+        else:
+            assert s.domain == "surface"
+            assert s.alt_at is None
+    for tick in (0, SCRIPT_MAX_TICKS - 1):
+        for s in generated:
+            x, y = script_mod._position_at(s, tick)
+            assert abs(x) <= 20.0 and abs(y) <= 20.0  # 画布 ±20km 内
+
+
+def test_script_unknown_count_validation():
+    """守卫：越界（<1 或 >197）raise ValueError（Settings 之外的第二道闸）。"""
+    for bad in (0, -1, 198):
+        with pytest.raises(ValueError):
+            _build_target_specs(bad)
 
 
 # ============ state.py ============
@@ -651,6 +716,7 @@ async def test_router_start_idempotent_and_stop(auth_client, monkeypatch):
     assert r.json()["data"] == {
         "already_running": False, "running": True, "tick": 0,
         "started_at": simulation_state.started_at,
+        "target_count": 5,  # 基线 fixture（3 友方 + 2 未知）下透出
     }
 
     # 已运行 → 幂等，不重复拉起

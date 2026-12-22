@@ -45,7 +45,7 @@ class AgentTask(BaseModel):
     taskTypeLabel: str = Field(description="任务类型中文标签（监视/软杀伤/拦截/无）")
     planText: str = Field(
         min_length=1,
-        description="任务级处置文本：首行态势摘要，含策略/软杀伤/梯次拦截/时序说明",
+        description="任务级处置文本（行式结构：首行目标态势摘要→策略行→装备行，无人协同平台按行解析）",
     )
     equipments: list[AgentEquipment] = Field(
         default_factory=list, description="任务装备清单（仅监视/无任务可为空）"

@@ -29,6 +29,7 @@ from app.agent.subagent.coa_agent.render import (
     fallback_task_plan_text,
     summarize_plan,
 )
+from app.agent.subagent.coa_agent.prompts import PLAN_AGENT_SYSTEM_PROMPT
 from app.agent.subagent.coa_agent.schemas import PlanTextItem, PlanTextSummaries
 from app.c2 import client as c2_mod
 from app.trace import recorder
@@ -587,8 +588,9 @@ class TestGenerateAndDispatch:
         assert updates[0][1]["targetPlans"] == published[0]["targetPlans"]
         assert r == summarize_plan({"targetPlans": published[0]["targetPlans"]})
 
-    async def test_suggestions_appended_to_plan_text(self, monkeypatch):
-        """智能体失败回退算子链时指令仍完整体现：逐任务 planText 尾部追加。"""
+    async def test_suggestions_not_appended_in_fallback_plan_text(self, monkeypatch):
+        """智能体失败回退算子链时指令不注入 planText：`_append_operator_section`
+        指令段尾部追加随行式化退役（破坏三行结构），回退链 planText 纯行式。"""
         published, updates, _ = _install_service_mocks(
             monkeypatch, agent_exc=PlanAgentError("invoke failed")
         )
@@ -596,9 +598,10 @@ class TestGenerateAndDispatch:
         r = await svc.generate_and_dispatch([["T-17", "T-21"]], sug)
         assert r == SUMMARY
         for t in updates[0][1]["targetPlans"]:
-            assert t["planText"].endswith(f"## 值班员处置指令\n{sug}")
+            assert "## 值班员处置指令" not in t["planText"]
+            assert sug not in t["planText"]
         for t in published[0]["targetPlans"]:
-            assert "## 值班员处置指令" in t["planText"]
+            assert "## 值班员处置指令" not in t["planText"]
 
     async def test_publish_failure_still_returns_summary(self, monkeypatch):
         """推送失败：方案已回填 MySQL（真相源），返回摘要不抛。"""
@@ -745,7 +748,10 @@ class TestGenerateAgentRoute:
         assert r == SUMMARY and calls["plan"]
         assert published[0]["headline"] == "T-17的处置方案"
         assert updates[0][1]["targetPlans"][0]["targetUuids"] == ["T-17"]
-        assert "## 值班员处置指令" in updates[0][1]["targetPlans"][0]["planText"]
+        # 回退链 planText 纯行式（_append_operator_section 已无调用点——
+        # 「## 值班员处置指令」尾部追加段破坏三行结构，随行式化退役）
+        assert updates[0][1]["targetPlans"][0]["planText"] == PLAN_TEXT_T17
+        assert "## 值班员处置指令" not in updates[0][1]["targetPlans"][0]["planText"]
 
     async def test_agent_no_card_falls_back(self, monkeypatch):
         """无研判卡 → 回退算子链统一 ⚠️ 语义（不触 LLM）。"""
@@ -800,6 +806,12 @@ class TestGenerateAgentRoute:
         r = await svc.generate_and_dispatch(["T-17"], "派艇")
         assert r == AGENT_SUMMARY and published == []
         assert len(updates) == 1
+
+    def test_prompt_plan_text_line_format(self):
+        """完整链 system prompt 的 planText 行式格式段与快速路径同构（防回归）。"""
+        assert "## planText 行式格式" in PLAN_AGENT_SYSTEM_PROMPT
+        assert "60~200" in PLAN_AGENT_SYSTEM_PROMPT
+        assert "120~400" not in PLAN_AGENT_SYSTEM_PROMPT
 
 
 # ============ coa_round span（L1 树「处置方案」节点数据源） ============
