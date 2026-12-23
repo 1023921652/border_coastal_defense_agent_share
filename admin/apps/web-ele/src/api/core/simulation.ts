@@ -26,11 +26,15 @@ export namespace SimulationApi {
     iff?: string;
     intentConfidence?: number;
     intentLabel?: string;
+    /** 意图 BetP 分布（backend 降序+中文 label；旧卡/降级目标无键） */
+    intentBetp?: null | Array<{ intent: string; label: string; p: number }>;
     position?: TargetPosition;
     status?: 'failed' | 'ok';
     threatIndex?: number;
     threatLevel?: string;
     threatLevelLabel?: string;
+    /** AHP 威胁四准则得分（中文键 0-1；旧卡/降级目标无键） */
+    threatCriteria?: null | Record<string, number>;
     type?: string;
     typeLabel?: string;
     uuid: string;

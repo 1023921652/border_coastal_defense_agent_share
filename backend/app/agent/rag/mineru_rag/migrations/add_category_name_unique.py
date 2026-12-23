@@ -65,9 +65,10 @@ async def _find_name_conflicts(conn) -> list[dict]:
 
 async def _run(apply: bool) -> int:
     async with async_session_factory() as s:
-        async with s.begin() as conn:
+        # s.begin() 返回 AsyncSessionTransaction（无 execute）——一律用 session 本身
+        async with s.begin():
             # 表存在性
-            r = await conn.execute(
+            r = await s.execute(
                 text(
                     "SELECT 1 FROM information_schema.tables "
                     "WHERE table_schema = DATABASE() AND table_name = :t"
@@ -79,12 +80,12 @@ async def _run(apply: bool) -> int:
                 return 2
 
             # 幂等：约束已存在
-            if await _constraint_exists(conn):
+            if await _constraint_exists(s):
                 logger.info("unique key %s already exists; nothing to do", _CONSTRAINT_NAME)
                 return 0
 
             # 存量冲突检测
-            conflicts = await _find_name_conflicts(conn)
+            conflicts = await _find_name_conflicts(s)
             if conflicts:
                 logger.error(
                     "found %d duplicate name group(s); resolve manually before --apply:",
@@ -106,7 +107,7 @@ async def _run(apply: bool) -> int:
                 )
                 return 0
 
-            await conn.execute(
+            await s.execute(
                 text(
                     f"ALTER TABLE {_TABLE} "
                     f"ADD UNIQUE KEY {_CONSTRAINT_NAME} (enterprise_id, name)"

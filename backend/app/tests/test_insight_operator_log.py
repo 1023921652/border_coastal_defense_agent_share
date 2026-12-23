@@ -3,6 +3,7 @@
 # overview/L1 三端点的 DB 读路径一律 monkeypatch trace_repository，不触 MySQL。
 import httpx
 import pytest
+from datetime import datetime
 from fastapi.testclient import TestClient
 from unittest.mock import AsyncMock
 
@@ -204,13 +205,14 @@ def test_endpoint_envelope_and_empty_shape(monkeypatch):
             assert body["code"] == 200
             data = body["data"]
             assert set(data) >= {"ts", "running", "tick", "tracks", "card",
-                                 "operator_log", "window_targets", "pipeline",
-                                 "supervisor", "target_history"}
+                                 "operator_log", "window_targets",
+                                 "target_history"}
             assert data["card"] is None and data["tracks"] == []
             assert data["operator_log"] == {"items": []}
-            assert data["window_targets"] == [] and data["pipeline"] is None
-            assert data["supervisor"] == {"demand_tasks": []}
+            assert data["window_targets"] == []
             assert data["target_history"] == {}
+            # pipeline/supervisor 节已退役（直连链 + W1 改态势卡 AI 研判）
+            assert "pipeline" not in data and "supervisor" not in data
     finally:
         app.dependency_overrides.clear()
 
@@ -272,19 +274,15 @@ def test_endpoint_items_failure_degrades(monkeypatch):
         app.dependency_overrides.clear()
 
 
-# ---------- overview 新三节：窗口目标 / 研判轮全景 / W1 按需任务摘要 ----------
+# ---------- overview 新节：窗口目标 / 目标研判历史 ----------
 
 
-def _mock_round_reads(monkeypatch, *, pipeline=None, demand=None, history=None):
-    """打桩研判轮两读 + 目标研判历史读函数（默认空态），防 no_db_reset 用例触真 DB。"""
-    monkeypatch.setattr(
-        "app.trace.repository.alatest_round_outputs",
-        AsyncMock(return_value=pipeline),
-    )
-    monkeypatch.setattr(
-        "app.trace.repository.arecent_summaries",
-        AsyncMock(side_effect=lambda a, i, l: (demand or [])),
-    )
+def _mock_round_reads(monkeypatch, *, history=None):
+    """打桩目标研判历史读函数（默认空态），防 no_db_reset 用例触真 DB。
+
+    曾同桩 alatest_round_outputs / arecent_summaries——直连研判链下
+    supervisor 锚点 span 消失 + W1 改为态势卡 AI 研判，两查询已随
+    pipeline/supervisor 节退役删除（2026-12-24）。"""
     monkeypatch.setattr(
         "app.situation.repository.arecent_target_history",
         AsyncMock(side_effect=lambda l: (history or {})),
@@ -380,51 +378,16 @@ def test_endpoint_tracks_from_window(monkeypatch):
         app.dependency_overrides.clear()
 
 
-def test_endpoint_pipeline_and_supervisor_pass_through(monkeypatch):
-    """研判节/W1 摘要节：pipeline 与 supervisor 透传 + TTL 缓存命中（mock 只查一次）。"""
-    pipeline = {
-        "trace_id": "maritime-graph-t1", "round_ts": "2026-11-13T10:00:00",
-        "intents": {"T-17": {"uuid": "T-17", "intent": {}}},
-        "threats": {"T-17": {"uuid": "T-17", "threat": {}}},
-        "agent_card": {"headline": "h", "synthesis_text": "s"},
-        "spans": [{"interface": "maritime_round", "ok": True}],
-    }
-    demand = [{"interface": "coa_round", "ts": "t", "ok": True,
-               "duration_ms": 9, "output_summary": "方案已下发"}]
-    monkeypatch.setattr(
-        "app.trace.repository.a_interface_items", AsyncMock(return_value=[])
-    )
-    _mock_round_reads(monkeypatch)
-    latest = AsyncMock(return_value=pipeline)
-    monkeypatch.setattr("app.trace.repository.alatest_round_outputs", latest)
-    monkeypatch.setattr(
-        "app.trace.repository.arecent_summaries",
-        AsyncMock(side_effect=lambda a, i, l: demand),
-    )
-
-    _auth_override()
-    try:
-        with TestClient(app) as client:
-            r1 = client.get("/api/v1/agent/insight/overview")
-            r2 = client.get("/api/v1/agent/insight/overview")
-            assert r1.status_code == 200 and r2.status_code == 200
-            data = r2.json()["data"]
-            assert data["pipeline"]["trace_id"] == "maritime-graph-t1"
-            assert data["pipeline"]["spans"][0]["interface"] == "maritime_round"
-            assert data["supervisor"]["demand_tasks"][0]["interface"] == "coa_round"
-            # TTL 5s 内第二次请求命中缓存——两查各只执行一次
-            assert latest.await_count == 1
-    finally:
-        app.dependency_overrides.clear()
-
-
 def test_endpoint_target_history_pass_through(monkeypatch):
     """历史节：target_history（意图+威胁键）透传 + TTL 缓存命中；查询故障降级空 dict 不 5xx。"""
     history = {
         "T-17": [
             {"ts": "2026-11-23T10:01:00", "intentLabel": "观察侦察",
              "intentConfidence": 0.71, "threatIndex": 0.62,
-             "threatLevel": "high", "threatLevelLabel": "重要"},
+             "threatLevel": "high", "threatLevelLabel": "重要",
+             "intentBetp": [{"intent": "recon", "label": "观察侦察", "p": 0.71}],
+             "threatCriteria": {"目标能力": 0.5, "意图威胁": 0.6,
+                                "时空紧迫": 0.7, "要地价值": 0.8}},
             {"ts": "2026-11-23T10:00:30", "intentLabel": "接近进入",
              "intentConfidence": 0.64, "threatIndex": 0.35,
              "threatLevel": "moderate", "threatLevelLabel": "一般"},
@@ -464,16 +427,13 @@ def test_endpoint_target_history_pass_through(monkeypatch):
         app.dependency_overrides.clear()
 
 
-def test_endpoint_pipeline_failure_degrades(monkeypatch):
-    """研判节故障不拖垮其余节：pipeline=None + supervisor 空态，端点仍 200。"""
+def test_endpoint_pipeline_and_supervisor_removed(monkeypatch):
+    """防回归：pipeline/supervisor 节已退役——overview 响应不再含两键
+    （直连链无 supervisor 锚点 span，W1 已改为态势卡 AI 研判面板）。"""
     monkeypatch.setattr(
         "app.trace.repository.a_interface_items", AsyncMock(return_value=[])
     )
     _mock_round_reads(monkeypatch)
-    monkeypatch.setattr(
-        "app.trace.repository.alatest_round_outputs",
-        AsyncMock(side_effect=RuntimeError("db boom")),
-    )
     simulation_state.latest_card = {"situationId": "3",
                                     "headline": "y", "targets": []}
 
@@ -483,8 +443,8 @@ def test_endpoint_pipeline_failure_degrades(monkeypatch):
             r = client.get("/api/v1/agent/insight/overview")
             assert r.status_code == 200
             data = r.json()["data"]
-            assert data["pipeline"] is None
-            assert data["supervisor"] == {"demand_tasks": []}
+            assert "pipeline" not in data
+            assert "supervisor" not in data
             assert data["card"]["situationId"] == "3"
     finally:
         app.dependency_overrides.clear()
@@ -571,5 +531,110 @@ def test_span_detail_endpoint(monkeypatch):
 
             amock.side_effect = RuntimeError("boom")
             assert client.get("/api/v1/agent/insight/spans/3").status_code == 500
+    finally:
+        app.dependency_overrides.clear()
+
+
+# ---------- /spans/search（W2/W3 历史条目定位后端路径） ----------
+
+_SEARCH_ITEMS = [
+    {"id": 42, "ts": "2026-11-11T10:00:05", "interface": "assess_situation",
+     "name": "算子 assess_situation", "target_id": None, "ok": True,
+     "duration_ms": 25, "trace_id": "maritime-direct-1"},
+]
+
+
+def test_span_search_endpoint_pass_through(monkeypatch):
+    """/spans/search 透传检索结果；interfaces 逗号拆分、naive ts 原样解析。"""
+    amock = AsyncMock(return_value=_SEARCH_ITEMS)
+    monkeypatch.setattr("app.trace.repository.asearch_spans", amock)
+    _auth_override()
+    try:
+        with TestClient(app) as client:
+            r = client.get(
+                "/api/v1/agent/insight/spans/search",
+                params={
+                    "interfaces": "assess_intent, assess_situation",
+                    "target_id": "T-17",
+                    "ts": "2026-11-11T10:00:00",
+                    "limit": 3,
+                },
+            )
+            assert r.status_code == 200
+            assert r.json()["data"] == {"items": _SEARCH_ITEMS}
+            args, kwargs = amock.call_args
+            assert args[0] == ["assess_intent", "assess_situation"]  # 拆分+strip
+            assert args[1] == "T-17"
+            assert args[2] == datetime(2026, 11, 11, 10, 0, 0)  # naive 直解析
+            assert kwargs == {"limit": 3}
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_span_search_ts_aware_converted_to_naive_bj(monkeypatch):
+    """带时区 ts 自动转北京 naive（DB 列口径）；非法 ts 容错按缺失（None）。"""
+    # 返回非空防触发「窗口空回退」二次调用（回退调用 ts=None 会盖掉 call_args）
+    amock = AsyncMock(return_value=_SEARCH_ITEMS)
+    monkeypatch.setattr("app.trace.repository.asearch_spans", amock)
+    _auth_override()
+    try:
+        with TestClient(app) as client:
+            r = client.get(
+                "/api/v1/agent/insight/spans/search",
+                params={"interfaces": "assess_situation", "ts": "2026-11-11T02:00:00+00:00"},
+            )
+            assert r.status_code == 200
+            assert amock.call_args.args[2] == datetime(2026, 11, 11, 10, 0, 0)
+
+            amock.reset_mock()
+            amock.return_value = _SEARCH_ITEMS
+            r2 = client.get(
+                "/api/v1/agent/insight/spans/search",
+                params={"interfaces": "assess_situation", "ts": "not-a-time"},
+            )
+            assert r2.status_code == 200
+            assert amock.call_args.args[2] is None
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_span_search_empty_window_falls_back_to_latest(monkeypatch):
+    """ts 窗口全落空 → 回退无条件最新（ts=None 二次调用），免前端二次往返。"""
+    amock = AsyncMock(side_effect=[[], _SEARCH_ITEMS])
+    monkeypatch.setattr("app.trace.repository.asearch_spans", amock)
+    _auth_override()
+    try:
+        with TestClient(app) as client:
+            r = client.get(
+                "/api/v1/agent/insight/spans/search",
+                params={"interfaces": "assess_situation", "ts": "2026-11-11T10:00:00"},
+            )
+            assert r.status_code == 200
+            assert r.json()["data"] == {"items": _SEARCH_ITEMS}
+            assert amock.await_count == 2
+            assert amock.call_args.args[2] is None  # 回退调用 ts=None
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_span_search_guards(monkeypatch):
+    """interfaces 空 → 空 items 零查询；查询故障 → 200 空 items（降级不 5xx）。"""
+    amock = AsyncMock(return_value=_SEARCH_ITEMS)
+    monkeypatch.setattr("app.trace.repository.asearch_spans", amock)
+    _auth_override()
+    try:
+        with TestClient(app) as client:
+            r = client.get("/api/v1/agent/insight/spans/search")
+            assert r.status_code == 200
+            assert r.json()["data"] == {"items": []}
+            assert amock.await_count == 0
+
+            amock.side_effect = RuntimeError("boom")
+            r2 = client.get(
+                "/api/v1/agent/insight/spans/search",
+                params={"interfaces": "assess_situation"},
+            )
+            assert r2.status_code == 200
+            assert r2.json()["data"] == {"items": []}
     finally:
         app.dependency_overrides.clear()

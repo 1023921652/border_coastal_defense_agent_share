@@ -71,7 +71,7 @@ async def _main(apply: bool) -> int:
                     logger.info("[report-cols] 准备加列 situation_cards.%s", col)
                     if apply:
                         await s.execute(
-                            text(f"ALTER TABLE situation_cards ADD COLUMN {ddl}")
+                            text(f"ALTER TABLE situation_cards ADD COLUMN {col} {ddl}")
                         )
         if apply:
             async with async_session_factory() as s:

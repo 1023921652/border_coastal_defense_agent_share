@@ -1,7 +1,7 @@
 <script lang="ts" setup>
 import type { TraceLocate } from '../composables/useInsightFeed';
 
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed } from 'vue';
 
 import {
   IFF_COLORS,
@@ -13,50 +13,45 @@ import HudShellPanel from './HudShellPanel.vue';
 import LockButton from './LockButton.vue';
 
 /**
- * V3 W3 威胁评估（数据源=末次已知威胁算子输出，跨轮持久——轮切空窗保持
- * 上次结果、新输出落库即更新，头部时刻与结果同源绑定 + 历轮态势卡）：
- * 焦点目标身份行（敌我色点 + uuid + 类型，与 W2 同款）+ 定级大字
- * （threatIndex×100 橙发光）+ 威胁指数环（conic 62px）+ 因子雷达（criteria
- * 四边形 canvas，原型参数复刻）+ 历史威胁时间线（situation_cards 历轮卡
+ * V3 W3 威胁评估（数据源=态势卡源逐目标最新研判结果 useInsightFeed.
+ * lastVerdictByTid，跨轮持久——卡源天然无轮切空窗）：焦点目标身份行
+ * （敌我色点 + uuid + 类型，与 W2 同款）+ 定级大字（定级中文 + 四档色）
+ * + 威胁指数环（conic 62px）+ 历史威胁时间线（situation_cards 历轮卡
  * 抽取，最新在前，定级跃变行高亮；默认折叠收起，summary 展示条数）。
- * 头部显示研判轮次时刻 + 锁按钮（「1+N」混排，与 W2 同款）。
+ * 头部显示研判时刻（卡 createTime 截短）+ 锁按钮（「1+N」混排，与 W2 同款）。
  */
 defineOptions({ name: 'ThreatWindow' });
 
 const props = defineProps<{
   /** 历史威胁（键=目标 uuid；overview target_history 节） */
   historyMap?: Record<string, InsightApi_TargetHistoryItem[]>;
-  /** 是否已有研判轮（pipeline 节非空） */
-  hasRound?: boolean;
   /** 是否已锁定目标（锁按钮高亮态） */
   locked?: boolean;
   /** 锁定目标 uuid（锁定态徽标；未锁 null） */
   lockTid?: null | string;
-  /** 威胁评估算子输出（焦点目标；null=该目标本轮无威胁算子输出） */
-  result: InsightApi_ThreatSpanOut | null;
-  /** 研判轮完成时刻（北京 ISO；算子轮标识） */
-  roundTs?: null | string;
   /** 焦点目标（身份行：uuid/类型/敌我；null=窗口无目标） */
   target?: InsightApi_WindowTarget | null;
-  /** 航迹窗口无目标——盖「等待数据接入」空态层（与 hasRound 语义正交） */
+  /** 逐目标最新研判结果（卡源；null=该目标尚无研判卡——新目标待下轮） */
+  verdict: InsightApi_TargetHistoryItem | null;
+  /** 航迹窗口无目标——盖「等待数据接入」空态层（与 verdict 缺席语义正交） */
   waiting?: boolean;
 }>();
 
 const emit = defineEmits<{
-  /** 历史条目「查看」→ 链路追踪定位（iface+目标+ts 邻近匹配历轮 span） */
+  /** 历史条目「查看」→ 链路追踪定位（候选接口+目标+ts 邻近匹配历轮 span：
+   *  旧链/consult 轮单目标 evaluate_threat 优先，现行直连链落综合算子
+   *  assess_situation——其 response 含逐目标威胁结果） */
   inspect: [loc: TraceLocate];
   toggleLock: [];
 }>();
-type InsightApi_ThreatSpanOut = import('#/api').InsightApi.ThreatSpanOut;
 type InsightApi_WindowTarget = import('#/api').InsightApi.WindowTarget;
 type InsightApi_TargetHistoryItem = import('#/api').InsightApi.TargetHistoryItem;
 
-const threat = computed(() => props.result?.threat ?? null);
-const roundTime = computed(() => (props.roundTs ?? '').slice(11, 19) || '');
+const roundTime = computed(() => (props.verdict?.ts ?? '').slice(11, 19) || '');
 
 const levelMeta = computed(
   () =>
-    THREAT_LEVELS[threat.value?.threatLevel ?? ''] ?? {
+    THREAT_LEVELS[props.verdict?.threatLevel ?? ''] ?? {
       color: '#7C93B0',
       label: '--',
     },
@@ -64,7 +59,7 @@ const levelMeta = computed(
 
 /** 指数 0-1（异常值 clamp） */
 const indexVal = computed(() => {
-  const v = threat.value?.threatIndex;
+  const v = props.verdict?.threatIndex;
   return typeof v === 'number' && Number.isFinite(v)
     ? Math.min(1, Math.max(0, v))
     : 0;
@@ -77,126 +72,7 @@ const ringStyle = computed(() => {
   };
 });
 
-/** 因子雷达数据（中文键即轴标签，值 clamp 0-1） */
-const radarEntries = computed(() =>
-  Object.entries(threat.value?.criteria ?? {})
-    .filter(([, v]) => typeof v === 'number' && Number.isFinite(v))
-    .map(([label, v]) => ({
-      label,
-      value: Math.min(1, Math.max(0, v as number)),
-    })),
-);
-const hasRadarData = computed(() => radarEntries.value.length >= 3);
-
-const radarRef = ref<HTMLCanvasElement | null>(null);
-const radarBoxRef = ref<HTMLDivElement | null>(null);
-let radarRO: null | ResizeObserver = null;
-
-/** 原型雷达参数复刻：cy=H/2+6、R=min/2-24、四圈网格（外圈 .35 其余 .12）、
- * 轴 .15、标签 #7C93B0 @R+14、数据面 rgba(255,159,67,.22)/#FF9F43 1.6/发光 8 */
-function drawRadar() {
-  const cvs = radarRef.value;
-  const box = radarBoxRef.value;
-  if (!cvs || !box) return;
-  const dpr = window.devicePixelRatio || 1;
-  const w = box.clientWidth;
-  const h = box.clientHeight;
-  if (w <= 0 || h <= 0) return;
-  cvs.width = Math.round(w * dpr);
-  cvs.height = Math.round(h * dpr);
-  cvs.style.width = `${w}px`;
-  cvs.style.height = `${h}px`;
-  const ctx = cvs.getContext('2d');
-  if (!ctx) return;
-
-  const entries = radarEntries.value;
-  const n = Math.max(3, entries.length);
-  const cx = (w * dpr) / 2;
-  const cy = (h * dpr) / 2 + 6 * dpr;
-  const R = (Math.min(w, h) * dpr) / 2 - 24 * dpr;
-  if (R <= 0) return;
-
-  const pt = (i: number, r: number): [number, number] => {
-    const ang = (Math.PI * 2 * i) / n - Math.PI / 2;
-    return [cx + Math.cos(ang) * r, cy + Math.sin(ang) * r];
-  };
-
-  for (let g = 1; g <= 4; g += 1) {
-    ctx.beginPath();
-    for (let i = 0; i <= n; i += 1) {
-      const [x, y] = pt(i % n, (R * g) / 4);
-      if (i === 0) {
-        ctx.moveTo(x, y);
-      } else {
-        ctx.lineTo(x, y);
-      }
-    }
-    ctx.strokeStyle = `rgba(0, 229, 255, ${g === 4 ? 0.35 : 0.12})`;
-    ctx.lineWidth = 1 * dpr;
-    ctx.stroke();
-  }
-
-  ctx.strokeStyle = 'rgba(0, 229, 255, 0.15)';
-  ctx.lineWidth = 1 * dpr;
-  ctx.font = `${9.5 * dpr}px sans-serif`;
-  ctx.fillStyle = '#7C93B0';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  for (let i = 0; i < n; i += 1) {
-    const [x, y] = pt(i, R);
-    ctx.beginPath();
-    ctx.moveTo(cx, cy);
-    ctx.lineTo(x, y);
-    ctx.stroke();
-    if (i < entries.length) {
-      const [lx, ly] = pt(i, R + 14 * dpr);
-      ctx.fillText(entries[i]!.label, lx, ly);
-    }
-  }
-
-  if (!hasRadarData.value) return;
-
-  ctx.beginPath();
-  entries.forEach((e, i) => {
-    const [x, y] = pt(i, R * e.value);
-    if (i === 0) {
-      ctx.moveTo(x, y);
-    } else {
-      ctx.lineTo(x, y);
-    }
-  });
-  ctx.closePath();
-  ctx.fillStyle = 'rgba(255, 159, 67, 0.22)';
-  ctx.fill();
-  ctx.strokeStyle = '#FF9F43';
-  ctx.lineWidth = 1.6 * dpr;
-  ctx.shadowColor = '#FF9F43';
-  ctx.shadowBlur = 8 * dpr;
-  ctx.stroke();
-  ctx.shadowBlur = 0;
-}
-
-watch(
-  radarEntries,
-  () => {
-    requestAnimationFrame(drawRadar);
-  },
-  { flush: 'post' },
-);
-
-onMounted(() => {
-  drawRadar();
-  if (radarBoxRef.value && typeof ResizeObserver !== 'undefined') {
-    radarRO = new ResizeObserver(() => requestAnimationFrame(drawRadar));
-    radarRO.observe(radarBoxRef.value);
-  }
-});
-onBeforeUnmount(() => {
-  radarRO?.disconnect();
-  radarRO = null;
-});
-
-/** 焦点目标威胁历史（最新在前；与明细空态正交——历史独立于本轮算子输出） */
+/** 焦点目标威胁历史（最新在前；与明细空态正交——历史独立于最新卡结果） */
 const history = computed(
   () => props.historyMap?.[props.target?.uuid ?? ''] ?? [],
 );
@@ -220,6 +96,84 @@ function fmtIdx(v: null | number | undefined): string {
     ? String(Math.round(Math.min(1, Math.max(0, v)) * 100))
     : '--';
 }
+
+/** 雷达轴（threatCriteria 中文键 0-1 得分；过滤非有限值 + clamp 防理论
+ *  越界，保留算子 C1→C4 原键序）。轴数 <3 不成多边形——整块隐藏
+ *  （旧卡无键 / 降级轮 null / 畸形数据） */
+const radarAxes = computed(() => {
+  const crit = props.verdict?.threatCriteria;
+  if (!crit) return [];
+  return Object.entries(crit).flatMap(([k, v]) =>
+    typeof v === 'number' && Number.isFinite(v)
+      ? [{ label: k, score: Math.min(1, Math.max(0, v)) }]
+      : [],
+  );
+});
+
+/* 雷达几何（纯 SVG 手绘零依赖）：viewBox 240×220 中心 (120,106)，轴顶点
+   半径 74，顶点外留 14+ 标签边距（中文准则名 4 字 + 得分数值两行） */
+const VB_W = 240;
+const VB_H = 220;
+const RADAR_CX = 120;
+const RADAR_CY = 106;
+const RADAR_R = 74;
+const RING_STEPS = [0.25, 0.5, 0.75, 1] as const;
+
+function axisAngle(i: number, n: number): number {
+  return (Math.PI * 2 * i) / n - Math.PI / 2;
+}
+
+function polar(angle: number, radius: number): { x: number; y: number } {
+  return {
+    x: RADAR_CX + radius * Math.cos(angle),
+    y: RADAR_CY + radius * Math.sin(angle),
+  };
+}
+
+function polyPointsOf(radiusOf: (i: number) => number): string {
+  const n = radarAxes.value.length;
+  return Array.from({ length: n }, (_, i) => {
+    const p = polar(axisAngle(i, n), radiusOf(i));
+    return `${p.x.toFixed(1)},${p.y.toFixed(1)}`;
+  }).join(' ');
+}
+
+/** 网格环（四档刻度同心 n 边形） */
+const radarRings = computed(() =>
+  RING_STEPS.map((s) => polyPointsOf(() => RADAR_R * s)),
+);
+/** 轴线（中心→顶点） */
+const radarSpokes = computed(() => {
+  const n = radarAxes.value.length;
+  return Array.from({ length: n }, (_, i) => {
+    const p = polar(axisAngle(i, n), RADAR_R);
+    return { x1: RADAR_CX, y1: RADAR_CY, x2: p.x, y2: p.y };
+  });
+});
+/** 得分多边形顶点串（多边形色=主定级四档色，与定级环同源） */
+const radarPolygon = computed(() =>
+  polyPointsOf((i) => (radarAxes.value[i]?.score ?? 0) * RADAR_R),
+);
+const radarDots = computed(() => {
+  const n = radarAxes.value.length;
+  return radarAxes.value.map((a, i) =>
+    polar(axisAngle(i, n), a.score * RADAR_R),
+  );
+});
+/** 轴标签（顶点外延 14；名字+得分两行居中，anchor 统一 middle） */
+const radarLabels = computed(() => {
+  const n = radarAxes.value.length;
+  return radarAxes.value.map((a, i) => {
+    const p = polar(axisAngle(i, n), RADAR_R + 14);
+    return { label: a.label, score: a.score, x: +p.x.toFixed(1), y: +p.y.toFixed(1) };
+  });
+});
+/** 上轴刻度标注（0.5/1.0；其余档位视觉自明不标防拥挤） */
+const radarTicks = [0.5, 1].map((v) => ({
+  v,
+  x: RADAR_CX + 3,
+  y: RADAR_CY - RADAR_R * v + 3,
+}));
 </script>
 
 <template>
@@ -230,7 +184,7 @@ function fmtIdx(v: null | number | undefined): string {
     empty-text="等待数据接入"
   >
     <template #header-extra>
-      <span v-if="roundTime" class="round-ts num" title="研判轮完成时刻">
+      <span v-if="roundTime" class="round-ts num" title="研判时刻（态势卡）">
         研判 {{ roundTime }}
       </span>
       <LockButton
@@ -240,10 +194,11 @@ function fmtIdx(v: null | number | undefined): string {
         @toggle="emit('toggleLock')"
       />
     </template>
-    <!-- 结果（有末次结果时即使无当轮 pipeline 也显示——防后端数据被清
-         而页面未刷新误报等待态） -->
+    <!-- 结果（无最新卡结果但历史在——历史区照常渲染；两者皆空才算等待态） -->
     <div class="pane">
-      <div v-if="!hasRound && !result" class="state-note">等待研判数据</div>
+      <div v-if="!verdict && history.length === 0" class="state-note">
+        等待研判数据
+      </div>
 
       <template v-else>
         <!-- 焦点目标身份行（与 W2 同款：敌我色点 + mono uuid + 类型 + 敌我） -->
@@ -261,7 +216,7 @@ function fmtIdx(v: null | number | undefined): string {
           </span>
         </div>
 
-        <div v-if="!threat" class="state-note--inline">
+        <div v-if="!verdict" class="state-note--inline">
           {{
             target?.iff === 'friendly'
               ? '友方目标不参与研判'
@@ -274,13 +229,10 @@ function fmtIdx(v: null | number | undefined): string {
           <section class="grade">
             <div class="grade__side">
               <span class="grade__lv" :style="{ color: levelMeta.color }">
-                威胁定级 · {{ threat.levelLabel ?? levelMeta.label }}
+                威胁定级 · {{ verdict.threatLevelLabel ?? levelMeta.label }}
               </span>
               <span class="grade__score num">
                 综合得分 {{ indexScore }} / 100
-              </span>
-              <span v-if="threat.primaryAsset" class="grade__asset">
-                首要受威胁要地 · {{ threat.primaryAsset }}
               </span>
             </div>
             <div class="ring" :style="ringStyle">
@@ -291,13 +243,60 @@ function fmtIdx(v: null | number | undefined): string {
             </div>
           </section>
 
-          <!-- 因子雷达 -->
-          <section class="sec">
-            <h4 class="sec__title">威胁因子雷达</h4>
-            <div ref="radarBoxRef" class="radar-box">
-              <canvas ref="radarRef"></canvas>
-              <p v-if="!hasRadarData" class="radar-empty">无因子数据</p>
-            </div>
+          <!-- 威胁准则雷达（AHP 四准则得分 0-1；轴数<3 整块隐藏——多边形
+               形态下限，旧卡/降级轮无此数据） -->
+          <section v-if="radarAxes.length >= 3" class="radar">
+            <h4 class="radar__title">威胁准则雷达（C1-C4）</h4>
+            <svg
+              class="radar__svg"
+              :viewBox="`0 0 ${VB_W} ${VB_H}`"
+              role="img"
+              aria-label="威胁准则雷达图"
+            >
+              <polygon
+                v-for="(pts, i) in radarRings"
+                :key="`ring-${i}`"
+                class="radar__ring"
+                :class="{ 'radar__ring--max': i === radarRings.length - 1 }"
+                :points="pts"
+              />
+              <line
+                v-for="(s, i) in radarSpokes"
+                :key="`spoke-${i}`"
+                class="radar__spoke"
+                v-bind="s"
+              />
+              <text
+                v-for="t in radarTicks"
+                :key="`tick-${t.v}`"
+                class="radar__tick num"
+                :x="t.x"
+                :y="t.y"
+              >
+                {{ t.v.toFixed(1) }}
+              </text>
+              <polygon
+                class="radar__poly"
+                :points="radarPolygon"
+                :style="{ fill: levelMeta.color, stroke: levelMeta.color }"
+              />
+              <circle
+                v-for="(d, i) in radarDots"
+                :key="`dot-${i}`"
+                :cx="d.x"
+                :cy="d.y"
+                r="2.6"
+                :fill="levelMeta.color"
+              />
+              <template v-for="(l, i) in radarLabels" :key="`label-${i}`">
+                <text class="radar__name" :x="l.x" :y="l.y - 3">
+                  {{ l.label }}
+                </text>
+                <text class="radar__val num" :x="l.x" :y="l.y + 9">
+                  {{ l.score.toFixed(2) }}
+                </text>
+              </template>
+            </svg>
           </section>
         </template>
 
@@ -323,7 +322,7 @@ function fmtIdx(v: null | number | undefined): string {
               type="button"
               @click.stop="
                 emit('inspect', {
-                  iface: 'evaluate_threat',
+                  ifaces: ['evaluate_threat', 'assess_situation'],
                   targetId: target?.uuid,
                   ts: h.ts ?? undefined,
                 })
@@ -415,18 +414,6 @@ function fmtIdx(v: null | number | undefined): string {
   color: var(--txt-dim);
 }
 
-.sec {
-  margin-top: 8px;
-}
-
-.sec__title {
-  margin-bottom: 5px;
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 2px;
-  color: rgba(0, 229, 255, 0.7);
-}
-
 /* 定级块 */
 .grade {
   display: flex;
@@ -434,14 +421,6 @@ function fmtIdx(v: null | number | undefined): string {
   align-items: center;
   /* 与身份行分割线脱开：指数环（62px）顶贴 border-bottom 视觉重合，整块下移 */
   margin-top: 10px;
-}
-
-.grade__num {
-  font-size: 32px;
-  font-weight: 900;
-  line-height: 1;
-  color: var(--orange);
-  text-shadow: 0 0 14px rgba(255, 159, 67, 0.55);
 }
 
 .grade__side {
@@ -460,14 +439,6 @@ function fmtIdx(v: null | number | undefined): string {
 .grade__score {
   font-size: 11px;
   color: var(--txt-dim);
-}
-
-.grade__asset {
-  overflow: hidden;
-  font-size: 11px;
-  color: var(--orange);
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .ring {
@@ -504,26 +475,62 @@ function fmtIdx(v: null | number | undefined): string {
   color: var(--txt-faint);
 }
 
-/* 雷达 */
-.radar-box {
-  position: relative;
-  height: 150px;
+/* 威胁准则雷达：纯内联 SVG 手绘（网格环/轴线/得分多边形，零依赖；
+   fill/stroke 走 inline style 绑定（CSS 属性会覆盖 presentation
+   attribute），类只管几何视觉常量 */
+.radar {
+  margin-top: 8px;
 }
 
-.radar-box canvas {
-  display: block;
-}
-
-.radar-empty {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+.radar__title {
+  margin-bottom: 4px;
   font-size: 11px;
-  letter-spacing: 3px;
-  color: var(--txt-faint);
-  pointer-events: none;
+  font-weight: 600;
+  letter-spacing: 2px;
+  color: rgba(0, 229, 255, 0.7);
+}
+
+.radar__svg {
+  display: block;
+  width: 100%;
+  max-width: 300px;
+  margin: 0 auto;
+}
+
+.radar__ring {
+  fill: none;
+  stroke: rgba(122, 147, 176, 0.26);
+}
+
+.radar__ring--max {
+  stroke: rgba(122, 147, 176, 0.42);
+}
+
+.radar__spoke {
+  stroke: rgba(122, 147, 176, 0.26);
+}
+
+.radar__poly {
+  fill-opacity: 0.18;
+  stroke-width: 1.5;
+}
+
+.radar__tick {
+  font-size: 8px;
+  fill: var(--txt-faint);
+}
+
+.radar__name {
+  font-size: 10px;
+  fill: var(--txt-dim);
+  text-anchor: middle;
+}
+
+.radar__val {
+  font-size: 9px;
+  font-weight: 700;
+  fill: var(--txt-dim);
+  text-anchor: middle;
 }
 
 /* 历史威胁折叠盒（默认收起；summary 即区块标题，条数随行） */

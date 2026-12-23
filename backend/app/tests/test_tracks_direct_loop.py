@@ -159,6 +159,71 @@ class TestBuildMatrixFromSummaries:
         assert set(matrix) == {"T-9"}
 
 
+# ============ build_card_targets：解释面可选键（intentBetp/threatCriteria） ============
+
+
+class TestBuildCardTargetsExplanation:
+    def test_betp_criteria_pass_through(self):
+        """summary 内嵌 betp/criteria → 卡项解释面两键：intentBetp 降序
+        数组 + 中文 label + round(4)；threatCriteria 四中文键原序透传。"""
+        summary = _mk_summary("T-9")
+        summary["intent"]["betp"] = {
+            "recon": 0.42123, "approach": 0.611234, "patrol": 0.102,
+            "normal_transit": 0.0801, "shadowing": 0.0312, "evading": 0.0203,
+            "suspicious": 0.01204, "confrontation": 0.008901,
+        }
+        summary["threat"]["criteria"] = {
+            "目标能力": 0.72341, "意图威胁": 0.61562,
+            "时空紧迫": 0.81234, "要地价值": 0.90012,
+        }
+        matrix = asm_mod.build_matrix_from_summaries(
+            [_mk_target("T-9")], {"targetSummaries": [summary]}
+        )
+        items = asm_mod.build_card_targets(matrix, [summary], {"T-9": _mk_target("T-9")})
+        item = items[0]
+        assert [e["intent"] for e in item["intentBetp"]][:3] == [
+            "approach", "recon", "patrol",
+        ]
+        assert item["intentBetp"][0]["label"] == "接近进入"
+        assert item["intentBetp"][0]["p"] == pytest.approx(0.6112)
+        ps = [e["p"] for e in item["intentBetp"]]
+        assert ps == sorted(ps, reverse=True)
+        assert len(item["intentBetp"]) == 8
+        assert item["threatCriteria"] == {
+            "目标能力": pytest.approx(0.7234), "意图威胁": pytest.approx(0.6156),
+            "时空紧迫": pytest.approx(0.8123), "要地价值": pytest.approx(0.9001),
+        }
+
+    def test_explanation_keys_none_when_absent(self):
+        """summary 无 betp/criteria（降级 / 旧算子）→ 两键 None；既有六键
+        契约不受影响。"""
+        summary = _mk_summary("T-9")
+        matrix = asm_mod.build_matrix_from_summaries(
+            [_mk_target("T-9")], {"targetSummaries": [summary]}
+        )
+        items = asm_mod.build_card_targets(matrix, [summary], {"T-9": _mk_target("T-9")})
+        item = items[0]
+        assert item["intentBetp"] is None and item["threatCriteria"] is None
+        assert item["intentLabel"] == "抵近侦察"
+        # 全降级（空 summaries）同样 None
+        matrix2 = asm_mod.build_matrix_from_summaries([_mk_target("T-21")], {})
+        items2 = asm_mod.build_card_targets(matrix2, [], {})
+        assert items2[0]["intentBetp"] is None
+        assert items2[0]["threatCriteria"] is None
+
+    def test_betp_malformed_falls_back(self):
+        """betp 非法类型（非 dict）→ intentBetp None 不抛（畸形输入防御）。"""
+        summary = _mk_summary("T-9")
+        summary["intent"]["betp"] = [0.1, 0.9]
+        summary["threat"]["criteria"] = "bad"
+        matrix = asm_mod.build_matrix_from_summaries(
+            [_mk_target("T-9")], {"targetSummaries": [summary]}
+        )
+        items = asm_mod.build_card_targets(matrix, [summary], {"T-9": _mk_target("T-9")})
+        assert items[0]["intentBetp"] is None
+        assert items[0]["threatCriteria"] is None
+
+
 # ============ defer_epilogue：回写/裁剪后台化双模式 ============
 
 

@@ -8,7 +8,7 @@ import HudShellPanel from './components/HudShellPanel.vue';
 import IntentWindow from './components/IntentWindow.vue';
 import LockButton from './components/LockButton.vue';
 import OperatorLogWindow from './components/OperatorLogWindow.vue';
-import SupervisorPanel from './components/SupervisorPanel.vue';
+import SituationAiPanel from './components/SituationAiPanel.vue';
 import TargetQueue from './components/TargetQueue.vue';
 import ThreatWindow from './components/ThreatWindow.vue';
 import TraceOverlay from './components/TraceOverlay.vue';
@@ -20,9 +20,11 @@ import { type TraceLocate, useInsightFeed } from './composables/useInsightFeed';
  * 布局对齐 V3 原型（三行：顶栏 / 四列主区 / 底栏），根高锚定 vben 内容区
  * 实测高度变量 + 全轨道 clamp 弹性化——任何窗口尺寸页面级不出滚动条，溢出
  * 一律退化为面板内自滚；数据面 useInsightFeed 单聚合接口 1s 轮询，渲染渠道
- * 严格划分：目标队列行身份 ← 航迹窗口实时、W2 ← 意图算子、W3 ← 威胁算子、综合态势+告警 ←
- * 态势卡、W1 ← 研判轮 trace 聚合、海图 tracks ← 仿真推送、W5 ← 方案帧（coa_by_sid）、
- * W7 ← 算子流水；W4/W6 为壳空态。链路追踪（L1 Trace）全屏覆盖层挂根容器（顶栏按钮打开，组件内
+ * 严格划分（研判结果全部卡源——态势卡是直连研判链的真相源）：目标队列行
+ * 身份 ← 航迹窗口实时、W2 意图 / W3 威胁 / 队列研判结果 ← lastVerdictByTid
+ * （卡源）、综合态势+告警+W1 态势 AI 研判 ← 态势卡、海图 tracks ← 仿真推送、
+ * W5 ← 方案帧（coa_by_sid）、W7 ← 算子流水；W4/W6 为壳空态。链路追踪
+ * （L1 Trace）全屏覆盖层挂根容器（顶栏按钮打开，组件内
  * 部 5s 轻量轮询 + Esc 关闭，关闭即卸载停止轮询）。
  *
  * 「1+N」混排：目标队列恒驻全队列态势；海图/W2/W3/W5/W7 标题栏锁按钮把
@@ -41,14 +43,9 @@ const {
   targets,
   targetColorMap,
   scenario,
-  pipeline,
-  supervisor,
   targetHistory,
-  intentByTid,
-  lastIntentByTid,
-  lastThreatByTid,
+  lastVerdictByTid,
   lastThreatIndexByTid,
-  stageStatesByTid,
   effectiveFocusTid,
   setFocus,
   lockedTids,
@@ -59,7 +56,7 @@ const {
 
 const traceOpen = ref(false);
 
-// --- 链路追踪定位（W1/W2/W3/W7「查看」按钮 → 覆盖层按 spanId/轮锚/
+// --- 链路追踪定位（W2/W3/W7「查看」按钮 → 覆盖层按 spanId/轮锚/
 //     iface+ts 解析目标链路与 span 自动选中滚动——每次点击构造新对象
 //     引用，TraceOverlay 引用判重消费不重复触发） ---
 const locateReq = ref<null | TraceLocate>(null);
@@ -77,19 +74,16 @@ function tidOf(win: 'w2' | 'w3'): null | string {
 const w2Target = computed(
   () => targetById.value.get(tidOf('w2') ?? '') ?? null,
 );
-// W2/W3 结果 ← 末次已知输出持久表（跨轮持久——轮切空窗保持上次结果；
-// roundTs 取条目快照，头部时刻恒与所显示结果同轮）
-const w2Entry = computed(
-  () => (tidOf('w2') && lastIntentByTid.value.get(tidOf('w2')!)) || null,
+// W2/W3 结果 ← 卡源逐目标最新研判（跨轮持久——卡源天然无 span 轮切空窗）
+const w2Verdict = computed(
+  () => (tidOf('w2') && lastVerdictByTid.value.get(tidOf('w2')!)) || null,
 );
-const w2Intent = computed(() => w2Entry.value?.out ?? null);
 const w3Target = computed(
   () => targetById.value.get(tidOf('w3') ?? '') ?? null,
 );
-const w3Entry = computed(
-  () => (tidOf('w3') && lastThreatByTid.value.get(tidOf('w3')!)) || null,
+const w3Verdict = computed(
+  () => (tidOf('w3') && lastVerdictByTid.value.get(tidOf('w3')!)) || null,
 );
-const w3Threat = computed(() => w3Entry.value?.out ?? null);
 
 /** 无目标等待态（航迹窗口空=剧本未跑/停推）：全页面板统一盖
  *  「等待数据接入」空态层（复用 HudShellPanel empty 机制），目标
@@ -119,9 +113,8 @@ const waitingData = computed(() => targets.value.length === 0);
             :focus-tid="effectiveFocusTid"
             :last-threat-index-by-tid="lastThreatIndexByTid"
             :locked-tids="lockedTids"
-            :round-key="pipeline?.trace_id ?? ''"
-            :stage-states-by-tid="stageStatesByTid"
             :targets="targets"
+            :verdict-by-tid="lastVerdictByTid"
             @select="setFocus"
           />
         </HudShellPanel>
@@ -130,32 +123,28 @@ const waitingData = computed(() => targets.value.length === 0);
       <!-- 列2：W2 意图研判 + W3 威胁评估（锁定值优先，未锁随全局焦点） -->
       <div class="col">
         <IntentWindow
-          :has-round="pipeline !== null"
           :history-map="targetHistory"
           :lock-tid="lockedTids.w2"
           :locked="lockedTids.w2 !== null"
-          :result="w2Intent"
-          :round-ts="w2Entry?.roundTs ?? null"
           :target="w2Target"
+          :verdict="w2Verdict"
           :waiting="waitingData"
           @inspect="openTrace"
           @toggle-lock="toggleLock('w2')"
         />
         <ThreatWindow
-          :has-round="pipeline !== null"
           :history-map="targetHistory"
           :lock-tid="lockedTids.w3"
           :locked="lockedTids.w3 !== null"
-          :result="w3Threat"
-          :round-ts="w3Entry?.roundTs ?? null"
           :target="w3Target"
+          :verdict="w3Verdict"
           :waiting="waitingData"
           @inspect="openTrace"
           @toggle-lock="toggleLock('w3')"
         />
       </div>
 
-      <!-- 列3：海图（锁定=高亮钉住） + W1 主控调度（不加锁，全队列研判矩阵） -->
+      <!-- 列3：海图（锁定=高亮钉住） + W1 态势 AI 研判（不加锁，全队列级卡源） -->
       <div class="col col--center">
         <HudShellPanel
           title="多目标态势海图"
@@ -173,30 +162,14 @@ const waitingData = computed(() => targets.value.length === 0);
           <HudSeaMap
             :color-map="targetColorMap"
             :focus-tid="resolvedTids.map"
-            :intent-by-tid="intentByTid"
             :scenario="scenario"
             :tick="tick"
             :tracks="tracks"
+            :verdict-by-tid="lastVerdictByTid"
             @select="setFocus"
           />
         </HudShellPanel>
-        <HudShellPanel
-          agent="Supervisor"
-          id="W1"
-          title="主控调度智能体"
-          :empty="waitingData"
-          empty-text="等待数据接入"
-        >
-          <SupervisorPanel
-            :color-map="targetColorMap"
-            :demand-tasks="supervisor.demand_tasks"
-            :pipeline="pipeline"
-            :stage-states-by-tid="stageStatesByTid"
-            :targets="targets"
-            @inspect="openTrace"
-            @select="setFocus"
-          />
-        </HudShellPanel>
+        <SituationAiPanel :card="card" :waiting="waitingData" />
       </div>
 
       <!-- 列4：W4 知识图谱（壳） / W5 方案并行推演 -->
@@ -333,7 +306,7 @@ const waitingData = computed(() => targets.value.length === 0);
 
 /* 全页滚动条统一为 W3（HudShellPanel p-body）4px 青色样式：webkit 伪元素
    无法跨 scoped 组件下发，挂根容器命名空间统一覆盖（含 TraceOverlay /
-   JsonTreeView / SupervisorPanel / OperatorLogWindow 内部滚动容器）；
+   JsonTreeView / OperatorLogWindow 内部滚动容器）；
    Firefox 走标准 scrollbar-width/color 等效细条 */
 .insight-root ::-webkit-scrollbar {
   width: 4px;
@@ -371,17 +344,6 @@ const waitingData = computed(() => targets.value.length === 0);
 @keyframes insight-fadein {
   from {
     opacity: 0;
-  }
-}
-
-/* 队列研判进度条流光扫描（TargetQueue .prog.is-run 消费） */
-@keyframes insight-prog-flow {
-  from {
-    background-position: 0% 0;
-  }
-
-  to {
-    background-position: -200% 0;
   }
 }
 </style>

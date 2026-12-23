@@ -1,22 +1,11 @@
 /**
- * 智能体分析透视大屏渲染常量：意图/威胁/敌我 label 映射与 HUD 色板。
+ * 智能体分析透视大屏渲染常量：威胁/敌我/类型 label 映射与 HUD 色板。
  *
- * 意图 8 类与威胁四级阈值/label 镜像自 operator 契约（operator/app/schemas.py
- * INTENT_LABELS / THREAT_LEVEL_LABELS）——backend 不分发枚举字典，前端渲染
- * 层自持映射；operator 枚举演进时同步改这里。
+ * 威胁四级阈值/label 镜像自 operator 契约（operator/app/schemas.py
+ * THREAT_LEVEL_LABELS）——backend 不分发枚举字典，前端渲染层自持映射；
+ * operator 枚举演进时同步改这里。意图 label 已随 W2/W3 卡源化由卡/历史
+ * 直供中文（intentLabel），前端不再自持意图枚举映射。
  */
-
-/** 意图 8 类枚举 → 中文 label（betp 键渲染） */
-export const INTENT_LABELS: Record<string, string> = {
-  normal_transit: '正常通行',
-  patrol: '巡察巡逻',
-  recon: '观察侦察',
-  approach: '接近进入',
-  shadowing: '跟踪监视',
-  evading: '规避逃逸',
-  suspicious: '可疑活动',
-  confrontation: '对抗活动',
-};
 
 /** 目标类型两值枚举 → 中文（V1.0 契约 uav/boat；typeLabel 缺席时兜底） */
 export const TYPE_LABELS: Record<string, string> = {
@@ -58,10 +47,9 @@ export const IFF_LABELS: Record<string, string> = {
   unknown: '未知',
 };
 
-/** 算子/c2 接口短名 → 中文（W7 流水 + L1 叶行名优先源 + W1 任务树子任务名
- *  ——tracks_window/assess_intent/evaluate_threat/assess_situation/
- *  c2_push_situation 五键与 W1 任务树/用户层级措辞对应（意图/威胁逐目标行
- *  显示「{tid}意图研判」格式），改名须两侧同步） */
+/** 算子/c2 接口短名 → 中文（W7 流水 + L1 叶行名优先源 + TraceOverlay
+ *  直连轮管线树节点名——改名须两侧同步；含旧链 span 名，存量 trace
+ *  仍可渲染） */
 export const OPERATOR_LABELS: Record<string, string> = {
   supervisor_activation: '周期性激活主控调度智能体',
   supervisor_activation_start: '激活主控调度智能体',
@@ -75,6 +63,9 @@ export const OPERATOR_LABELS: Record<string, string> = {
   route_to_rag_search: '检索知识库',
   route_to_weather: '查询气象',
   op_coa: '处置方案算子直调',
+  route_to_situation_agent: '全局态势研判',
+  op_intent: '意图研判直调',
+  op_threat: '威胁评估直调',
   get_current_time: '查询当前时间',
   ui_open_panel: '打开面板',
   ui_close_panel: '关闭面板',
@@ -93,6 +84,7 @@ export const OPERATOR_LABELS: Record<string, string> = {
   maritime_analyze: '态势综合·研判收尾',
   situation_agent: '态势分析智能体',
   coa_round: '方案生成轮次',
+  plan_text: '方案生成智能体',
   report_round: '任务简报生成',
   c2_push_coa: '方案结果推送',
   c2_push_report: '任务简报推送',
@@ -100,16 +92,6 @@ export const OPERATOR_LABELS: Record<string, string> = {
   c2_get_knowledge: '知识库拉取',
   c2_get_target_history: '目标航迹史拉取',
 };
-
-/** 六证据 BPA 键（operator EVIDENCE_KEYS，固定中文） */
-export const EVIDENCE_KEYS = [
-  'E1类型敌我',
-  'E2逼近态势',
-  'E3高度/海域剖面',
-  'E4机动模式',
-  'E5速度剖面',
-  'E6边境平行',
-] as const;
 
 /** 目标身份色（V3 原型三色循环：队列边框/海图尾迹/W7 色点同源） */
 export const TARGET_COLORS = ['#FF9F43', '#00E5FF', '#2ECC71'] as const;
@@ -129,8 +111,8 @@ export const OPERATOR_BADGE_COLORS: Record<string, string> = {
 };
 
 /** L1 Trace 业务阶段号 → 标签（backend trace_spans.stage_no 镜像；
- *  六阶段叙事口径与 W1 矩阵列/TraceOverlay 管线树一致——阶段名即
- *  该阶段叙事对应的智能体角色名） */
+ *  六阶段叙事口径与 TraceOverlay 管线树一致——阶段名即该阶段叙事
+ *  对应的智能体角色名） */
 export const STAGE_LABELS: Record<number, string> = {
   1: 'Ⅰ 主控智能体',
   2: 'Ⅱ 海防研判graph',

@@ -8,6 +8,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import {
   fetchInsightTraces,
   fetchSpanDetail,
+  fetchSpanSearch,
   fetchTraceSpans,
 } from '#/api';
 
@@ -20,30 +21,38 @@ import JsonTreeView from './JsonTreeView.vue';
 
 /**
  * 链路追踪（L1 Trace）全链路透视覆盖层：主控咨询（值班员对话）+ 指控推航迹 →
- * 研判 → 算子 → 推卡 → 方案 → 简报，每轮链路（trace）的全部 span 流水。
+ * 直连研判循环 → 算子 → 推卡 → 方案 → 简报，每轮链路（trace）的全部 span 流水。
  *
  * 数据三端点轻量轮询（5s）：traces 列表 + 选中链路 spans（span 数变化才
  * 重拉）；span 详情按需单查（payload_json 含 request/response/attributes
- * 原文）。左列为**两级嵌套管线树**（镜像 W1 任务层级）：「主控咨询智能体」
- * 值班员对话轮居首（轮根 + 子智能体调用/本地工具两个第二层节点）；根「主控
- * 调度智能体」直属 activation/调度叶 + 嵌套海防研判graph、态势分析两个第二层节点
- * （缩进表达层级），Ⅳ~Ⅵ 方案/监控/复盘独立链路平铺其后；未匹配的
- * 轮次/收尾/拉取类 span 入尾部「链路支撑」节点不丢失。节点带状态徽章
+ * 原文）。左列为**两级嵌套管线树**（镜像现行直连研判链拓扑）：「主控咨询
+ * 智能体」值班员对话轮居首——主控轮根 + 挂载工具及其内部透传链
+ * （ToolTraceMiddleware 埋点 interface=工具名，算子/LLM/c2 span 经
+ * contextvar 合一落同 trace）**竖向箭头流程图**渲染；根「研判轮次」为
+ * 直连循环（trace maritime-direct-*：航迹窗口 → 想定拉取 → 综合态势算子
+ * → 态势智能体 LLM → 推卡五步流程图——自上而下 ↓ 串联、只含实际执行
+ * 步骤（未执行不渲染）、断流红；
+ * 轮根/激活/收尾锚点 span 展示层隐藏）；旧定时激活链存量 trace
+ * （supervisor_dispatch / assess_intent / evaluate_threat）归「主控调度
+ * 智能体（旧链）」组树形渲染，span 驱动自然点亮；Ⅳ/Ⅵ 方案/复盘独立
+ * 链路同为竖向流程图（Ⅴ 恒空闲隐藏）；未匹配的轮次/收尾/拉取类 span 入
+ * 尾部「链路支撑」节点不丢失。节点带状态徽章
  * （父=全部子孙叶聚合：任一失败=fail、轮完成且无失败=done、有 span 轮
  * 未完=run、无 span=idle）与区间耗时（并行不重复计费）；叶行甘特条按
- * trace 时间轴绝对定位（并行算子左对齐同起点）。两级节点均可折叠，叶行
- * 点击右列看完整 request/response 全参数。Esc 关闭。
+ * trace 时间轴绝对定位（并行算子左对齐同起点）。两级节点均可折叠，叶行/
+ * 流程节点单行（序号圆+名称+×N+状态点+状态·耗时）点击右列看完整
+ * request/response 全参数。Esc 关闭。
  *
  * 空闲节点隐藏（visibleTree）：无 span 的链路（badge=idle，含Ⅳ~Ⅵ 未
  * 触发链路与 consult 轮的研判叙事组）不渲染不占版面——有 span 即自动
  * 出现（数据驱动的结构稳定性，不靠占位）；filter 过滤下无匹配 span 的
  * 节点同样隐藏。
  *
- * consult 轮归组分流：海防咨询智能体内部 refresh_maritime_assessment
- * 重跑的三算子、op_coa 直调的方案算子与想定拉取 c2 span 经 backend
- * contextvar 透传落 consult trace——它们是咨询触发的子活动而非研判轮/
- * 方案链产物，树构建时改派「子智能体与算子调用」子组，研判叙事
- * （主控调度智能体/海防研判graph/态势分析智能体）与Ⅳ~Ⅵ节点恒空闲。
+ * consult 轮归组分流：工具内部透传 span（综合算子/态势智能体/研判算子/
+ * route_to_coa 方案链）经 backend contextvar 落 consult trace——它们是
+ * 咨询触发的子活动而非研判轮/方案链产物，树构建时改派 consult 直属叶
+ * （流程图步骤按 interface 过滤命中骨架），研判叙事（研判轮次/旧链组）
+ * 与Ⅳ~Ⅵ节点恒空闲。
  */
 defineOptions({ name: 'TraceOverlay' });
 
@@ -62,8 +71,22 @@ const POLL_MS = 5000;
 const traces = ref<InsightApi.TraceSummary[]>([]);
 const selectedTraceId = ref('');
 const spans = ref<InsightApi.TraceSpan[]>([]);
-const selectedSpanId = ref<number | null>(null);
-const detail = ref<InsightApi.SpanDetail | null>(null);
+/** 最近一次定位的检索命中（backend /spans/search 直查 DB——目标轮被
+ *  挤出 traces 列表窗口后唯一可靠路径）：traceCandidates 消费产候选、
+ *  matchSpan 消费按 span id 精确定位；runLocate 开头清空防跨请求残留 */
+const searchedSpans = ref<InsightApi.SpanSearchItem[]>([]);
+
+/** 右列详情条目（流程 ×N 节点=该步骤全部 span 的逐次结果；叶行/定位=单条）。
+ *  detail=null 该条详情拉取失败——行摘要兜底降级，不拖垮其他条 */
+interface DetailItem {
+  detail: InsightApi.SpanDetail | null;
+  span: InsightApi.TraceSpan;
+}
+const detailItems = ref<DetailItem[]>([]);
+/** 选中 span id 集合（组选=全部条 id；叶行高亮/流程节点 active 判定） */
+const selectedSpanIds = ref<number[]>([]);
+/** 详情代际：连点不同节点时旧请求在每个 await 后短路（后发先至丢弃） */
+let detailGen = 0;
 const loading = ref(false);
 
 let timer: null | ReturnType<typeof setInterval> = null;
@@ -72,8 +95,9 @@ let abortController: AbortController | null = null;
 // ---------- 数据拉取 ----------
 
 async function refreshTraces(): Promise<void> {
-  // 40 条：覆盖 W2/W3 历史条目（20 张卡）的时间窗，防「查看」定位滑出窗口
-  const resp = await fetchInsightTraces(40, abortController?.signal);
+  // 100 条（/traces 端点上限）：覆盖 W2/W3 历史条目（20 张卡）时间窗的
+  // 手动浏览；定位主路径已由 /spans/search 直查承接，此处只兜启发式降级
+  const resp = await fetchInsightTraces(100, abortController?.signal);
   traces.value = resp.items ?? [];
   if (!selectedTraceId.value && traces.value.length > 0) {
     await selectTrace(traces.value[0]!.trace_id, false);
@@ -105,19 +129,36 @@ async function selectTrace(traceId: string, reset = true): Promise<void> {
   selectedTraceId.value = traceId;
   if (reset) {
     spans.value = [];
-    selectedSpanId.value = null;
-    detail.value = null;
+    selectedSpanIds.value = [];
+    detailItems.value = [];
   }
   await refreshSpans(true);
 }
 
+/** 批量加载详情（allSettled：单条失败不拖垮其他条，失败条 detail=null
+ *  占位降级）；过期代际丢弃防连点竞态 */
+async function loadDetails(list: InsightApi.TraceSpan[]): Promise<void> {
+  if (list.length === 0) return;
+  const gen = ++detailGen;
+  selectedSpanIds.value = list.map((s) => s.id);
+  const rs = await Promise.allSettled(
+    list.map((s) => fetchSpanDetail(s.id, abortController?.signal)),
+  );
+  if (gen !== detailGen) return;
+  detailItems.value = list.map((s, i) => ({
+    span: s,
+    detail: rs[i]!.status === 'fulfilled' ? rs[i]!.value : null,
+  }));
+}
+
+/** 叶行/外部定位单条路径（语义不变：一条 span 一份详情） */
 async function loadDetail(span: InsightApi.TraceSpan): Promise<void> {
-  selectedSpanId.value = span.id;
-  try {
-    detail.value = await fetchSpanDetail(span.id, abortController?.signal);
-  } catch {
-    detail.value = null;
-  }
+  await loadDetails([span]);
+}
+
+/** 流程节点点击：该步骤全部 span 批量拉详情（×N 逐次结果右列分段渲染） */
+function loadStepDetail(step: FlowStep): void {
+  void loadDetails(step.spans);
 }
 
 async function pollOnce(): Promise<void> {
@@ -192,15 +233,25 @@ function waitForTraces(timeoutMs = 10_000): Promise<void> {
   });
 }
 
-/** 候选 trace 解析：spanId→详情反查 trace_id；traceId→直用；iface→
+/** 候选接口归一：ifaces 优先级列表优先（历史条目跨代匹配），iface 单值
+ *  兼容（W7 轮流水/traceId 轮锚路径） */
+function ifaceListOf(v: TraceLocate): string[] {
+  return v.ifaces ?? (v.iface ? [v.iface] : []);
+}
+
+/** 候选 trace 解析：spanId→详情反查 trace_id；traceId→直用；iface(s)→
+ *  优先 /spans/search 跨链路直查（backend 按目标命中+ts 邻近排序，命中
+ *  stash 进 searchedSpans 供 matchSpan 精确定位），失败/空降级列表内
  *  root_interface 精确匹配（方案/简报轮根稳定）优先，否则 started_at 与
  *  ts 邻近前 3（研判轮根 interface 无稳定值——历史条目只能邻近猜 +
  *  spans 硬校验 miss 顺延下一条） */
 async function traceCandidates(v: TraceLocate): Promise<string[]> {
   if (v.spanId !== undefined) {
-    // 已选详情恰为同一 span：免查直用
-    if (detail.value?.id === v.spanId && detail.value.trace_id) {
-      return [detail.value.trace_id];
+    // 已选详情恰为同一 span：免查直用（组选多详情无单值捷径，走查询）
+    const sole =
+      detailItems.value.length === 1 ? detailItems.value[0]!.detail : null;
+    if (sole?.id === v.spanId && sole.trace_id) {
+      return [sole.trace_id];
     }
     try {
       const d = await fetchSpanDetail(v.spanId, abortController?.signal);
@@ -210,10 +261,34 @@ async function traceCandidates(v: TraceLocate): Promise<string[]> {
     }
   }
   if (v.traceId) return [v.traceId];
-  if (!v.iface) return [];
+  const ifaceList = ifaceListOf(v);
+  if (ifaceList.length === 0) return [];
+  // 优先 backend 跨链路检索（interface+ts 直查 DB，不受本组件 traces 列表
+  // 窗口限制——目标研判轮被 consult/coa 轮挤出 100 条窗口后，下方列表内
+  // 启发式必然全落空）；失败/空结果降级启发式
+  try {
+    const resp = await fetchSpanSearch(
+      {
+        interfaces: ifaceList,
+        targetId: v.targetId ?? undefined,
+        ts: v.ts,
+      },
+      abortController?.signal,
+    );
+    const hits = (resp.items ?? []).filter((s) => s.trace_id);
+    if (hits.length > 0) {
+      searchedSpans.value = hits;
+      return [...new Set(hits.map((s) => s.trace_id!))].slice(0, 3);
+    }
+  } catch {
+    // 检索端点不可用/网络故障——降级列表内启发式
+  }
+  searchedSpans.value = [];
   const ts = v.ts ? Date.parse(v.ts) : Number.NaN;
   let pool = traces.value.filter((t) => t.trace_id);
-  const exact = pool.filter((t) => t.root_interface === v.iface);
+  const exact = pool.filter((t) =>
+    ifaceList.includes(t.root_interface ?? ''),
+  );
   if (exact.length > 0) pool = exact;
   const sorted = pool.toSorted(
     (a, b) =>
@@ -229,23 +304,44 @@ async function traceCandidates(v: TraceLocate): Promise<string[]> {
   return cand.slice(0, 3).map((t) => t.trace_id);
 }
 
-/** trace 内 span 匹配：spanId 精确；iface(+targetId) 唯一定位（多命中且
- *  请求带 ts 取邻近——span.ts=完成时刻口径） */
+/** trace 内 span 匹配：spanId 精确；检索命中优先（stash 中属于当前链路
+ *  的首条——backend 已按目标命中+ts 邻近排序即最优，span id 直取；
+ *  spans 未含该 id 属数据竞态，落回接口匹配路径）；候选接口逐个尝试
+ *  （ifaces 优先级序，首个有命中的接口即止）。目标过滤优先（单目标 span
+ *  精确命中）——空则回退该接口全量：现行直连链 assess_situation 为多目标
+ *  span（target_id=null），历史条目带 targetId 时靠回退命中（response
+ *  含逐目标结果）。多命中且请求带 ts 取邻近（span.ts=完成时刻口径） */
 function matchSpan(v: TraceLocate): InsightApi.TraceSpan | null {
   if (v.spanId !== undefined) {
     return spans.value.find((s) => s.id === v.spanId) ?? null;
   }
+  const stashed = searchedSpans.value.find(
+    (s) => s.trace_id === selectedTraceId.value,
+  );
+  if (stashed) {
+    const exact = spans.value.find((s) => s.id === stashed.id);
+    if (exact) return exact;
+  }
   const ts = v.ts ? Date.parse(v.ts) : Number.NaN;
-  let list = spans.value.filter((s) => s.interface === v.iface);
-  if (v.targetId) list = list.filter((s) => s.target_id === v.targetId);
-  if (list.length > 1 && !Number.isNaN(ts)) {
-    list = list.toSorted(
-      (a, b) =>
-        Math.abs(Date.parse(a.ts ?? '') - ts) -
-        Math.abs(Date.parse(b.ts ?? '') - ts),
+  for (const iface of ifaceListOf(v)) {
+    const all = spans.value.filter((s) => s.interface === iface);
+    if (all.length === 0) continue;
+    const scoped = v.targetId
+      ? all.filter((s) => s.target_id === v.targetId)
+      : all;
+    const pool = scoped.length > 0 ? scoped : all;
+    if (pool.length === 1 || Number.isNaN(ts)) {
+      return pool[0] ?? null;
+    }
+    return (
+      pool.toSorted(
+        (a, b) =>
+          Math.abs(Date.parse(a.ts ?? '') - ts) -
+          Math.abs(Date.parse(b.ts ?? '') - ts),
+      )[0] ?? null
     );
   }
-  return list[0] ?? null;
+  return null;
 }
 
 /** 定位主流程：解析候选 trace → 复位过滤/折叠 → 逐候选选链+匹配 span →
@@ -253,6 +349,7 @@ function matchSpan(v: TraceLocate): InsightApi.TraceSpan | null {
 async function runLocate(v: TraceLocate, gen: number): Promise<void> {
   const stale = () => gen !== locateGen;
   try {
+    searchedSpans.value = []; // 上一次检索命中不跨请求（spanId/traceId 路径无需 stash）
     if (traces.value.length === 0) await waitForTraces();
     if (stale()) return;
     const cands = await traceCandidates(v);
@@ -313,16 +410,21 @@ const filteredSpans = computed(() => {
   return spans.value;
 });
 
-/** 轮完成判定：trace 含收尾 span 即完（supervisor_activation 是 activator
- *  在整轮外围打的、finally 最晚落库；旧轮数据回退 maritime_round 存在性）。
- *  判定基于全量 spans——不受过滤器影响，父节点不会因过滤提前「完成」 */
+/** 轮完成判定：trace 含收尾 span 即完（判定基于全量 spans——不受过滤器
+ *  影响，父节点不会因过滤提前「完成」）。各链路收尾锚点：研判轮
+ *  supervisor_activation（activator 整轮外围 finally 最晚落库；旧轮数据
+ *  回退 maritime_round 存在性）/ consult 轮 supervisor_consult / 方案链
+ *  coa_round / 简报链 report_round（后两者 service 在工作返回后落库，
+ *  存在即完成；五键恰为 REDIRECT_BY_ROOT 的根 + 研判旧链锚） */
+const ROUND_DONE_ANCHORS = new Set([
+  'supervisor_activation',
+  'maritime_round',
+  'supervisor_consult',
+  'coa_round',
+  'report_round',
+]);
 const roundDone = computed(() =>
-  spans.value.some(
-    (s) =>
-      s.interface === 'supervisor_activation' ||
-      s.interface === 'maritime_round' ||
-      s.interface === 'supervisor_consult',
-  ),
+  spans.value.some((s) => ROUND_DONE_ANCHORS.has(s.interface ?? '')),
 );
 
 /** 区间耗时（并行不重复计费）：max(完成时刻) - min(开始时刻=ts-duration)；
@@ -363,62 +465,81 @@ function nodeBadge(list: InsightApi.TraceSpan[]): NodeBadge {
   return roundDone.value ? 'done' : 'run';
 }
 
-/** L1 不展示的 span（研判轮内部叙事节点，语义不属「链路支撑」）；
- *  数据仍落库供 W1 轮流水与 atraces 根摘要消费——仅展示层过滤 */
+/** L1 不展示的 span（语义与已展示节点重复，不属「链路支撑」）；
+ *  数据仍落库（roundDone 判定 / atraces 根摘要消费）——仅展示层过滤 */
 const HIDDEN_IFACES = new Set([
-  'activate_situation_agent',
-  'maritime_analyze',
-  'maritime_round',
-  // 调度变体经 ToolTraceMiddleware 记的工具 span，与 service 层
+  // 调度变体经 ToolTraceMiddleware 记的工具 span，与旧链 service 层
   // supervisor_dispatch 叙事 span 语义重复（同指「跑了一轮研判」）
   'run_maritime_round',
   // 两段式开工锚点（LLM 调用前落库）——与收尾 supervisor_activation
-  // 展示重复；数据照常落库（W1 轮流水锚点/roundDone 判定仍消费）
+  // 展示重复；数据照常落库（roundDone 判定仍消费）
   'supervisor_activation_start',
+  // 研判轮流程图五步之外的锚点/叙事 span（轮根/激活/综合收尾）——
+  // 数据照常落库（roundDone 判定仍消费 maritime_round），仅展示层隐藏
+  'maritime_round',
+  'activate_situation_agent',
+  'maritime_analyze',
+  // 方案链轮根锚点（同 maritime_round 先例——generate_defense_plan/plan_text
+  // 已承载工作本体）；方案 trace 与 consult trace 内 route_to_coa 产的
+  // coa_round 均经 owner 失命中走此拦截，防掉「链路支撑」桶
+  'coa_round',
+  // 主控算子直调工具壳 span——与其内部算子 span（assess_intent/
+  // evaluate_threat，payload 完整）展示重复，仅展示层隐藏；防掉桶同上
+  'op_intent',
+  'op_threat',
 ]);
 
-/** 管线树结构（两级嵌套，镜像 W1 三层任务层级）：「主控咨询智能体」（值班员
- *  对话轮，backend ToolTraceMiddleware 埋点 + supervisor_consult 轮根）居首，
- *  下辖子智能体调用/本地工具两个第二层节点；根「主控调度智能体」直属
- *  start/activation/dispatch 叶 + 嵌套海防研判graph、态势分析两个第二层节点；
- *  Ⅳ~Ⅵ 方案/监控/复盘独立链路平铺。Ⅴ 任务监控智能体暂无数据源恒
- *  idle 置灰，未来接入执行链路打点后自动点亮——节点恒渲染保结构稳定；
- *  想定拉取/激活叙事类 span 与 MCP 动态名工具归尾部「链路支撑」other
- *  桶不丢失（HIDDEN_IFACES 研判轮内部冗余节点直接跳过不展示） */
+/** 管线树结构（两级嵌套，镜像现行直连研判链拓扑）：「主控咨询智能体」（值班员
+ *  对话轮，backend ToolTraceMiddleware 埋点 + supervisor_consult 轮根）
+ *  居首——14 步流程图（主控轮根 + 前置时间查询 + 挂载工具透传链；骨架
+ *  序=能力面排列，LLM 动态决定实际调用序/次数——点亮态与 ×N 徽章反映
+ *  真实调用；算子直调工具壳 op_intent/op_threat 与内部算子 span 展示
+ *  重复，HIDDEN_IFACES 隐藏；已下线工具不入骨架，恢复挂载时 span 掉
+ *  「链路支撑」桶不丢失）；
+ *  「研判轮次」= 直连循环五步流程图（flow=true：leaves 声明序即流程序——
+ *  窗口/想定 → 综合态势算子 → 态势智能体 LLM → 推卡；轮根/激活/收尾
+ *  锚点 HIDDEN_IFACES 隐藏）；「主控调度智能体（旧链）」承接旧定时激活链
+ *  存量 trace（span 驱动点亮，无 span 自然隐藏）；Ⅳ/Ⅵ 方案/复盘链路同
+ *  为流程图。Ⅴ 任务监控智能体暂无数据源恒 idle 置灰，未来接入执行链路
+ *  打点后自动点亮——节点恒渲染保结构稳定；MCP 动态名工具等未声明 span
+ *  归尾部「链路支撑」other 桶不丢失 */
 const PIPELINE_NODES = [
   {
     key: 'consult',
     label: '主控咨询智能体',
-    leaves: ['supervisor_consult'],
-    children: [
-      {
-        key: 'consult-subagents',
-        label: '子智能体与算子调用',
-        leaves: [
-          'route_to_maritime_consult',
-          'route_to_coa',
-          'route_to_rag_search',
-          'route_to_weather',
-          'op_coa',
-        ],
-      },
-      {
-        key: 'consult-local',
-        label: '本地工具',
-        leaves: [
-          'get_current_time',
-          'ui_open_panel',
-          'ui_close_panel',
-          'ui_toggle_maximize',
-          'ui_minimize_panel',
-          'ui_toggle_sidebar',
-        ],
-      },
+    flow: true,
+    leaves: [
+      'supervisor_consult',
+      'get_current_time',
+      'route_to_rag_search',
+      'route_to_situation_agent',
+      'assess_situation',
+      'situation_agent',
+      'assess_intent',
+      'evaluate_threat',
+      'route_to_coa',
+      'c2_get_scenario',
+      'c2_get_knowledge',
+      'generate_defense_plan',
+      'plan_text',
+      'c2_push_coa',
+    ],
+  },
+  {
+    key: 'round',
+    label: '研判轮次',
+    flow: true,
+    leaves: [
+      'tracks_window',
+      'scenario_context',
+      'assess_situation',
+      'situation_agent',
+      'c2_push_situation',
     ],
   },
   {
     key: 'supervisor',
-    label: '主控调度智能体',
+    label: '主控调度智能体（旧链）',
     // start 开工锚点不展示（HIDDEN_IFACES——与收尾 activation 行重复）；
     // activation=轮收尾；dispatch=研判分发，叶行归 Ⅰ 阶段叙事
     leaves: ['supervisor_activation', 'supervisor_dispatch'],
@@ -426,31 +547,32 @@ const PIPELINE_NODES = [
       {
         key: 'maritime',
         label: '海防研判graph',
-        leaves: ['tracks_window', 'assess_intent', 'evaluate_threat'],
-      },
-      {
-        key: 'situation',
-        label: '态势分析智能体',
-        leaves: ['assess_situation', 'situation_agent', 'c2_push_situation'],
+        leaves: ['assess_intent', 'evaluate_threat'],
       },
     ],
   },
   {
     key: 'plan',
-    label: 'Ⅳ 方案生成智能体',
+    label: '方案生成轮次',
+    flow: true,
+    // 六步：想定/知识库拉取 → 研判回灌（assess_situation 逐目标意图/威胁）
+    // → 方案生成 → planText 总结 → 推送；回灌 span owner 交叉命中 round/plan
+    // 两组，归组由 REDIRECT_BY_ROOT 按 trace 根改派（见分配循环）
     leaves: [
-      'generate_defense_plan',
-      'coa_round',
-      'c2_push_coa',
       'c2_get_scenario',
       'c2_get_knowledge',
+      'assess_situation',
+      'generate_defense_plan',
+      'plan_text',
+      'c2_push_coa',
     ],
   },
   { key: 'monitor', label: 'Ⅴ 任务监控智能体', leaves: [] },
   {
     key: 'review',
     label: 'Ⅵ 任务复盘智能体',
-    leaves: ['report_round', 'c2_get_target_history', 'c2_push_report'],
+    flow: true,
+    leaves: ['c2_get_target_history', 'report_round', 'c2_push_report'],
   },
 ] as const;
 
@@ -460,6 +582,8 @@ interface NodeSpec {
     label: string;
     leaves: readonly string[];
   }[];
+  /** flow=true：叶行以竖向流程图渲染（leaves 即流程步骤骨架） */
+  flow?: boolean;
   key: string;
   label: string;
   leaves: readonly string[];
@@ -469,6 +593,7 @@ interface TreeNode {
   badge: NodeBadge;
   children: TreeNode[];
   failCount: number;
+  flow: boolean;
   key: string;
   label: string;
   /** 直属叶行（已按 leaves 声明序排序）；第二层节点无 children */
@@ -481,9 +606,9 @@ interface TreeNode {
 /** 管线树：第一层节点（直属叶行 + 第二层节点）+ 平铺节点 + 尾部
  *  「链路支撑」桶。第一层状态/耗时聚合含直属叶+全部子孙叶（父完成=
  *  全部完成铁律）；节点 meta = span 数 · 区间耗时（并行不重复计费）。
- *  consult 轮（root_interface=supervisor_consult）分流：非 consult 组
- *  声明的 span 改派「子智能体与算子调用」子组——研判叙事/方案/监控/
- *  复盘节点恒空闲（见分配循环内注释） */
+ *  trace 根分流（REDIRECT_BY_ROOT，见分配循环内注释）：跨组声明的 span
+ *  按 root_interface 改派所属组直属叶（流程图步骤按 interface 命中
+ *  骨架）——consult/方案/研判轮 trace 各自不误点亮他组 */
 const tree = computed<TreeNode[]>(() => {
   // 统一断言到 NodeSpec（as const 字面量联合里平铺节点无 children 键）
   const specs: readonly NodeSpec[] = PIPELINE_NODES;
@@ -506,17 +631,23 @@ const tree = computed<TreeNode[]>(() => {
     ),
   );
   const other: InsightApi.TraceSpan[] = [];
-  // consult 轮分流（root_interface 判定，存量旧链路同样命中）：海防咨询
-  // 智能体内部 refresh_maritime_assessment 重跑的算子 span、op_coa 直调的
-  // 方案算子与想定拉取 c2 span 经 contextvar 透传落 consult trace——它们
-  // 是咨询触发的子活动，不是定时研判轮/方案链的产物，一律改派 consult
-  // 子树，研判叙事/方案/监控/复盘节点维持空闲不点亮
-  const consultMode =
-    selectedTrace.value?.root_interface === 'supervisor_consult';
+  // trace 根决定归属（root_interface 判定，存量旧链路同样命中）：consult
+  // 轮工具透传 span（综合算子/态势智能体/研判算子/route_to_coa 方案链）
+  // 是咨询触发的子活动 → 改派 consult；方案链回灌 assess_situation（owner
+  // 命中 round 组）→ 改派 plan，方案 trace 不误点亮「研判轮次」组；研判
+  // 轮内同 span owner=plan（后声明覆盖）→ 经 maritime_round 键改派回
+  // round——三键互为反向兜底，各组流程图步骤均按 interface 过滤命中骨架
+  const REDIRECT_BY_ROOT: Record<string, string> = {
+    supervisor_consult: 'consult',
+    coa_round: 'plan',
+    maritime_round: 'round',
+  };
+  const redirect =
+    REDIRECT_BY_ROOT[selectedTrace.value?.root_interface ?? ''] ?? null;
   for (const s of filteredSpans.value) {
     const o = owner.get(s.interface ?? '');
-    if (consultMode && o && o.nodeKey !== 'consult') {
-      kids.get('consult.consult-subagents')?.push(s);
+    if (redirect && o && o.nodeKey !== redirect) {
+      own.get(redirect)?.push(s);
     } else if (!o) {
       // 研判轮内部叙事节点不进「链路支撑」桶（roundDone 判定走原始
       // spans 列表，不受此处过滤影响）
@@ -549,6 +680,7 @@ const tree = computed<TreeNode[]>(() => {
     list: InsightApi.TraceSpan[],
     ifaceOrder: readonly string[],
     childNodes: TreeNode[] = [],
+    flow = false,
   ): TreeNode => {
     // 聚合口径：直属叶 + 全部子孙叶（父状态/耗时铁律）
     const all = [...list, ...childNodes.flatMap((c) => c.spans)];
@@ -556,6 +688,7 @@ const tree = computed<TreeNode[]>(() => {
       badge: nodeBadge(all),
       children: childNodes,
       failCount: all.filter((s) => !s.ok).length,
+      flow,
       key,
       label,
       spans: [...list].sort(makeSorter(ifaceOrder)),
@@ -577,6 +710,7 @@ const tree = computed<TreeNode[]>(() => {
           c.leaves,
         ),
       ),
+      n.flow ?? false,
     ),
   );
   // 链路支撑（轮次根 span / 研判收尾 / 想定知识库拉取等）仅在有数据时追加
@@ -610,8 +744,61 @@ function isCollapsed(key: string): boolean {
   return collapsedKeys.value.includes(key);
 }
 
+/** flow 节点流程步骤（骨架来自 leaves 声明序）：逐步聚合该接口全部 span
+ *  （count>1=多目标逐次调用/重跑，显 ×N 徽章，点击右列看全部逐次结果）；
+ *  无 span 步骤不渲染——流程图只含实际执行步骤，序号连续重编；prevBadge
+ *  基于过滤后相邻已执行步骤驱动箭头着色（fail 红=断流 / 其余青）。组非
+ *  idle ⇒ own spans ⊆ leaves 声明集 ⇒ 流程图恒非空（无空态防御必要） */
+interface FlowStep {
+  badge: NodeBadge;
+  /** 同接口 span 数（多目标逐次调用/重跑，节点显 ×N 徽章） */
+  count: number;
+  iface: string;
+  label: string;
+  prevBadge: null | NodeBadge;
+  /** 首条 span（title/耗时展示锚点；完整列表看 spans） */
+  span: InsightApi.TraceSpan | null;
+  /** 该步骤全部 span（点击节点批量拉详情，右列逐次渲染） */
+  spans: InsightApi.TraceSpan[];
+}
+
+function flowStepsOf(node: TreeNode): FlowStep[] {
+  const spec = specsOfKey(node.key);
+  const executed = (spec?.leaves ?? [])
+    .map((iface) => {
+      const list = node.spans.filter((s) => s.interface === iface);
+      return {
+        iface,
+        label: OPERATOR_LABELS[iface] ?? iface,
+        span: list[0] ?? null,
+        spans: list,
+        count: list.length,
+        badge: nodeBadge(list),
+      };
+    })
+    .filter((s) => s.span !== null);
+  return executed.map((s, i) => ({
+    ...s,
+    prevBadge: i > 0 ? executed[i - 1]!.badge : null,
+  }));
+}
+
+function specsOfKey(key: string): NodeSpec | undefined {
+  const specs: readonly NodeSpec[] = PIPELINE_NODES;
+  return specs.find((n) => n.key === key);
+}
+
 const selectedTrace = computed(
   () => traces.value.find((t) => t.trace_id === selectedTraceId.value) ?? null,
+);
+
+/** 单条选中（叶行/定位/单次流程步骤）：detail=null 表示该条拉取失败 */
+const soleDetail = computed(
+  () =>
+    (detailItems.value.length === 1 ? detailItems.value[0]!.detail : null),
+);
+const soleSpan = computed(
+  () => (detailItems.value.length === 1 ? detailItems.value[0]!.span : null),
 );
 
 // ---------- 渲染辅助 ----------
@@ -630,7 +817,7 @@ function agentColor(agent?: string): string {
 }
 
 /** 叶行名：OPERATOR_LABELS 用户措辞优先（「意图研判」而非算子内部名），
- *  逐目标行「{tid}意图研判」格式（贴 W1 任务树子任务措辞） */
+ *  逐目标行「{tid}意图研判」格式（旧链存量 trace 可读性保留） */
 function rowName(s: InsightApi.TraceSpan): string {
   const label = OPERATOR_LABELS[s.interface ?? ''] ?? s.name ?? s.interface ?? '--';
   return s.target_id ? `${s.target_id}${label}` : label;
@@ -692,7 +879,7 @@ function barPos(s: InsightApi.TraceSpan): { left: string; width: string } {
       <div class="tr-head__title">
         <b>链路追踪</b>
         <div class="tr-head__sub">
-          <span>研判链路：主控调度智能体 → 海防研判graph → 态势分析智能体 → 方案生成智能体 → 任务监控智能体 → 任务复盘智能体</span>
+          <span>研判链路：直连研判循环（航迹窗口 → 想定上下文 → 综合态势算子 → 态势分析智能体 → 综合收尾推卡）→ 方案生成智能体 → 任务监控智能体 → 任务复盘智能体</span>
           <span>咨询链路：指控员常规问询 → 主控咨询智能体 → 调用相关工具 → 流式输出响应</span>
         </div>
       </div>
@@ -703,6 +890,16 @@ function barPos(s: InsightApi.TraceSpan): { left: string; width: string } {
         @change="selectTrace(selectedTraceId)"
       >
         <option v-if="traces.length === 0" value="">暂无链路</option>
+        <!-- 定位到已挤出列表窗口的链路时补合成项（否则 select 显示空白） -->
+        <option
+          v-if="
+            selectedTraceId &&
+            !traces.some((t) => t.trace_id === selectedTraceId)
+          "
+          :value="selectedTraceId"
+        >
+          {{ selectedTraceId }}（已滚出列表）
+        </option>
         <option
           v-for="t in traces"
           :key="t.trace_id"
@@ -755,7 +952,10 @@ function barPos(s: InsightApi.TraceSpan): { left: string; width: string } {
               v-for="node in visibleTree"
               :key="node.key"
               class="tr-node"
-              :class="{ 'is-empty': node.badge === 'idle' }"
+              :class="{
+                'is-empty': node.badge === 'idle',
+                'tr-node--flow': node.flow,
+              }"
             >
               <button
                 class="tr-node__head"
@@ -778,14 +978,67 @@ function barPos(s: InsightApi.TraceSpan): { left: string; width: string } {
                   {{ node.spanCount }} · {{ fmtDur(node.wallMs) }}
                 </span>
               </button>
-              <div v-show="!isCollapsed(node.key)" class="tr-node__kids">
+              <div
+                v-show="!isCollapsed(node.key)"
+                class="tr-node__kids"
+                :class="{ 'tr-node__kids--flow': node.flow }"
+              >
+                <!-- flow 节点：竖向箭头流程图（只含实际执行步骤，序号连续
+                     重编；箭头色随前驱状态——fail 红=断流 / 其余青） -->
+                <div v-if="node.flow" class="tr-flow">
+                  <template
+                    v-for="(step, si) in flowStepsOf(node)"
+                    :key="step.iface"
+                  >
+                    <i
+                      v-if="si > 0"
+                      class="tr-flow__arrow"
+                      :class="step.prevBadge ? `is-${step.prevBadge}` : ''"
+                    ></i>
+                    <button
+                      class="tr-flow__node"
+                      :class="[
+                        `is-${step.badge}`,
+                        {
+                          'is-active': step.spans.some((s) =>
+                            selectedSpanIds.includes(s.id),
+                          ),
+                        },
+                      ]"
+                      :data-span-id="step.span?.id"
+                      :title="step.span?.error ?? step.span?.input_summary ?? ''"
+                      type="button"
+                      @click="loadStepDetail(step)"
+                    >
+                      <i class="tr-flow__idx num">{{ si + 1 }}</i>
+                      <span class="tr-flow__label">{{ step.label }}</span>
+                      <i
+                        v-if="step.count > 1"
+                        class="tr-flow__retry num"
+                        title="多目标逐次调用/重跑次数，点击查看全部结果"
+                      >
+                        ×{{ step.count }}
+                      </i>
+                      <span class="tr-flow__meta">
+                        <i
+                          class="tr-flow__dot"
+                          :class="`is-${step.badge}`"
+                        ></i>
+                        {{ NODE_BADGE_TEXT[step.badge] }} ·
+                        {{ fmtDur(step.span?.duration_ms) }}
+                      </span>
+                    </button>
+                  </template>
+                </div>
+
+                <template v-else>
                 <button
                   v-for="s in node.spans"
                   :key="s.id"
                   :data-span-id="s.id"
                   class="tr-row"
                   :class="{
-                    'is-active': s.id === selectedSpanId,
+                    'is-active': selectedSpanIds.includes(s.id),
                     'is-fail': !s.ok,
                   }"
                   type="button"
@@ -849,7 +1102,7 @@ function barPos(s: InsightApi.TraceSpan): { left: string; width: string } {
                       :data-span-id="s.id"
                       class="tr-row"
                       :class="{
-                        'is-active': s.id === selectedSpanId,
+                        'is-active': selectedSpanIds.includes(s.id),
                         'is-fail': !s.ok,
                       }"
                       type="button"
@@ -887,6 +1140,7 @@ function barPos(s: InsightApi.TraceSpan): { left: string; width: string } {
                 <p v-if="node.spanCount === 0" class="tr-node__empty">
                   暂无数据
                 </p>
+                </template>
               </div>
             </section>
             <p v-if="visibleTree.length === 0" class="tr-list__empty">
@@ -899,42 +1153,111 @@ function barPos(s: InsightApi.TraceSpan): { left: string; width: string } {
         </div>
       </div>
 
-      <!-- 右列：选中 span 详情 -->
+      <!-- 右列：选中 span 详情（流程 ×N 节点=全部逐次结果分段渲染） -->
       <div class="tr-detail">
-        <template v-if="detail">
+        <!-- 单条成功：完整字段布局（叶行/定位/单次步骤） -->
+        <template v-if="soleDetail">
           <h5 class="tr-detail__title">
-            {{ detail.name || detail.interface }}
+            {{ soleDetail.name || soleDetail.interface }}
             <span
               class="tr-detail__agent"
               :style="{
-                color: agentColor(detail.agent),
-                borderColor: agentColor(detail.agent),
+                color: agentColor(soleDetail.agent),
+                borderColor: agentColor(soleDetail.agent),
               }"
             >
-              {{ AGENT_LABELS[detail.agent ?? ''] ?? detail.agent }}
+              {{ AGENT_LABELS[soleDetail.agent ?? ''] ?? soleDetail.agent }}
             </span>
           </h5>
           <dl class="tr-detail__fields">
-            <div><dt>阶段</dt><dd>{{ STAGE_LABELS[detail.stage_no ?? 0] ?? detail.stage_no }}</dd></div>
-            <div><dt>接口</dt><dd class="num">{{ detail.interface }}</dd></div>
-            <div><dt>目标</dt><dd class="num">{{ detail.target_id ?? '链路级' }}</dd></div>
-            <div><dt>态势</dt><dd class="num">{{ detail.task_id ?? '--' }}</dd></div>
-            <div><dt>耗时</dt><dd class="num">{{ fmtDur(detail.duration_ms) }}</dd></div>
-            <div><dt>时刻</dt><dd class="num">{{ fmtTime(detail.ts) }}</dd></div>
-            <div><dt>状态</dt><dd :class="detail.ok ? 'is-ok' : 'is-fail'">
-              {{ detail.ok ? '成功' : '失败' }}
+            <div><dt>阶段</dt><dd>{{ STAGE_LABELS[soleDetail.stage_no ?? 0] ?? soleDetail.stage_no }}</dd></div>
+            <div><dt>接口</dt><dd class="num">{{ soleDetail.interface }}</dd></div>
+            <div><dt>目标</dt><dd class="num">{{ soleDetail.target_id ?? '链路级' }}</dd></div>
+            <div><dt>态势</dt><dd class="num">{{ soleDetail.task_id ?? '--' }}</dd></div>
+            <div><dt>耗时</dt><dd class="num">{{ fmtDur(soleDetail.duration_ms) }}</dd></div>
+            <div><dt>时刻</dt><dd class="num">{{ fmtTime(soleDetail.ts) }}</dd></div>
+            <div><dt>状态</dt><dd :class="soleDetail.ok ? 'is-ok' : 'is-fail'">
+              {{ soleDetail.ok ? '成功' : '失败' }}
             </dd></div>
-            <div v-if="detail.trace_id"><dt>链路</dt><dd class="num">{{ detail.trace_id }}</dd></div>
+            <div v-if="soleDetail.trace_id"><dt>链路</dt><dd class="num">{{ soleDetail.trace_id }}</dd></div>
           </dl>
-          <p v-if="detail.error" class="tr-detail__summary is-fail">
-            <b>错</b>{{ detail.error }}
+          <p v-if="soleDetail.error" class="tr-detail__summary is-fail">
+            <b>错</b>{{ soleDetail.error }}
           </p>
           <div class="tr-detail__json">
             <!-- payload 摊平渲染（对话面 span 的 SystemMessage/HumanMessage/
                  ToolMessage/AIMessage 等键即顶层键） -->
-            <JsonTreeView :data="{ ...(detail.payload ?? {}) }" />
+            <JsonTreeView :data="{ ...(soleDetail.payload ?? {}) }" />
           </div>
         </template>
+
+        <!-- 多条（×N 步骤）：组头一次 + 逐次调用分段（目标/状态/耗时/JSON） -->
+        <template v-else-if="detailItems.length > 1">
+          <header class="tr-detail__grp">
+            <h5 class="tr-detail__title">
+              {{ detailItems[0]!.span.name || detailItems[0]!.span.interface }}
+              <span
+                class="tr-detail__agent"
+                :style="{
+                  color: agentColor(detailItems[0]!.span.agent),
+                  borderColor: agentColor(detailItems[0]!.span.agent),
+                }"
+              >
+                {{ AGENT_LABELS[detailItems[0]!.span.agent ?? ''] ?? detailItems[0]!.span.agent }}
+              </span>
+              <span class="tr-detail__times num">×{{ detailItems.length }} 次调用</span>
+            </h5>
+            <p class="tr-detail__grp-meta num">
+              {{ detailItems[0]!.span.interface }} ·
+              {{ STAGE_LABELS[detailItems[0]!.span.stage_no ?? 0] ?? detailItems[0]!.span.stage_no }}
+            </p>
+          </header>
+          <section
+            v-for="(it, i) in detailItems"
+            :key="it.span.id"
+            class="tr-detail__item"
+            :class="{ 'is-fail': !it.span.ok }"
+          >
+            <div class="tr-detail__item-head">
+              <i class="tr-flow__dot" :class="it.span.ok ? 'is-done' : 'is-fail'"></i>
+              <b class="num">{{ it.span.target_id ?? `第 ${i + 1} 次` }}</b>
+              <span class="num">
+                {{ it.span.ok ? '成功' : '失败' }} ·
+                {{ fmtDur(it.span.duration_ms) }} ·
+                {{ fmtTime(it.span.ts) }}
+              </span>
+            </div>
+            <p v-if="it.span.error" class="tr-detail__summary is-fail">
+              <b>错</b>{{ it.span.error }}
+            </p>
+            <div v-if="it.detail" class="tr-detail__json">
+              <JsonTreeView :data="{ ...(it.detail.payload ?? {}) }" />
+            </div>
+            <p v-else class="tr-detail__item-err">
+              详情拉取失败（网络异常），以上为列表行摘要
+            </p>
+          </section>
+        </template>
+
+        <!-- 单条拉取失败：行摘要降级（不再误显「点击左侧」空文案） -->
+        <template v-else-if="soleSpan">
+          <h5 class="tr-detail__title">
+            {{ soleSpan.name || soleSpan.interface }}
+          </h5>
+          <p class="tr-detail__item-err">详情拉取失败（网络异常），以下为列表行摘要</p>
+          <dl class="tr-detail__fields">
+            <div><dt>目标</dt><dd class="num">{{ soleSpan.target_id ?? '链路级' }}</dd></div>
+            <div><dt>耗时</dt><dd class="num">{{ fmtDur(soleSpan.duration_ms) }}</dd></div>
+            <div><dt>时刻</dt><dd class="num">{{ fmtTime(soleSpan.ts) }}</dd></div>
+            <div><dt>状态</dt><dd :class="soleSpan.ok ? 'is-ok' : 'is-fail'">
+              {{ soleSpan.ok ? '成功' : '失败' }}
+            </dd></div>
+          </dl>
+          <p v-if="soleSpan.error" class="tr-detail__summary is-fail">
+            <b>错</b>{{ soleSpan.error }}
+          </p>
+        </template>
+
         <p v-else class="tr-detail__empty">点击左侧 span 查看完整过程数据（request / response）</p>
       </div>
     </div>
@@ -1117,7 +1440,11 @@ function barPos(s: InsightApi.TraceSpan): { left: string; width: string } {
   color: var(--txt-faint);
 }
 
+/* 纵向 flex：flow 组可 flex:1 吃掉视口余量（其他组照常流排；
+   内容超屏时滚动行为不变） */
 .tr-list__scroll {
+  display: flex;
+  flex-direction: column;
   flex: 1;
   min-height: 0;
   padding: 6px 10px 10px;
@@ -1129,8 +1456,22 @@ function barPos(s: InsightApi.TraceSpan): { left: string; width: string } {
   margin-bottom: 6px;
 }
 
+/* flow 组：拉伸占满视口余量（内容多时退回内容高）——流程图垂直居中载体 */
+.tr-node--flow {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+}
+
+.tr-node--flow > .tr-node__kids--flow {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+}
+
 .tr-node__head {
   display: flex;
+  flex-shrink: 0;
   gap: 6px;
   align-items: center;
   width: 100%;
@@ -1254,6 +1595,157 @@ function barPos(s: InsightApi.TraceSpan): { left: string; width: string } {
   border-left: 1px solid rgba(0, 229, 255, 0.18);
 }
 
+/* flow 分支容器：去树形缩进连线（流程图自带箭头叙事） */
+.tr-node__kids--flow {
+  margin-left: 0;
+  border-left: none;
+}
+
+/* 竖向流程图：占满 kids 并垂直居中（水平居中由节点 align-self 承担） */
+.tr-flow {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  justify-content: center;
+  padding: 10px 6px 8px;
+}
+
+/* 流程节点：单行（序号圆+名称+×N+状态点+状态·耗时），状态色左边条；
+   宽度随文字内容自适应并水平居中（min-width 保底防短文节点过窄失衡；
+   超长压缩由 label 承担省略，meta 恒显右贴） */
+.tr-flow__node {
+  width: fit-content;
+  min-width: 140px;
+  align-self: center;
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  padding: 7px 12px;
+  font-size: 11px;
+  text-align: left;
+  background: rgba(13, 21, 38, 0.7);
+  border: 1px solid rgba(0, 229, 255, 0.2);
+  border-left: 3px solid var(--cyan);
+}
+
+.tr-flow__node:hover {
+  background: rgba(0, 229, 255, 0.08);
+}
+
+.tr-flow__node.is-done {
+  border-left-color: var(--green);
+}
+
+.tr-flow__node.is-fail {
+  border-left-color: var(--red);
+  background: rgba(255, 71, 87, 0.07);
+}
+
+.tr-flow__node.is-active {
+  background: rgba(165, 91, 234, 0.1);
+  border-color: rgba(165, 91, 234, 0.45);
+}
+
+/* 步骤序号圆 */
+.tr-flow__idx {
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+  font-size: 9px;
+  font-style: normal;
+  line-height: 14px;
+  color: var(--cyan);
+  text-align: center;
+  border: 1px solid rgba(0, 229, 255, 0.45);
+  border-radius: 50%;
+}
+
+/* 步骤名称：单行压缩唯一承载者（flex:1 吃余量、超长省略恒显） */
+.tr-flow__label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 600;
+  color: inherit;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tr-flow__retry {
+  flex-shrink: 0;
+  padding: 0 3px;
+  font-size: 9px;
+  font-style: normal;
+  color: var(--orange);
+  border: 1px solid rgba(255, 159, 67, 0.5);
+  border-radius: 2px;
+}
+
+/* 尾部 meta：状态色点 + 状态·耗时（flex-shrink 0 + 右贴恒显） */
+.tr-flow__meta {
+  display: flex;
+  flex-shrink: 0;
+  gap: 5px;
+  align-items: center;
+  margin-left: auto;
+  font-size: 9.5px;
+  color: var(--txt-faint);
+  white-space: nowrap;
+}
+
+.tr-flow__dot {
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+
+.tr-flow__dot.is-done {
+  background: var(--green);
+  box-shadow: 0 0 5px var(--green);
+}
+
+.tr-flow__dot.is-run {
+  background: var(--cyan);
+  box-shadow: 0 0 5px var(--cyan);
+}
+
+.tr-flow__dot.is-fail {
+  background: var(--red);
+  box-shadow: 0 0 5px var(--red);
+}
+
+/* 竖向箭头：基线竖柱 + 下三角头（::after），水平居中；颜色随前驱步骤
+   状态（fail 红=断流 / 默认青=通畅） */
+.tr-flow__arrow {
+  position: relative;
+  width: 2px;
+  height: 22px;
+  margin: 3px auto;
+  background: rgba(0, 229, 255, 0.5);
+}
+
+.tr-flow__arrow::after {
+  position: absolute;
+  bottom: -1px;
+  left: 50%;
+  width: 0;
+  height: 0;
+  content: '';
+  transform: translateX(-50%);
+  border-right: 4px solid transparent;
+  border-left: 4px solid transparent;
+  border-top: 6px solid rgba(0, 229, 255, 0.75);
+}
+
+.tr-flow__arrow.is-fail {
+  background: rgba(255, 71, 87, 0.55);
+}
+
+.tr-flow__arrow.is-fail::after {
+  border-left-color: rgba(255, 71, 87, 0.8);
+}
+
 .tr-node__empty {
   padding: 6px 10px;
   font-size: 10px;
@@ -1344,6 +1836,7 @@ function barPos(s: InsightApi.TraceSpan): { left: string; width: string } {
   flex-direction: column;
   min-height: 0;
   padding: 10px;
+  overflow-y: auto; /* ×N 分段总高可超列高——整列滚动（单条模式内容恒不溢出无感） */
   background: var(--bg2);
   border: 1px solid rgba(165, 91, 234, 0.2);
 }
@@ -1471,6 +1964,67 @@ function barPos(s: InsightApi.TraceSpan): { left: string; width: string } {
   font-size: 10px;
   background: rgba(7, 11, 20, 0.6);
   border: 1px solid rgba(0, 229, 255, 0.1);
+}
+
+/* ---- ×N 步骤多次调用：组头 + 逐条段 ---- */
+.tr-detail__times {
+  padding: 0 6px;
+  font-size: 10px;
+  color: var(--orange);
+  background: rgba(255, 159, 67, 0.1);
+  border: 1px solid rgba(255, 159, 67, 0.35);
+  border-radius: 2px;
+}
+
+.tr-detail__grp-meta {
+  margin: -4px 0 8px;
+  font-size: 10px;
+  color: var(--txt-faint);
+}
+
+.tr-detail__item {
+  padding: 8px 8px 10px;
+  margin-bottom: 8px;
+  background: rgba(7, 11, 20, 0.35);
+  border: 1px solid rgba(0, 229, 255, 0.1);
+  border-left: 2px solid rgba(0, 229, 255, 0.45);
+}
+
+.tr-detail__item.is-fail {
+  border-left-color: rgba(255, 71, 87, 0.65);
+}
+
+/* 条目头：状态点 + 目标 id + 状态·耗时·时刻右贴 */
+.tr-detail__item-head {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 4px;
+  font-size: 11px;
+  color: var(--txt);
+}
+
+.tr-detail__item-head span {
+  margin-left: auto;
+  font-size: 10px;
+  color: var(--txt-dim);
+  white-space: nowrap;
+}
+
+/* 分段内 JSON：块级限高内滚（flex:1 在非 flex 父级失效，显式复位） */
+.tr-detail__item .tr-detail__json {
+  flex: none;
+  max-height: 280px;
+}
+
+/* 单条/条目级拉取失败占位（行摘要兜底） */
+.tr-detail__item-err {
+  padding: 6px 8px;
+  margin: 4px 0;
+  font-size: 10.5px;
+  color: var(--orange);
+  background: rgba(255, 159, 67, 0.06);
+  border: 1px dashed rgba(255, 159, 67, 0.35);
 }
 
 .tr-detail__empty {

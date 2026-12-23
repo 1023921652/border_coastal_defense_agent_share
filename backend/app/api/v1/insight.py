@@ -16,11 +16,13 @@ admin「智能体透视」大屏（views/home/）的**唯一数据入口**：
   队列身份基座）+ tracks 每目标最近 60 点（海图尾迹；与研判链同源，
   纯内存零 IO 每拍直调，停推后随窗口 TTL 自然消失）
 - ``app/trace``：span 落库后的读路径——overview 消费 a_interface_items
-  （agent IN operator/c2 的接口调用类流水）+ alatest_round_outputs /
-  arecent_summaries（研判轮全景与 W1 调度摘要，TTL 缓存防轮询放大），
-  L1 三端点消费链路聚合查询
+  （agent IN operator/c2 的接口调用类流水），L1 三端点消费链路聚合查询。
+  曾有 alatest_round_outputs / arecent_summaries（研判轮全景与 W1 调度
+  摘要）——直连研判链无 supervisor 锚点 span 且 W1 已改为态势卡 AI 研判，
+  两函数随之退役删除（2026-12-24）
 - ``app/situation``：situation_cards 历轮卡 → arecent_target_history
-  （W2 历史意图 / W3 历史威胁，TTL 缓存——历史变化节拍=卡片落库 30~120s）
+  （W2 意图 / W3 威胁研判历史，TTL 缓存——历史变化节拍=卡片落库 30~120s）；
+  W1 态势 AI 研判面板消费 latest_card（card.synthesis.aiAssess + 结构化字段）
 
 各节独立 try/except——任一数据源故障只置该节空态（流水故障不拖垮态势
 数据，反之亦然），日志 WARN 不抛。
@@ -32,6 +34,7 @@ from __future__ import annotations
 
 import logging
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Path, Query
@@ -47,15 +50,7 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/agent/insight", tags=["insight"])
 
-# 研判轮全景 + W1 按需任务摘要共用 TTL 缓存（防 1s 轮询 ×payload 放大）：
-# 单事件循环内 overview 串行调用，缓存读写无锁安全。
-# 1s：span 落库已事件驱动实时化（去抖 ~0.2s）——W1 逐任务点亮可见延迟
-# ≈ 去抖 + TTL ~1s + 轮询 ~1s（最坏 ~2.2s）；查询频率与同端点 W7 流水
-# （a_interface_items 每秒直查无缓存）同级，局域网可接受
-_PIPELINE_TTL_SEC = 1.0
-_pipeline_cache: tuple[float, dict[str, Any]] | None = None
-
-# W2 历史意图 / W3 历史威胁共用 TTL 缓存：卡片 30~120s 落库一张，历史变化
+# W2 意图 / W3 威胁研判历史共用 TTL 缓存：卡片 30~120s 落库一张，历史变化
 # 慢于研判轮——10s 足够新鲜且把 DB 查询压缩到 1/10 轮询频次
 _HISTORY_CARD_LIMIT = 20
 _HISTORY_TTL_SEC = 10.0
@@ -82,29 +77,6 @@ def _point_dict(tid: str, p: dict) -> dict:
     }
 
 
-async def _pipeline_and_supervisor() -> dict[str, Any]:
-    """两查组装 pipeline + supervisor 两节（TTL 内直返缓存值）。"""
-    global _pipeline_cache
-    now = time.monotonic()
-    if _pipeline_cache is not None and now < _pipeline_cache[0]:
-        return _pipeline_cache[1]
-    pipeline = await trace_repository.alatest_round_outputs()
-    # interface 名对齐生产打点（coa_round/report_round）——原 coa_agent/
-    # report_agent 名恒空（W1「按需」任务流水缺陷）；agent 列表含
-    # plan_agent（方案生成智能体路径的 coa_round span）
-    demand_tasks = await trace_repository.arecent_summaries(
-        ["plan", "plan_agent", "report"], ["coa_round", "report_round"], 6
-    )
-    payload = {
-        "pipeline": pipeline,
-        "supervisor": {
-            "demand_tasks": demand_tasks,
-        },
-    }
-    _pipeline_cache = (now + _PIPELINE_TTL_SEC, payload)
-    return payload
-
-
 async def _target_history() -> dict[str, Any]:
     """目标研判历史节（W2 意图 + W3 威胁；TTL 内直返缓存值；查询失败抛原异常由端点降级）。"""
     global _history_cache
@@ -128,8 +100,6 @@ async def get_insight_overview(ctx: CurrentUser) -> dict:
         "coa": {"items": []},
         "operator_log": {"items": []},
         "window_targets": [],
-        "pipeline": None,
-        "supervisor": {"demand_tasks": []},
         "target_history": {},
     }
 
@@ -173,11 +143,6 @@ async def get_insight_overview(ctx: CurrentUser) -> dict:
         logger.warning("[insight] 航迹窗口快照聚合失败", exc_info=True)
 
     try:
-        data.update(await _pipeline_and_supervisor())
-    except Exception:  # noqa: BLE001 —— 研判节/W1 摘要节故障不拖垮其余节
-        logger.warning("[insight] 研判轮/调度摘要聚合失败", exc_info=True)
-
-    try:
         data["target_history"] = await _target_history()
     except Exception:  # noqa: BLE001 —— 历史节故障不拖垮其余节（空态降级）
         logger.warning("[insight] 目标研判历史聚合失败", exc_info=True)
@@ -209,6 +174,55 @@ async def list_trace_spans(
     except Exception:  # noqa: BLE001
         logger.warning("[insight] spans 查询失败 trace_id=%s", trace_id, exc_info=True)
         return {"trace_id": trace_id, "items": []}
+
+
+@router.get("/spans/search")
+async def search_spans(
+    ctx: CurrentUser,
+    interfaces: str = Query(default="", max_length=200),
+    target_id: str | None = Query(default=None, max_length=64),
+    ts: str | None = Query(default=None, max_length=32),
+    limit: int = Query(default=3, ge=1, le=10),
+) -> dict:
+    """L1 跨链路 span 检索（W2/W3 历史条目「查看」定位后端路径）。
+
+    直查 DB 按 interface+ts 命中 span 所在链路——不受 /traces 列表窗口
+    限制（目标研判轮 trace 被 consult/coa 轮挤出窗口后，前端列表内启发式
+    全落空）。**本路由必须声明在 ``/spans/{span_id}`` 之前**：FastAPI 按声
+    明序匹配，后声明会被路径参数吞掉 "search" 字面量转 int 失败 422。
+
+    - ``interfaces``：逗号分隔候选接口（优先级序，如
+      "assess_intent,assess_situation"——链路演进接口名漂移的跨代匹配）
+    - ``ts``：北京 naive ISO（卡片生成时刻）；带时区后缀自动转北京剥
+      tzinfo，非法值容错按缺失处理
+    - ts 窗口全落空时回退无条件最新（免前端二次往返）
+    """
+    iface_list = [x.strip() for x in interfaces.split(",") if x.strip()][:8]
+    if not iface_list:
+        return {"items": []}
+    parsed_ts: datetime | None = None
+    if ts:
+        try:
+            parsed = datetime.fromisoformat(ts)
+            parsed_ts = (
+                parsed.astimezone(timezone(timedelta(hours=8))).replace(tzinfo=None)
+                if parsed.tzinfo is not None
+                else parsed
+            )
+        except ValueError:
+            parsed_ts = None
+    try:
+        items = await trace_repository.asearch_spans(
+            iface_list, target_id, parsed_ts, limit=limit
+        )
+        if not items and parsed_ts is not None:
+            items = await trace_repository.asearch_spans(
+                iface_list, target_id, None, limit=limit
+            )
+        return {"items": items}
+    except Exception:  # noqa: BLE001 —— 检索故障空态降级，前端走启发式兜底
+        logger.warning("[insight] span 检索失败", exc_info=True)
+        return {"items": []}
 
 
 @router.get("/spans/{span_id}")

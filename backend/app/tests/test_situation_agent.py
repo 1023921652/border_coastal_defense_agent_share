@@ -298,6 +298,30 @@ class TestAinvoke:
         _stub_situation_agent(monkeypatch, agent)
         assert await sit.ainvoke_situation_agent(_MATRIX, _SYNTHESIS) is None
 
+    async def test_epilogue_false_skips_epilogue(self, monkeypatch):
+        """epilogue=False（route_to_situation_agent 工具版）：跳过整段收尾
+        （双回写 + 滑窗）——工具结果已在 supervisor-consult 会话，防同会话
+        重复注入（用户裁定锁定，防回退成带回写）；默认路径收尾不受影响。"""
+        agent = FakeAgent(reply_text=_CARD_JSON)
+        _stub_situation_agent(monkeypatch, agent)
+        calls: list[str] = []
+
+        def rec(name: str):
+            async def _rec(*args, **kwargs):
+                calls.append(name)
+            return _rec
+
+        monkeypatch.setattr(sit, "_epilogue", rec("epilogue"))
+        monkeypatch.setattr(sit, "_writeback_to_consult", rec("consult"))
+        monkeypatch.setattr(sit, "_writeback_to_supervisor", rec("supervisor"))
+        monkeypatch.setattr(sit, "prune_thread_memory", rec("prune"))
+        r = await sit.ainvoke_situation_agent(_MATRIX, _SYNTHESIS, epilogue=False)
+        assert r is not None
+        assert calls == []  # epilogue=False：收尾三步一步不走
+        r2 = await sit.ainvoke_situation_agent(_MATRIX, _SYNTHESIS)
+        assert r2 is not None
+        assert calls == ["consult", "supervisor", "prune"]  # 默认串行收尾照常
+
 
 # ============ user 注入渠道（synthesis 全量 + matrix 降级兜底） ============
 

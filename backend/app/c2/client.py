@@ -240,6 +240,8 @@ async def push_coa_result(envelope: dict) -> bool:
     """方案结果帧推送（成功帧/error 帧共用，envelope 含 type 键）。失败 WARN
     返 False——方案 md 已返回调用方并回填 MySQL，帧丢失只影响大屏弹窗。"""
     return await _post_once("/api/v1/c2/coa-result", envelope)
+    # return await _post_once("/defense/agent/coa-result", envelope)
+
 
 
 async def push_report_result(envelope: dict) -> bool:
@@ -326,6 +328,7 @@ async def aget_knowledge() -> dict:
     try:
         client = await get_c2_client()
         resp = await client.get("/api/v1/c2/knowledge")
+        # resp = await client.get("/defense/agent/knowledge")
         resp.raise_for_status()
         data = _unwrap_envelope(resp)
         recorder.record_span(

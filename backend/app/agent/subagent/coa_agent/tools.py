@@ -31,7 +31,8 @@ async def route_to_coa(targets: list[str], suggestion: str = "") -> str:
         suggestion: 值班员口头处置指令（可选，如「派艇前出查证，保持 500 米安全距离」）；
             给出后由方案生成智能体融合进方案策略。值班员未给出具体指令则不传。
 
-    返回：处置方案生成结果短摘要（同时指挥端会弹出方案框），或 ⚠️ 失败说明。
+    返回：处置方案结果（单行摘要 + 逐任务明细：目标/任务类型/装备与数量；
+    同时指挥端会弹出方案框），或 ⚠️ 失败说明。
     """
     # 延迟 import 断环（见模块 docstring）
     from app.agent.subagent.coa_agent.service import generate_and_dispatch

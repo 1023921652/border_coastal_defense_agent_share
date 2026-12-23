@@ -37,11 +37,13 @@ from typing import Iterable
 
 from app.agent.subagent.coa_agent.agent import ainvoke_plan_agent, ainvoke_plan_texts
 from app.agent.subagent.coa_agent.exceptions import PlanAgentError
-from app.agent.subagent.coa_agent.render import fallback_task_plan_text, summarize_plan
+from app.agent.subagent.coa_agent.render import (
+    fallback_task_plan_text,
+    plan_brief,
+    summarize_plan,
+)
 from app.agent.tool._shared.operators import (
-    af_assess_intent,
     af_assess_situation,
-    af_evaluate_threat,
     af_plan_generation,
     build_target_schema,
 )
@@ -315,6 +317,9 @@ async def _generate(targets: list[str | list[str]], suggestions: str) -> str:
             "[coa] 方案帧推送失败（方案已回填 MySQL）sid=%s elapsed=%.2fs",
             situation_id, time.monotonic() - t0,
         )
+    brief = plan_brief(structured)
+    if brief:
+        return f"{summarize_plan(structured)}\n\n方案任务明细：\n{brief}"
     return summarize_plan(structured)
 
 
@@ -387,13 +392,20 @@ async def _fill_plan_texts(
             t["planText"] = fallback_task_plan_text(
                 t, intent_results.get(first), threat_results.get(first)
             )
+    # request/response 补全 L1 详情 payload（key=目标组逗号串，回填后的
+    # planText 含模板回退文本——点击 plan_text 节点右列 JSON 不再为空）
     recorder.record_span(
-        interface="plan_text", name="planText 总结",
+        interface="plan_text", name="方案生成智能体",
         agent="plan_agent", stage_no=4,
         ok=err is None and n_llm == len(tasks),
         duration_ms=(time.monotonic() - t0) * 1000,
         input_summary=f"tasks={len(tasks)}",
         output_summary=f"llm={n_llm}/{len(tasks)}",
+        request={"task_keys": [",".join(t.get("targetUuids") or []) for t in tasks]},
+        response={"plan_texts": {
+            ",".join(t.get("targetUuids") or []): t.get("planText") or ""
+            for t in tasks
+        }},
         error=err,
     )
 
@@ -539,8 +551,11 @@ async def _generate_agent(targets: list[str | list[str]], suggestions: str) -> s
     if not groups:
         return await _fallback("目标均不在航迹窗口")
 
-    # 3. 想定/知识库 + 逐目标并行意图/威胁（refresh_maritime_assessment 同款
-    #    gather 范式；单目标失败降级 None → 材料标注「研判不可得」不阻断）
+    # 3. 想定/知识库 + 综合算子一次回灌（_generate 同款：assess_situation
+    #    内部逐目标自算意图/威胁，targetSummaries 拆子对象；2N 次 HTTP → 1 次）。
+    #    材料口径键恒铺满（值 None → 材料段逐目标「（研判不可得）」行不缺位）；
+    #    算子回灌口径过滤 None 值（operator 契约 IntentResult 值非 Optional，
+    #    null 值 422——曾因直传含 None 映射致预案参考段隐性丢失，已修正）
     try:
         scenario = await aget_scenario()
         knowledge = await aget_knowledge()
@@ -548,43 +563,27 @@ async def _generate_agent(targets: list[str | list[str]], suggestions: str) -> s
         return await _fallback(f"想定/知识库不可得: {type(e).__name__}")
 
     schemas = [schema_by_uuid[u] for g in groups for u in g]
-
-    async def _intent_one(s: dict) -> dict | None:
-        try:
-            return await af_assess_intent(s, scenario)
-        except Exception:  # noqa: BLE001 —— 单目标失败不阻断智能体
-            logger.warning("[coa-agent] 意图算子失败 uuid=%s", s.get("uuid"))
-            return None
-
-    intent_list = await asyncio.gather(*[_intent_one(s) for s in schemas])
-    # af_assess_intent 返回 {uuid, intent, featuresSummary} 整包——入口统一
-    # 拆出 intent 子对象（IntentResult）：材料段与威胁回灌（算子契约
-    # extra=forbid 拒整包外层键）同口径直用，防再漏拆
-    intent_results = {
-        s["uuid"]: (ir or {}).get("intent") for s, ir in zip(schemas, intent_list)
-    }
-
-    async def _threat_one(s: dict, ir: dict | None) -> dict | None:
-        # ir 即 IntentResult 子对象（上方入口已拆整包）——graph 的
-        # _fanout_threat 与 _generate 的回灌同口径
-        try:
-            return await af_evaluate_threat(s, scenario, intent_result=ir)
-        except Exception:  # noqa: BLE001
-            logger.warning("[coa-agent] 威胁算子失败 uuid=%s", s.get("uuid"))
-            return None
-
-    threat_list = await asyncio.gather(*[
-        _threat_one(s, intent_results.get(s["uuid"])) for s in schemas
-    ])
-    threat_results = {s["uuid"]: tr for s, tr in zip(schemas, threat_list)}
+    intent_results: dict[str, dict | None] = {s["uuid"]: None for s in schemas}
+    threat_results: dict[str, dict | None] = {s["uuid"]: None for s in schemas}
+    try:
+        sit = await af_assess_situation(schemas, scenario)
+        for s in sit.get("targetSummaries") or []:
+            uid = s.get("uuid")
+            if uid in intent_results:
+                intent_results[uid] = s.get("intent")
+                threat_results[uid] = s.get("threat")
+    except Exception as e:  # noqa: BLE001 —— 研判材料是增强不是前置条件
+        logger.warning("[coa-agent] 综合算子研判降级（材料段标注不可得）: %r", e)
+    # 算子回灌口径：滤 None 后空映射归一 None（payload 不带键，operator 全自算）
+    ir_clean = {k: v for k, v in intent_results.items() if v} or None
+    tr_clean = {k: v for k, v in threat_results.items() if v} or None
 
     # 3.5 算子预案参考（材料第八段）：确定性规则分配的参考任务（四字段）
     #     注入——LLM 融合算子建议与值班员指令；失败仅 WARN 材料降级无此段
     operator_tasks: list[dict] = []
     try:
-        op_schemas = [schema_by_uuid[u] for g in groups for u in g]
         r = await af_plan_generation(
-            op_schemas, scenario, knowledge, intent_results, threat_results
+            schemas, scenario, knowledge, ir_clean, tr_clean
         )
         operator_tasks = r.get("tasks") or []
     except Exception as e:  # noqa: BLE001 —— 参考段是增强不是前置条件
@@ -636,6 +635,9 @@ async def _generate_agent(targets: list[str | list[str]], suggestions: str) -> s
             "[coa-agent] 方案帧推送失败（方案已回填 MySQL）sid=%s total=%.2fs",
             situation_id, time.monotonic() - t0,
         )
+    brief = plan_brief(structured)
+    if brief:
+        return f"{summarize_plan(structured)}\n\n方案任务明细：\n{brief}"
     return summarize_plan(structured)
 
 

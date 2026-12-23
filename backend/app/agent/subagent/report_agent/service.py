@@ -13,12 +13,14 @@ error 帧（指挥端简报模态框显示错误态），api 层早已返回 {ok
 静默去重不产重复帧）。
 
 链路数据源（agent_tasks 表已退役，任务链归一 situation_cards）：
-- 任务定稿方案：卡行 coa_override_json ?? coa_structured_json（coa-post
-  下发的 override 优先——指控定稿版；未改方案时 fallback 算子原方案）
-- 目标历史航迹：c2 客户端 GET /api/v1/c2/target-history（按方案
-  targetPlans[].uuid 逐目标取近 5 分钟；失败/超窗目标降级跳过，
+- 处置方案双版并列（接口文档 V1.0 6.3：任务终结按任务 id 取回全部材料）：
+  卡行 coa_structured_json（系统生成初稿）与 coa_override_json（指挥员
+  修改定稿）各自独立注入——复盘须能对比修改要点；双空才判「无定稿方案」
+- 关联态势卡：卡行 card_json 全卡（headline/targets 明细/综合研判），
+  经 ``_situation_card_md`` 纯函数序列化注入
+- 目标历史航迹：c2 客户端 GET /api/v1/c2/target-history（两份方案
+  targetPlans 展平并集逐目标取近 5 分钟；失败/超窗目标降级跳过，
   简报如实说明「数据不可得」）
-- 关联态势 headline：卡行 card_json.headline（同一次查询取全）
 """
 from __future__ import annotations
 
@@ -72,6 +74,83 @@ def _tracks_md(histories: dict[str, Optional[dict]]) -> str:
             )
         lines.append("\n".join(segs))
     return "\n\n".join(lines)
+
+
+def _situation_card_md(card_json: object) -> str:
+    """态势卡 card_json → 注入智能体的材料 markdown（镜像 _tracks_md 范式）。
+
+    非 dict / 空卡整体降级「（态势卡数据不可得）」——缺失信息本身是材料，
+    简报铁律禁编造。正常输出：标题 + 时间 + 目标明细表（uuid/类型/敌我/
+    意图/威胁指数/威胁等级/最新位置）+ 综合研判（算子文案 + AI 研判）+
+    降级目标标注。逐字段 get 防御，畸形字段跳过不炸。
+    """
+    if not isinstance(card_json, dict) or not card_json:
+        return "（态势卡数据不可得）"
+    lines: list[str] = []
+    headline = str(card_json.get("headline") or "").strip()
+    lines.append(f"- 态势标题：{headline or '（缺失）'}")
+    create_time = card_json.get("createTime")
+    if create_time:
+        lines.append(f"- 态势时间：{create_time}")
+    sid = card_json.get("situationId")
+    if sid is not None:
+        lines.append(f"- 态势编号：{sid}")
+
+    targets = card_json.get("targets")
+    if isinstance(targets, list) and targets:
+        lines.append("")
+        lines.append("目标明细：")
+        lines.append("| 目标 | 类型 | 敌我 | 意图 | 威胁指数 | 威胁等级 | 最新位置 |")
+        lines.append("| --- | --- | --- | --- | --- | --- | --- |")
+        for t in targets:
+            if not isinstance(t, dict):
+                continue
+            pos = t.get("position")
+            pos_text = "（缺失）"
+            if isinstance(pos, dict):
+                pos_text = (
+                    f"经 {pos.get('longitude')} 纬 {pos.get('latitude')}"
+                    f"（速度 {pos.get('speed')}m/s）"
+                )
+            lines.append(
+                f"| {t.get('uuid', '?')}"
+                f" | {t.get('typeLabel') or t.get('type') or '?'}"
+                f" | {t.get('iff', 'unknown')}"
+                f" | {t.get('intentLabel') or '—'}"
+                f" | {t.get('threatIndex', '—')}"
+                f" | {t.get('threatLevelLabel') or t.get('threatLevel') or '—'}"
+                f" | {pos_text} |"
+            )
+    else:
+        lines.append("- 目标明细：（态势卡无目标条目）")
+
+    synthesis = card_json.get("synthesis")
+    if isinstance(synthesis, dict) and synthesis:
+        lines.append("")
+        lines.append("综合研判：")
+        if synthesis.get("mainAttackText"):
+            lines.append(f"- 算子综合：{synthesis['mainAttackText']}")
+        if synthesis.get("globalLevelLabel"):
+            lines.append(f"- 全局威胁等级：{synthesis['globalLevelLabel']}")
+        ai = synthesis.get("aiAssess")
+        if ai:
+            lines.append(f"- AI 研判：{ai}")
+        order = synthesis.get("priorityOrder")
+        if isinstance(order, list) and order:
+            lines.append(f"- 处置顺序：{' > '.join(str(u) for u in order)}")
+        alerts = synthesis.get("alerts")
+        if isinstance(alerts, list):
+            for a in alerts:
+                if a:
+                    lines.append(f"- 告警：{a}")
+    else:
+        lines.append("- 综合研判：（态势卡无综合研判数据）")
+
+    degraded = card_json.get("degradedTargets")
+    if isinstance(degraded, list) and degraded:
+        lines.append(f"- 研判降级目标：{', '.join(str(u) for u in degraded)}（上述目标研判结论为降级估算）")
+
+    return "\n".join(lines)
 
 
 async def _publish(envelope: dict) -> bool:
@@ -133,34 +212,39 @@ async def _generate(task_id: str) -> str | None:
     if card is None:
         await _try_publish_error(task_id, f"任务 {task_id} 不存在")
         return None
-    # 定稿方案：coa-post override 优先（指控定稿版），未改方案 fallback 算子原方案
-    plan = card.get("coa_override_json") or card.get("coa_structured_json")
-    if not plan:
+    # 双版方案并列（6.3）：系统初稿与指挥员定稿各自独立注入供复盘对比，
+    # 双空才判「无定稿方案」（单方在仍生成——未修改任务/未走 coa-post 均合法）
+    structured = card.get("coa_structured_json")
+    override = card.get("coa_override_json")
+    if not structured and not override:
         await _try_publish_error(task_id, f"任务 {task_id} 无定稿方案，无法生成简报")
         return None
-    # headline 同行取材（card_json 畸形降级空标题，不阻断简报）
-    card_json = card.get("card_json")
-    headline = (
-        (card_json or {}).get("headline", "") or "" if isinstance(card_json, dict) else ""
-    )
+    structured_md = format_plan(structured) if structured else None
+    override_md = format_plan(override) if override else None
+    # 关联态势卡全卡序列化（畸形/缺失整体降级文案，不阻断简报）
+    situation_md = _situation_card_md(card.get("card_json"))
 
-    # 2. 各目标历史航迹（tasks 契约 targetUuids 展平；拉取失败 None 降级
-    #    「数据不可得」，不阻断简报）
+    # 2. 各目标历史航迹（两份方案 targetPlans 展平并集去重——初稿可能
+    #    含定稿已剔除的目标，其执行期航迹仍是复盘材料；拉取失败 None
+    #    降级「数据不可得」，不阻断简报）
     histories: dict[str, Optional[dict]] = {}
-    for tp in plan.get("targetPlans") or []:
-        if not isinstance(tp, dict):
-            continue
-        for uuid in tp.get("targetUuids") or []:
-            if uuid and uuid not in histories:
-                histories[uuid] = await c2.aget_target_history(
-                    uuid, last_minutes=_TRACK_LOOKBACK_MIN
-                )
+    for plan in (structured, override):
+        for tp in (plan or {}).get("targetPlans") or []:
+            if not isinstance(tp, dict):
+                continue
+            for uuid in tp.get("targetUuids") or []:
+                if uuid and uuid not in histories:
+                    histories[uuid] = await c2.aget_target_history(
+                        uuid, last_minutes=_TRACK_LOOKBACK_MIN
+                    )
     if not histories:
         logger.info("[report] 方案无目标条目 taskId=%s（简报按无航迹材料生成）", task_id)
 
-    # 3. 文书与报告生成智能体（航迹 + 方案定稿注入 HumanMessage → 简报 md）
+    # 3. 文书与报告生成智能体（态势卡 + 双版方案 + 航迹注入 HumanMessage → 简报 md）
     try:
-        md = await ainvoke_report_agent(_tracks_md(histories), format_plan(plan), headline)
+        md = await ainvoke_report_agent(
+            situation_md, structured_md, override_md, _tracks_md(histories)
+        )
     except ReportAgentError as e:
         logger.warning("[report] 简报生成失败 taskId=%s: %s", task_id, e.detail)
         await _try_publish_error(task_id, "任务简报生成失败，请稍后重试或联系运维")

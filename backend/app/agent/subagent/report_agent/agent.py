@@ -93,19 +93,37 @@ def _agent_config() -> dict:
 
 
 async def ainvoke_report_agent(
-    tracks_md: str, plan_text: str, headline: str
+    situation_md: str,
+    structured_md: str | None,
+    override_md: str | None,
+    tracks_md: str,
 ) -> str:
-    """目标历史航迹 + 处置方案定稿 → 任务简报 markdown。
+    """关联态势卡 + 双版处置方案并列 + 目标历史航迹 → 任务简报 markdown。
 
-    单条 HumanMessage 注入（航迹材料（service 层经 c2.aget_target_history
-    取材序列化）+ 方案文本块（coa_agent/render.format_plan 序列化，
-    指挥员修改版优先）+ 态势标题）；LLM 纯文本输出直返。
-    失败（构建/LLM/超时/空输出）抛 ReportAgentError。
+    单条 HumanMessage 四段注入（接口文档 V1.0 6.3：指控任务终结时以任务
+    id 取回的全部三样材料并列——复盘须能对比系统初稿与指挥员定稿差异）：
+    - situation_md：态势卡序列化（service 层 `_situation_card_md`，含
+      headline/targets 表/综合研判）
+    - structured_md：系统生成初稿（coa_agent/render.format_plan 序列化，
+      缺失传 None → 注入「（无系统方案记录）」）
+    - override_md：指挥员修改定稿（同上序列化，缺失传 None → 注入
+      「（方案未经指挥员修改，以系统生成版为定稿）」）
+    - tracks_md：航迹材料（service 层经 c2.aget_target_history 取材序列化）
+    LLM 纯文本输出直返；失败（构建/LLM/超时/空输出）抛 ReportAgentError。
     """
+    structured_section = (
+        structured_md if structured_md is not None else "（无系统方案记录）"
+    )
+    override_section = (
+        override_md
+        if override_md is not None
+        else "（方案未经指挥员修改，以系统生成版为定稿）"
+    )
     user_content = (
-        f"【处置方案定稿】\n{plan_text}\n\n"
-        f"【目标历史航迹】\n{tracks_md}\n\n"
-        f"【态势标题】{headline}"
+        f"【关联态势卡】\n{situation_md}\n\n"
+        f"【处置方案（系统生成初稿）】\n{structured_section}\n\n"
+        f"【处置方案（指挥员修改定稿）】\n{override_section}\n\n"
+        f"【目标历史航迹】\n{tracks_md}"
     )
     try:
         agent = await get_report_agent()

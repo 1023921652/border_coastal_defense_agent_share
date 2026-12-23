@@ -30,19 +30,20 @@ const props = defineProps<{
   colorMap?: Map<string, string>;
   /** 焦点目标 id（亮态/十字/脉冲环） */
   focusTid?: null | string;
-  /** 意图研判算子输出（焦点标签第二行意图名；缺席不画） */
-  intentByTid?: Map<string, InsightApi_IntentSpanOut>;
   /** 想定（zones/border 静态数据源；null=拉取失败跳过海域层） */
   scenario?: InsightApi_C2Scenario | null;
   /** 剧本心跳（角落 HUD） */
   tick?: number;
   tracks: SimulationApi_TrackPoint[];
+  /** 逐目标最新研判结果（卡源；焦点标签第二行意图名，缺席不画） */
+  verdictByTid?: Map<string, InsightApi_TargetHistoryItem>;
 }>();
 
 const emit = defineEmits<{ select: [uuid: string] }>();
 
 type SimulationApi_TrackPoint = import('#/api').SimulationApi.TrackPoint;
-type InsightApi_IntentSpanOut = import('#/api').InsightApi.IntentSpanOut;
+type InsightApi_TargetHistoryItem =
+  import('#/api').InsightApi.TargetHistoryItem;
 type InsightApi_C2Scenario = import('#/api').InsightApi.C2Scenario;
 
 /** 固定基础视口 km（目标/海域超界则 fit 包围盒扩张） */
@@ -101,8 +102,6 @@ let rafId = 0;
 let lastDrawAt = 0;
 let resizeTimer: null | ReturnType<typeof setTimeout> = null;
 let resizeObserver: null | ResizeObserver = null;
-
-/** uuid → 意图研判算子输出（焦点标签第二行；渠道划分后告警归综合态势不画） */
 
 function targetColor(uuid: string): string {
   return props.colorMap?.get(uuid) ?? '#00E5FF';
@@ -465,12 +464,11 @@ function drawMarkers(ctx: CanvasRenderingContext2D, now: number) {
       ctx.stroke();
       ctx.globalAlpha = 1;
 
-      // 焦点标签：第一行 uuid（目标色加粗）、第二行意图（青，意图算子输出）
+      // 焦点标签：第一行 uuid（目标色加粗）、第二行意图（青，卡源研判结果）
       ctx.fillStyle = color;
       ctx.font = 'bold 11px monospace';
       ctx.fillText(t.uuid, sx + 10 * dpr, sy - 6 * dpr);
-      const intentLabel = props.intentByTid?.get(t.uuid)?.intent
-        ?.primaryLabel;
+      const intentLabel = props.verdictByTid?.get(t.uuid)?.intentLabel;
       if (intentLabel) {
         ctx.fillStyle = 'rgba(0, 229, 255, 0.85)';
         ctx.font = '10px sans-serif';

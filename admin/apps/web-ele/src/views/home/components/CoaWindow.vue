@@ -10,9 +10,12 @@ import LockButton from './LockButton.vue';
  * 倒序=最新在前）：方案卡列表按帧内主导任务类型着色（tasks 新契约三键帧
  * 无 source，tag=拦截/软杀伤/监视/无），卡头 situationId + headline + 任务
  * 数 + 方案时间（帧 createTime 截短 MM-DD HH:MM；单行放不下时时间先被
- * 压缩至隐藏，headline 恒显省略号）。点击展开逐任务块（taskTypeLabel·
- * 目标·装备·planText pre-line）；error 帧红色态。锁按钮（「1+N」混排：
- * 锁定目标徽标提示——本窗口按帧展示不按目标过滤）。
+ * 压缩至隐藏，headline 恒显省略号）。点击展开逐任务条目——三行标签式：
+ * 目标ID（targetUuids 顿号连排）+ 任务类型（taskTypeLabel 色字，缺席显
+ * 「未知类型」不回退英文枚举）+
+ * 装备类型（units.name 中文*数量顿号连排；编码/域/目标/planText 不展示）；
+ * error 帧红色态。锁按钮（「1+N」混排：锁定目标徽标提示——本窗口按帧展示不
+ * 按目标过滤）。
  */
 defineOptions({ name: 'CoaWindow' });
 
@@ -50,21 +53,14 @@ function typeStyle(taskType?: string) {
   return (
     TASK_TYPE_STYLES[taskType ?? 'none'] ?? {
       color: '#7C93B0',
-      label: taskType || '--',
+      label: '未知类型',
     }
   );
 }
 
-/** 任务块展开文本（taskTypeLabel·目标·装备×数量·planText pre-line） */
-function taskBody(t: SimulationApi_PlanTask): string {
-  const uuids = (t.targetUuids ?? []).join(',');
-  const equips = (t.equipments ?? [])
-    .map((e) => `${e.equipmentType || '?'}×${e.quantity ?? '?'}`)
-    .join('、');
-  const head = `[${t.taskTypeLabel || typeStyle(t.taskType).label}] ${uuids}${
-    equips ? `（${equips}）` : ''
-  }`;
-  return t.planText ? `${head}\n${t.planText}` : head;
+/** 任务条目类型文案（中文标签直显；label 缺席不回退英文枚举） */
+function typeLabelOf(t: SimulationApi_PlanTask): string {
+  return t.taskTypeLabel || '未知类型';
 }
 
 /** 方案时间截短显示 MM-DD HH:MM（title 悬浮显全格式） */
@@ -128,16 +124,47 @@ function fmtTime(createTime?: string) {
           </span>
         </summary>
 
-        <!-- 展开逐任务块（pre-line）；error 帧显示失败原因 -->
+        <!-- 展开逐任务条目（两行标签式：任务类型 / 装备类型）；
+             error 帧显示失败原因 -->
         <p v-if="f.error" class="coa-error">{{ f.error }}</p>
         <div v-else class="coa-tasks">
-          <p
+          <div
             v-for="(t, ti) in f.targetPlans ?? []"
             :key="ti"
-            class="coa-text-body"
+            class="coa-task"
           >
-            {{ taskBody(t) }}
-          </p>
+            <div class="coa-task__line">
+              <span class="coa-task__k">目标ID：</span>
+              <span class="coa-task__tids num">
+                {{ (t.targetUuids ?? []).join('、') || '--' }}
+              </span>
+            </div>
+            <div class="coa-task__line">
+              <span class="coa-task__k">任务类型：</span>
+              <span
+                class="coa-task__type"
+                :style="{ color: typeStyle(t.taskType).color }"
+              >
+                {{ typeLabelOf(t) }}
+              </span>
+            </div>
+            <div class="coa-task__line">
+              <span class="coa-task__k">装备类型：</span>
+              <span
+                v-if="(t.equipments ?? []).length > 0"
+                class="coa-task__equips"
+              >
+                <template v-for="(e, ei) in t.equipments" :key="ei">
+                  <i v-if="ei > 0">、</i>{{ e.equipmentType || '未知装备' }}<i
+                    v-if="e.quantity != null"
+                    class="num"
+                    >*{{ e.quantity }}</i
+                  >
+                </template>
+              </span>
+              <span v-else class="coa-task__none">无</span>
+            </div>
+          </div>
         </div>
       </details>
     </div>
@@ -239,18 +266,56 @@ function fmtTime(createTime?: string) {
   border-radius: 0 0 2px 2px;
 }
 
-/* 逐任务块（条目展开内容，pre-line 保留换行） */
-.coa-text-body {
-  margin: 0;
+/* 逐任务条目（展开区）：两行标签式（任务类型 / 装备类型）堆叠 */
+.coa-task {
   padding: 4px 8px;
   font-size: 10.5px;
-  line-height: 1.6;
-  white-space: pre-line;
   color: var(--txt-dim);
   border-bottom: 1px dashed rgba(0, 229, 255, 0.05);
 }
 
-.coa-tasks .coa-text-body:last-child {
+.coa-tasks .coa-task:last-child {
   border-bottom: none;
+}
+
+.coa-task__line {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 4px;
+  align-items: baseline;
+}
+
+/* 标签前缀（任务类型：/装备类型：灰字） */
+.coa-task__k {
+  flex-shrink: 0;
+  color: var(--txt-faint);
+}
+
+.coa-task__type {
+  font-weight: 700;
+}
+
+/* 目标 uuid（组任务顿号连排；青色 mono 呼应 W2 身份行） */
+.coa-task__tids {
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 600;
+  color: var(--cyan);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 装备列表（多装备顿号连排，长串省略） */
+.coa-task__equips {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.coa-task__equips i,
+.coa-task__none {
+  font-style: normal;
+  color: var(--txt-faint);
 }
 </style>

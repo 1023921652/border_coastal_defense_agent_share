@@ -284,9 +284,9 @@ async def build_target_schema(target_id: str) -> Optional[dict]:
 
 
 def research_targets_from_snap(snap: dict[str, list[dict]]) -> list[dict]:
-    """研判目标构造（graph.prepare / refresh_maritime / op_situation_synthesis
-    / maritime.service 共用单一真相源）：逐目标组 {uuid, schema, latest}，
-    跳过 <2 点与友方目标。
+    """研判目标构造（graph.prepare / refresh_maritime
+    / route_to_situation_agent / maritime.service 共用单一真相源）：逐目标组
+    {uuid, schema, latest}，跳过 <2 点与友方目标。
 
     友方（iff=friendly）入窗参与态势显示（目标队列/海图尾迹），但不参与
     研判链（意图/威胁/态势/方案）——过滤集中在此，研判入口不各自散滤防漏。

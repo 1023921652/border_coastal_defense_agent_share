@@ -406,10 +406,12 @@ export const PRESETS: Record<PresetKey, { label: string; colors: ThemeColors }> 
   },
 }
 
+// 新用户默认主题 = 经典蓝（blue_white 浅色）。无显式保存偏好的用户（后端
+// preferences NULL → theme=null）经 store.ts 回退到此常量，单一真相源。
 export const DEFAULT_THEME: ThemeConfig = {
   version: THEME_SCHEMA_VERSION,
-  preset: 'ocean_blue',
-  colors: cloneThemeColors(PRESETS.ocean_blue.colors),
+  preset: 'blue_white',
+  colors: cloneThemeColors(PRESETS.blue_white.colors),
 }
 
 // ============ 应用器 ============
@@ -626,10 +628,10 @@ function ensureCodeThemeLinks(): { light: HTMLLinkElement; dark: HTMLLinkElement
       document.head.appendChild(link)
       return link
     }
-    // 先启用深色（默认主题 ocean_blue 为深底；白蓝/白红浅色预设由首次 applyTheme 按亮度校正）
+    // 先启用浅色（默认主题 blue_white 经典蓝为浅底；深色预设由首次 applyTheme 按亮度校正）
     _codeLinks = {
-      light: make(githubLightUrl, true),
-      dark: make(githubDarkUrl, false),
+      light: make(githubLightUrl, false),
+      dark: make(githubDarkUrl, true),
     }
     return _codeLinks
   } catch {

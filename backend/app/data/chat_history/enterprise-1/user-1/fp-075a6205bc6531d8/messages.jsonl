@@ -1,0 +1,2 @@
+{"id": 1, "message_uuid": "3bd4f33f-622b-418c-a112-7bd2a8f3a2db", "role": "user", "content_text": "上海现在什么天气？", "created_at": "2026-12-28T10:42:50.085280"}
+{"id": 2, "message_uuid": "lc_run--01a2ba87-5b4f-7312-abb5-41756d04070e-0", "role": "assistant", "content_text": "该业务系统已下线，相关数据暂不可查。\n\n气象保障（天气查询）业务当前不可用，建议关注版本更新或核查气象数据接入链路。", "created_at": "2026-12-28T10:42:50.378716"}

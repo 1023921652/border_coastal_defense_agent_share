@@ -77,6 +77,7 @@ async def test_success_records_span(spans):
     assert kw["ok"] is True
     assert kw["request"] == {"tz": "beijing"}
     assert kw["response"] == {"output": "当前时间 12:00"}
+    assert kw["output_summary"] == "当前时间 12:00"
     assert kw["error"] is None
     assert isinstance(kw["duration_ms"], float) and kw["duration_ms"] >= 0
 
@@ -95,6 +96,7 @@ async def test_error_records_and_reraises(spans):
     assert kw["ok"] is False
     assert "工具炸了" in kw["error"]
     assert kw["response"] is None
+    assert kw["output_summary"] is None
 
 
 async def test_unknown_tool_name_fallback(spans):

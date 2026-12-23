@@ -10,13 +10,26 @@
   border-radius: inherit;
 }
 
+// 例外：Element Plus 输入组件。文本输入元素（input/textarea）按 CSS 规范
+// 在鼠标点击聚焦时同样匹配 :focus-visible（区别于 button/a 仅键盘触发），
+// 上方 focus ring 会与 EP 焦点视觉（.el-input__wrapper.is-focus 的 box-shadow /
+// .el-textarea__inner:focus 自带边框）叠加成双重边框。EP 组件的焦点视觉
+// 鼠标/键盘聚焦均有呈现，此处关闭内层原生元素的 ring；裸 input/textarea
+// 不带这两个类名，保留主规则的可达性焦点环。
+:where(.el-input__inner, .el-textarea__inner):focus-visible {
+  outline: none;
+}
+
 // 鼠标点击的即时焦点（:focus 但非 :focus-visible）不画环——浏览器原生行为，
 // 此处显式声明防止组件用 outline:none 全局去除后键盘焦点也丢失。
 // 注意：不写 `outline: none` 全局重置；个别组件需自定义焦点样式时在其内覆盖。
 
 // 滚动容器获焦（tabindex=0 的列表容器）时环贴边可能被 overflow 裁切，
-// 用 inset outline 缓解（offset 2px 向内）
-:where([tabindex="0"]):focus-visible {
+// 用 inset outline 缓解（offset 2px 向内）。
+// :not(input, textarea)：EP el-input 的原生 input/textarea 默认渲染 tabindex="0"
+// （prop 默认值 0），会被本规则误画 inset 2px 描边——与 wrapper 的 is-focus
+// box-shadow 叠成双重边框；表单元素焦点视觉由 EP wrapper/自身样式承载，排除。
+:where([tabindex="0"]:not(input, textarea)):focus-visible {
   outline-offset: 0;
   box-shadow: inset 0 0 0 2px var(--ba-focus-ring, var(--ba-header-logo, #3b82f6));
 }

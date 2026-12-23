@@ -32,8 +32,8 @@ interface SettingsState {
 
 const STORAGE_KEY = 'v3_settings'
 
-// 与 theme 模块 ocean_blue 预设的 accent.brand 一致（core 不允许 import modules，故此处字面量）
-const DEFAULT_PRIMARY_COLOR = '#3b82f6'
+// 与 theme 模块 blue_white 预设（新用户默认主题）的 accent.brand 一致（core 不允许 import modules，故此处字面量）
+const DEFAULT_PRIMARY_COLOR = '#1d4ed8'
 
 function loadFromStorage(): Partial<SettingsState> {
   try {

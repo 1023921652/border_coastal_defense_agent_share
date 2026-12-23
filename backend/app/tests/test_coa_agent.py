@@ -27,6 +27,7 @@ from app.agent.subagent.coa_agent import tools as tools_mod
 from app.agent.subagent.coa_agent.exceptions import CoaAgentError, PlanAgentError
 from app.agent.subagent.coa_agent.render import (
     fallback_task_plan_text,
+    plan_brief,
     summarize_plan,
 )
 from app.agent.subagent.coa_agent.prompts import PLAN_AGENT_SYSTEM_PROMPT
@@ -88,19 +89,14 @@ SITUATION_RESULT = {
     ],
 }
 
-SUMMARY = summarize_plan({"targetPlans": FILLED_TASKS})
+def _dispatch_return(plan: dict) -> str:
+    """镜像 service 尾部返回体：单行摘要 + plan_brief 逐任务明细。"""
+    s = summarize_plan(plan)
+    brief = plan_brief(plan)
+    return f"{s}\n\n方案任务明细：\n{brief}" if brief else s
 
-# af_assess_intent / af_evaluate_threat 返回体（智能体路径材料源）
-INTENT_RESULT = {
-    "primaryIntent": "confrontation", "primaryLabel": "对抗活动",
-    "confidence": 0.9, "ambiguous": False,
-    "betp": {"对抗活动": 0.9, "侦察窥探": 0.1},
-}
-THREAT_RESULT = {
-    "threatIndex": 0.82, "threatLevel": "high", "levelLabel": "重要",
-    "primaryAsset": "指挥中心",
-    "criteria": {"capability": 0.8, "intent": 0.9, "distance": 0.7, "time": 0.6},
-}
+
+SUMMARY = _dispatch_return({"targetPlans": FILLED_TASKS})
 
 # 方案生成智能体输出（AgentPlanOutput tasks 契约与算子输出同构；
 # taskTypeLabel 故意抖动——service 确定性纠偏的断言依据）
@@ -129,7 +125,9 @@ AGENT_TASKS_RECTIFIED = [
     dict(t, taskTypeLabel=svc.TASK_TYPE_LABELS[t["taskType"]])
     for t in AGENT_PLAN["tasks"]
 ]
-AGENT_SUMMARY = summarize_plan({"targetPlans": AGENT_PLAN["tasks"]})
+# 智能体路径断言用纠偏后 tasks：plan_brief 含 taskTypeLabel，
+# service 实际返回以 TASK_TYPE_LABELS 纠偏后的标签渲染
+AGENT_SUMMARY = _dispatch_return({"targetPlans": AGENT_TASKS_RECTIFIED})
 
 
 # ============ render：summarize_plan（format_plan 归 test_report_agent） ============
@@ -151,6 +149,26 @@ class TestSummarizePlan:
         assert summarize_plan(None) == "处置方案已生成（无任务条目）"
         s = summarize_plan({"headline": "x", "targetPlans": []})
         assert "目标 0" in s and "拦截 0" in s and "监视 0" in s
+
+
+class TestPlanBrief:
+    def test_brief_lines(self):
+        """逐任务行：目标｜任务类型｜装备 类型×数量；无装备如实标「无配置」。"""
+        b = plan_brief({"targetPlans": PLAN["tasks"]})
+        lines = b.splitlines()
+        assert lines == [
+            "- 目标 T-17｜拦截｜装备：舰载侦察无人机×1、无人拦截艇×2",
+            "- 目标 T-21｜监视｜装备：无配置",
+        ]
+
+    def test_brief_empty(self):
+        assert plan_brief(None) == ""
+        assert plan_brief({"headline": "x", "targetPlans": []}) == ""
+
+    def test_brief_skips_non_dict(self):
+        b = plan_brief({"targetPlans": ["bad", TASK_INTERCEPT]})
+        assert b.splitlines() == [
+            "- 目标 T-17｜拦截｜装备：舰载侦察无人机×1、无人拦截艇×2"]
 
 
 # ============ 纯函数：分组展平 + headline 模板 + 值班员追加段 ============
@@ -244,7 +262,7 @@ class TestFallbackPlanText:
 def _install_service_mocks(
     monkeypatch, *, card="unset", schemas=None, plan="unset",
     plan_exc=None, situation_exc=None, fail_publish=False, update_false=False,
-    intent_exc=False, threat_exc=False, agent_out="unset", agent_exc=None,
+    situation_result="unset", agent_out="unset", agent_exc=None,
     plan_texts="unset", plan_texts_exc=None,
 ):
     """mock service 命名空间（svc 内 from-import 直绑，须打 svc 属性）+ c2 推送。
@@ -253,9 +271,10 @@ def _install_service_mocks(
     schemas：{uuid: schema|None}（默认返回占位 schema——窗口重建成功）。
     plan："unset"→PLAN；"echo"→按组 uuids 回显监视任务（逐组调用断言）；
           Exception→算子抛错；dict→变体（如空 tasks / 旧契约 targetPlans）。
-    situation_exc：af_assess_situation 抛错（回灌降级路径）。
+    situation_exc：af_assess_situation 抛错（双路径回灌降级）。
+    situation_result：af_assess_situation 返回变体（默认 SITUATION_RESULT；
+    单目标缺 intent/threat 键的降级变体供滤 None 契约断言）。
     fail_publish：推送返 False；update_false：update_coa 返 False。
-    intent_exc/threat_exc：智能体路径逐目标意图/威胁算子抛错（材料降级 None）。
     agent_out："unset"→AGENT_PLAN；dict→变体；agent_exc：ainvoke_plan_agent 抛错。
     plan_texts："unset"→按材料 key 全命中（LLM 成功路径）；dict→只回所含
     key（部分缺失走模板回退）；plan_texts_exc：ainvoke_plan_texts 抛错
@@ -263,8 +282,8 @@ def _install_service_mocks(
     """
     published: list[dict] = []
     updates: list[tuple[str, dict]] = []
-    calls = {"plan": [], "situation": 0, "intent": [], "threat": [],
-             "agent": [], "plan_text": []}
+    calls = {"plan": [], "situation": [], "agent": [], "plan_text": []}
+    the_situation = SITUATION_RESULT if situation_result == "unset" else situation_result
     the_card = {"situationId": SID} if card == "unset" else card
     the_agent = AGENT_PLAN if agent_out == "unset" else agent_out
 
@@ -289,10 +308,10 @@ def _install_service_mocks(
     async def fake_situation(schemas_, scenario, intent_results=None,
                              threat_results=None):
         nonlocal calls
-        calls["situation"] += 1
+        calls["situation"].append([t["uuid"] for t in schemas_])
         if situation_exc:
             raise situation_exc
-        return SITUATION_RESULT
+        return the_situation
 
     async def fake_plan(targets, scenario, knowledge, intent_results=None,
                         threat_results=None):
@@ -305,22 +324,6 @@ def _install_service_mocks(
         if plan == "echo":
             return {"tasks": [dict(TASK_MONITOR, targetUuids=uuids)]}
         return PLAN if plan == "unset" else plan
-
-    async def fake_intent(schema, scenario):
-        calls["intent"].append(schema["uuid"])
-        if intent_exc:
-            raise RuntimeError("intent op down")
-        # 真实算子响应整包形状 {uuid, intent, featuresSummary}——威胁回灌
-        # 子对象提取（_threat_one 取 intent 键）走真实代码路径防口径漂移
-        return {"uuid": schema["uuid"], "intent": INTENT_RESULT,
-                "featuresSummary": {}}
-
-    async def fake_threat(schema, scenario, intent_result=None):
-        calls["threat"].append(schema["uuid"])
-        calls.setdefault("threat_ir", {})[schema["uuid"]] = intent_result
-        if threat_exc:
-            raise RuntimeError("threat op down")
-        return THREAT_RESULT
 
     async def fake_agent(material):
         from app.agent.subagent.coa_agent.schemas import AgentPlanOutput
@@ -361,8 +364,6 @@ def _install_service_mocks(
     monkeypatch.setattr(svc, "aget_knowledge", fake_knowledge)
     monkeypatch.setattr(svc, "af_assess_situation", fake_situation)
     monkeypatch.setattr(svc, "af_plan_generation", fake_plan)
-    monkeypatch.setattr(svc, "af_assess_intent", fake_intent)
-    monkeypatch.setattr(svc, "af_evaluate_threat", fake_threat)
     monkeypatch.setattr(svc, "ainvoke_plan_agent", fake_agent)
     monkeypatch.setattr(svc, "ainvoke_plan_texts", fake_plan_texts)
     monkeypatch.setattr(svc, "update_coa", fake_update)
@@ -475,7 +476,8 @@ class TestGenerateAndDispatch:
         r = await svc.generate_and_dispatch(["T-17", ["T-21", "T-22"]])
         assert [t["targetUuids"] for t in published[0]["targetPlans"]] == [
             ["T-21", "T-22"]]
-        assert r == summarize_plan({"targetPlans": published[0]["targetPlans"]})
+        assert r == _dispatch_return(
+            {"targetPlans": published[0]["targetPlans"]})
         assert len(updates) == 1
 
     async def test_empty_tasks_publishes_error_frame(self, monkeypatch):
@@ -586,7 +588,8 @@ class TestGenerateAndDispatch:
         assert [t["targetUuids"] for t in published[0]["targetPlans"]] == [
             ["T-17"], ["T-21", "T-22"]]
         assert updates[0][1]["targetPlans"] == published[0]["targetPlans"]
-        assert r == summarize_plan({"targetPlans": published[0]["targetPlans"]})
+        assert r == _dispatch_return(
+            {"targetPlans": published[0]["targetPlans"]})
 
     async def test_suggestions_not_appended_in_fallback_plan_text(self, monkeypatch):
         """智能体失败回退算子链时指令不注入 planText：`_append_operator_section`
@@ -689,18 +692,24 @@ class TestGenerateAgentRoute:
         assert len(updates) == 1
 
     async def test_suggestion_routes_to_agent(self, monkeypatch):
-        """指令非空 → 智能体链：算子 plan 仅作预案参考（第八段材料）调用一次，
-        材料/研判全并行取。"""
+        """指令非空 → 智能体链：综合算子恰一次（2N 次逐目标 HTTP → 1 次回灌）、
+        覆盖全部目标；plan 算子仅作预案参考（第八段材料）调用一次。"""
         published, _, calls = _install_service_mocks(monkeypatch)
         r = await svc.generate_and_dispatch(["T-17", "T-21"], "派艇前出查证")
         assert r == AGENT_SUMMARY
         assert len(calls["plan"]) == 1 and len(calls["agent"]) == 1
-        assert sorted(calls["intent"]) == ["T-17", "T-21"]
-        assert sorted(calls["threat"]) == ["T-17", "T-21"]
-        # 回灌契约：威胁算子收到的是 intent 子对象（IntentResult）而非
-        # af_assess_intent 整包——传整包会被 operator extra=forbid 拒 400
-        assert calls["threat_ir"] == {"T-17": INTENT_RESULT,
-                                      "T-21": INTENT_RESULT}
+        assert calls["situation"] == [["T-17", "T-21"]]
+        # 回灌契约：plan 算子收到 targetSummaries 拆出的 IntentResult/
+        # ThreatResult 子对象（非整包；null 值目标不进 payload）
+        summaries = {s["uuid"]: s for s in SITUATION_RESULT["targetSummaries"]}
+        assert calls["plan"][0]["intent_results"] == {
+            "T-17": summaries["T-17"]["intent"],
+            "T-21": summaries["T-21"]["intent"],
+        }
+        assert calls["plan"][0]["threat_results"] == {
+            "T-17": summaries["T-17"]["threat"],
+            "T-21": summaries["T-21"]["threat"],
+        }
         assert published[0]["headline"].endswith("（智能体）")
 
     async def test_agent_material_eight_sections(self, monkeypatch):
@@ -787,14 +796,43 @@ class TestGenerateAgentRoute:
     async def test_agent_research_failure_degrades_in_material(
         self, monkeypatch
     ):
-        """意图/威胁算子单目标失败 → 材料标注「研判不可得」，不阻断智能体。"""
+        """综合算子失败 → 材料逐目标标注「研判不可得」，不阻断智能体。"""
         published, _, calls = _install_service_mocks(
-            monkeypatch, intent_exc=True, threat_exc=True
+            monkeypatch, situation_exc=RuntimeError("situation op down")
         )
         r = await svc.generate_and_dispatch(["T-17"], "派艇")
         assert r == AGENT_SUMMARY and len(calls["agent"]) == 1
         assert calls["agent"][0].count("（研判不可得）") >= 2
         assert published[0]["headline"].endswith("（智能体）")
+
+    async def test_agent_operator_reference_gets_clean_backfill(
+        self, monkeypatch
+    ):
+        """滤 None 契约守护：单目标 summary 缺 threat（算子侧降级）→ 材料
+        该目标「（研判不可得）」行在，但 plan 算子回灌不含该键（operator
+        契约 IntentResult/ThreatResult 值非 Optional，null 值 422）。"""
+        degraded = {
+            "globalThreatLevel": "high", "globalLevelLabel": "重要",
+            "targetSummaries": [
+                # T-17 有意图无威胁（threat 键缺失 → None）
+                {"uuid": "T-17",
+                 "intent": SITUATION_RESULT["targetSummaries"][0]["intent"]},
+                {"uuid": "T-21",
+                 "intent": SITUATION_RESULT["targetSummaries"][1]["intent"],
+                 "threat": SITUATION_RESULT["targetSummaries"][1]["threat"]},
+            ],
+        }
+        _, _, calls = _install_service_mocks(
+            monkeypatch, situation_result=degraded
+        )
+        r = await svc.generate_and_dispatch(["T-17", "T-21"], "派艇")
+        assert r == AGENT_SUMMARY and len(calls["agent"]) == 1
+        mat = calls["agent"][0]
+        # 材料口径：T-17 意图行有值、威胁行「（研判不可得）」
+        assert "对抗活动" in mat and mat.count("（研判不可得）") == 1
+        # 回灌口径：intentResults 两目标、threatResults 仅 T-21（滤 None）
+        assert set(calls["plan"][0]["intent_results"]) == {"T-17", "T-21"}
+        assert set(calls["plan"][0]["threat_results"]) == {"T-21"}
 
     async def test_agent_publish_failure_still_returns_summary(
         self, monkeypatch

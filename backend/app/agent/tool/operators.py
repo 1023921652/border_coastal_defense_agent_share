@@ -1,4 +1,4 @@
-"""算子 @tool 层：把 operator 服务四算子封装成 agent 工具（HTTP 调用）。
+"""算子 @tool 层：把 operator 服务算子封装成 agent 工具（HTTP 调用）。
 
 消费方：
 - 主控 agent（值班员在大屏助手人工询问：T-17 什么意图 / 给出处置建议）
@@ -10,10 +10,11 @@ TenantContextMissingError 系统 bug，re-raise 不吞。
 航迹窗口数据从 TrackWindowRegistry 取（主控的态势记忆），LLM 不传航迹原始数据；
 想定与防御知识库真相源在 operator（GET 分发），tracks/scenario.py 拉取层带
 TTL 缓存与本地常量降级，operator 算子仍纯无状态（数据参数化下发）。
+综合态势研判不入本层——route_to_situation_agent（situation_agent/tools.py，
+算子+态势智能体）承载，旧 op_situation_synthesis 已删除。
 """
 from __future__ import annotations
 
-import asyncio
 import logging
 
 from langchain_core.tools import tool
@@ -25,13 +26,10 @@ from app.agent.tool._shared.exceptions import (
 from app.c2.client import aget_knowledge, aget_scenario
 from app.agent.tool._shared.operators import (
     af_assess_intent,
-    af_assess_situation,
     af_evaluate_threat,
     af_plan_generation,
     build_target_schema,
-    research_targets_from_snap,
 )
-from app.agent.tracks.window import track_registry
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
@@ -110,76 +108,6 @@ async def op_threat(target_id: str) -> str:
     except Exception as e:  # noqa: BLE001
         logger.exception("[op_threat] 未知异常")
         return f"⚠️ 威胁评估异常：{e!r}"
-
-
-@tool
-async def op_situation_synthesis() -> str:
-    """对时间窗内全部目标调用「态势生成算子」，输出全局威胁等级、主攻方向与处置优先级（自动完成各目标意图+威胁研判）。"""
-    try:
-        snap = await track_registry.snapshot()
-        # 研判目标构造（共享单一真相源）：友方入窗参与显示但不参与研判
-        targets = research_targets_from_snap(snap)
-        sem = asyncio.Semaphore(settings.maritime_operator_concurrency)
-
-        async def _assess(t: dict):
-            tid, schema = t["uuid"], t["schema"]
-            async with sem:
-                try:
-                    ir = await af_assess_intent(schema, await aget_scenario())
-                    tr = await af_evaluate_threat(
-                        schema, await aget_scenario(), ir.get("intent")
-                    )
-                    return tid, schema, ir, tr
-                except OperatorError as e:
-                    # 单目标算子降级不阻断全局综合
-                    logger.warning("[op_situation_synthesis] %s 研判降级：%s", tid, e)
-                    return tid, schema, None, None
-
-        pairs = await asyncio.gather(*(_assess(t) for t in targets))
-        schemas = [schema for _, schema, _, _ in pairs if schema is not None]
-        if not schemas:
-            return "⚠️ 当前时间窗内无有效目标航迹（各目标均不足 2 点或仅余友方），无法综合研判"
-
-        intents = {
-            tid: ir["intent"] for tid, _, ir, _ in pairs
-            if ir and ir.get("intent")
-        }
-        threats = {
-            tid: tr["threat"] for tid, _, _, tr in pairs
-            if tr and tr.get("threat")
-        }
-        r = await af_assess_situation(
-            schemas, await aget_scenario(), intents, threats
-        )
-        summaries = sorted(
-            r.get("targetSummaries") or [],
-            key=lambda s: -float((s.get("threat") or {}).get("threatIndex") or 0.0),
-        )
-        detail = "\n".join(
-            f"- {s.get('uuid')}（{s.get('iff')}）{s.get('typeLabel')}："
-            f"{(s.get('intent') or {}).get('primaryLabel')} / 威胁指数 "
-            f"{float((s.get('threat') or {}).get('threatIndex') or 0):.2f}"
-            f"（{(s.get('threat') or {}).get('levelLabel')}）"
-            for s in summaries
-        )
-        alerts = r.get("alerts") or []
-        alert_text = "\n".join(f"  - {a}" for a in alerts[:5])
-        head = (
-            f"**全域态势综合**（全局威胁「{r.get('globalLevelLabel')}」）\n"
-            f"- 主攻方向：{r.get('mainAttackText')}\n"
-            f"- 处置优先级：{' > '.join(r.get('priorityOrder') or []) or '无'}\n"
-        )
-        if alerts:
-            head += f"- 告警事件：\n{alert_text}\n"
-        return head + (f"\n目标研判明细：\n{detail}" if detail else "")
-    except TenantContextMissingError:
-        raise
-    except OperatorError as e:
-        logger.warning("[op_situation_synthesis] 失败：%s", e)
-        return f"⚠️ 态势综合失败：{e}"
-    except Exception as e:  # noqa: BLE001
-        logger.exception("[op_situation_synthesis] 未知异常")
-        return f"⚠️ 态势综合异常：{e!r}"
 
 
 @tool

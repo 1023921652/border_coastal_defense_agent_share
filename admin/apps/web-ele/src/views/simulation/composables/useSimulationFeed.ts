@@ -33,6 +33,15 @@ const TIMELINE_MAX = 30;
 const FAIL_THRESHOLD = 3;
 const POLL_INTERVAL_MS = 1000;
 const POLL_INTERVAL_DEGRADED_MS = 2000;
+/** 简报生成超时兜底：task-complete 恒返 {ok} 后简报帧经轮询回流，若
+ * backend 生成失败且 error 帧推送亦失败（帧永不回流），按钮将永久停在
+ * 生成中——超时复位生成态让「任务终结」可重试（接口幂等：生成中重复
+ * 请求 backend 静默跳过，重试安全） */
+const REPORT_GEN_TIMEOUT_MS = 180_000;
+
+/** ok 非 true 防御分支的哨兵文案（视图层凭此识别本地 throw 并兜底
+ *  toast——axios 错误已由全局拦截器弹错，本地 throw 无提示） */
+export const TASK_COMPLETE_REJECTED_MSG = '任务终结请求未被受理';
 /** 本地任务号计数器 key（1~9999 循环；taskId 由指控侧生成——admin 模拟指控） */
 const TASK_ID_SEQ_KEY = 'sim-task-id-seq';
 
@@ -108,6 +117,17 @@ export function useSimulationFeed() {
   const generatingReportTasks = reactive<Record<string, boolean>>({});
   /** 刚回流待弹框的简报 taskId（消费后置回 null） */
   const reportArrivedTaskId = ref<null | string>(null);
+  /** 简报生成超时兜底定时器（taskId → timer；帧回流/异常/组件卸载三路清理，
+   *  见 REPORT_GEN_TIMEOUT_MS 注释） */
+  const reportGenTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  function clearReportGenTimer(tid: string) {
+    const t = reportGenTimers.get(tid);
+    if (t) {
+      clearTimeout(t);
+      reportGenTimers.delete(tid);
+    }
+  }
 
   let cursor = -1;
   let timer: ReturnType<typeof setInterval> | null = null;
@@ -202,6 +222,7 @@ export function useSimulationFeed() {
     if (!tid) return;
     reportByTaskId[tid] = frame;
     generatingReportTasks[tid] = false;
+    clearReportGenTimer(tid);
     // 新生成帧自动弹简报模态框；silent=首拍重放帧不弹（与 handleCoa 同口径）
     if (!silent) {
       reportArrivedTaskId.value = tid;
@@ -309,6 +330,9 @@ export function useSimulationFeed() {
       timer = null;
     }
     abortController?.abort();
+    // 卸载清场：残留超时定时器不再触碰已卸载的响应式状态
+    for (const t of reportGenTimers.values()) clearTimeout(t);
+    reportGenTimers.clear();
   }
 
   /** 流水「显示态势」回看：把历史卡放回单卡槽 */
@@ -391,15 +415,31 @@ export function useSimulationFeed() {
     return taskId;
   }
 
-  /** 任务终结（GET task-complete?taskId=；简报帧回流时清除生成态并自动弹框） */
+  /** 任务终结（GET task-complete?taskId=；正常恒返 {ok:true}（信封已由
+   *  拦截器解包）——非 ok 防御性按失败处理；简报帧回流清生成态并自动弹框；
+   *  帧永不回流（生成与 error 帧推送双失败）由 180s 超时兜底复位可重试） */
   async function completeTask() {
     const tid = lastTaskId.value;
     if (!tid) return;
     generatingReportTasks[tid] = true;
+    reportGenTimers.set(
+      tid,
+      setTimeout(() => {
+        reportGenTimers.delete(tid);
+        if (generatingReportTasks[tid]) {
+          generatingReportTasks[tid] = false;
+        }
+      }, REPORT_GEN_TIMEOUT_MS),
+    );
     try {
-      await completeTaskApi(tid);
+      const r = await completeTaskApi(tid);
+      if (!r?.ok) {
+        // 端点契约恒 ok（失败路径直接抛走拦截器弹错）；此分支仅防契约漂移
+        throw new Error(TASK_COMPLETE_REJECTED_MSG);
+      }
       void poll();
     } catch (e) {
+      clearReportGenTimer(tid);
       generatingReportTasks[tid] = false;
       throw e;
     }

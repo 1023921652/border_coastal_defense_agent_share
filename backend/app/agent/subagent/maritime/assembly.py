@@ -37,6 +37,19 @@ _GLOBAL_BY_THREAT = {
 }
 _LEVEL_ORDER = {"low": 0, "moderate": 1, "high": 2, "severe": 3}
 
+# 意图 8 类英文枚举 → 中文标签（betp 键域映射；与 operator/app/schemas.py
+# 同名常量人工同步——backend 不 import operator 代码，契约镜像维护）
+INTENT_LABELS = {
+    "normal_transit": "正常通行",
+    "patrol": "巡察巡逻",
+    "recon": "观察侦察",
+    "approach": "接近进入",
+    "shadowing": "跟踪监视",
+    "evading": "规避逃逸",
+    "suspicious": "可疑活动",
+    "confrontation": "对抗活动",
+}
+
 
 def build_matrix(
     targets: list[dict],
@@ -152,7 +165,10 @@ def build_card_targets(
     """研判矩阵 + 态势算子逐目标摘要 + 最新位置 → 卡片 targets 数组
     （3.1.5 situation 载荷形状：{iff,uuid,type,domain,status,position,
     typeLabel,intentLabel,threatIndex,threatLevel,intentConfidence,
-    threatLevelLabel}；position 含 rcs）。
+    threatLevelLabel}；position 含 rcs。可选解释面两键：intentBetp——
+    意图 BetP 分布降序数组 [{intent,label,p}]（backend 映射中文，透视页
+    W2 消费）；threatCriteria——AHP 四准则中文键 0-1 得分 dict（W3 雷达图
+    消费）；降级目标/无算子数据时两键 None）。
 
     summaries 来自 assess-situation 的 targetSummaries（type/typeLabel/iff
     权威来源，内嵌完整 intent/threat 对象）；降级无 summaries 时回退
@@ -168,6 +184,8 @@ def build_card_targets(
         s = by_tid.get(tid) or {}
         intent = s.get("intent") or {}
         threat = s.get("threat") or {}
+        betp = intent.get("betp") if isinstance(intent.get("betp"), dict) else None
+        crit = threat.get("criteria") if isinstance(threat.get("criteria"), dict) else None
         items.append({
             "uuid": tid,
             "iff": s.get("iff") or m.get("iff"),
@@ -180,6 +198,13 @@ def build_card_targets(
             "threatLevel": m.get("threatLevel", "low"),
             "intentConfidence": m.get("confidence", 0.0),
             "threatLevelLabel": m.get("threatLevelLabel", "低"),
+            # 解释面可选键（透视页 W2/W3 消费；降级/无算子数据 None）
+            "intentBetp": (
+                [{"intent": k, "label": INTENT_LABELS.get(k, k), "p": round(float(v), 4)}
+                 for k, v in sorted(betp.items(), key=lambda kv: kv[1], reverse=True)]
+                if betp else None),
+            "threatCriteria": (
+                {k: round(float(v), 4) for k, v in crit.items()} if crit else None),
             "position": {
                 "latitude": latest.get("latitude"),
                 "longitude": latest.get("longitude"),

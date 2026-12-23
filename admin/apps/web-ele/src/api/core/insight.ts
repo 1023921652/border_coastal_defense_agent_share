@@ -16,89 +16,6 @@ import { requestClient } from '#/api/request';
  * token（401 自动走刷新链）。
  */
 export namespace InsightApi {
-  /** 贝叶斯意图结果（operator assess_intent 输出；targetSummaries[].intent 同构） */
-  export interface IntentResult {
-    /** 待定判据命中（置信<0.30 / 裕度<0.07 / m(Θ)>0.40 任一） */
-    ambiguous?: boolean;
-    /** 8 类意图概率分布（键和=1；ambiguous 时仍正常输出可照画信念条） */
-    betp?: Record<string, number>;
-    /** 置信度 [0,1] */
-    confidence?: number;
-    /** E2~E6 逐次 Dempster 融合冲突因子 K（长度 5） */
-    conflicts?: number[];
-    /** 六证据 BPA 明细（键固定 6 个中文，见 EVIDENCE_KEYS） */
-    evidence?: Record<string, Array<{ mass: number; propositions: string[] }>>;
-    /** 主次概率裕度 */
-    margin?: number;
-    /** 主意图枚举（8 类） */
-    primaryIntent?: string;
-    /** 中文标签；ambiguous=true 时恒为「意图待定」 */
-    primaryLabel?: string;
-    /** m(Θ) 全集不确定度 */
-    uncertainty?: number;
-    [key: string]: any;
-  }
-
-  /** 威胁评估结果（operator evaluate_threat 输出） */
-  export interface ThreatResult {
-    /** 因子得分明细（中文键即 label：目标能力/意图威胁/时空紧迫/要地价值，各 [0,1]） */
-    criteria?: Record<string, number>;
-    levelLabel?: string;
-    /** 首要受威胁要地名 */
-    primaryAsset?: string;
-    /** 综合威胁指数 [0,1] */
-    threatIndex?: number;
-    /** 四级：low/moderate/high/severe（阈值 0.32/0.55/0.75） */
-    threatLevel?: string;
-    [key: string]: any;
-  }
-
-  /** 特征摘要（W3 关键字段行 + 海图补充信息；单位 m / m/s / 度） */
-  export interface FeaturesSummary {
-    /** 高度 m */
-    altitude?: number;
-    /** 相对想定原点方位角（度） */
-    bearingFromCenter?: number;
-    /** 距基线均值 m（null=不可得） */
-    borderDistMean?: null | number;
-    /** 是否沿基线平行航行 */
-    borderParallel?: boolean;
-    domain?: string;
-    /** 航向（度，由算子从航迹推算） */
-    headingDeg?: number;
-    maneuver?: Record<string, any>;
-    /** 中文机动标签 */
-    maneuverLabel?: string;
-    /** 位置 [longitude, latitude]（度） */
-    position?: [number, number];
-    /** 主责要地（含 CPA/TCPA 与是否接近中；距离 m、TCPA s ≤0 表示远离） */
-    primaryAsset?: {
-      closing?: boolean;
-      cpa?: number;
-      name?: string;
-      range?: number;
-      tcpa?: number;
-    };
-    /** 航速 m/s */
-    speed?: number;
-    /** 所在管控区名（不在任何区=「远域（预警区外）」） */
-    zone?: string;
-    [key: string]: any;
-  }
-
-  /** W2/W3 研判结果明细（正路时随卡片；算子降级时 synthesis 无此键） */
-  export interface TargetSummary {
-    alerts?: string[];
-    featuresSummary?: FeaturesSummary;
-    iff?: string;
-    intent?: IntentResult;
-    threat?: ThreatResult;
-    type?: string;
-    typeLabel?: string;
-    uuid: string;
-    [key: string]: any;
-  }
-
   /** 算子调用审计摘要（W7 流水行） */
   export interface OperatorLogItem {
     duration_ms?: number;
@@ -140,63 +57,21 @@ export namespace InsightApi {
     uuid: string;
   }
 
-  /** 意图研判算子 span 输出（按目标索引；契约同 targetSummaries[].intent 源头） */
-  export interface IntentSpanOut {
-    featuresSummary?: FeaturesSummary;
-    intent?: IntentResult;
-    uuid?: string;
-  }
-
-  /** 威胁评估算子 span 输出（按目标索引；无 featuresSummary——特征提取属意图算子） */
-  export interface ThreatSpanOut {
-    threat?: ThreatResult;
-    uuid?: string;
-  }
-
-  /** 研判轮 span 摘要（W1 任务流水/矩阵/统计条数据源） */
-  export interface RoundSpan {
-    agent?: string;
-    duration_ms?: null | number;
-    interface?: string;
-    name?: string;
-    ok?: boolean;
-    output_summary?: null | string;
-    stage_no?: number;
-    target_id?: null | string;
-    ts?: string;
-  }
-
-  /** 最新一轮研判全景（GET /overview pipeline 节；null=尚无研判轮） */
-  export interface PipelineRound {
-    /** 海防智能体 AI 文案（headline+synthesis_text；失败轮为 null） */
-    agent_card?: null | { headline?: string; synthesis_text?: string };
-    intents?: Record<string, IntentSpanOut>;
-    /** 本轮全部 span 摘要（id 升序） */
-    spans?: RoundSpan[];
-    /** 轮完成时刻（max ts，北京 ISO） */
-    round_ts?: null | string;
-    threats?: Record<string, ThreatSpanOut>;
-    trace_id?: string;
-  }
-
-  /** 按需任务行（coa_agent/report_agent 散 span 摘要） */
-  export interface DemandTask {
-    duration_ms?: null | number;
-    interface?: string;
-    ok?: boolean;
-    output_summary?: null | string;
-    ts?: string;
-  }
-
-  /** W1 主控调度摘要节（GET /overview supervisor 节） */
-  export interface SupervisorDigest {
-    demand_tasks?: DemandTask[];
-  }
-
-  /** 目标研判历史行（situation_cards 历轮卡 targets 抽取；最新在前；意图+威胁双语义） */
+  /** 目标研判历史行（situation_cards 历轮卡 targets 抽取；最新在前；意图+威胁双语义。
+   *  兼任「逐目标最新研判结果」载体——卡 targets[] 扁平键与本行同构，卡源
+   *  派生（useInsightFeed.lastVerdictByTid）与此处历史首条共构单一真相源） */
   export interface TargetHistoryItem {
     intentConfidence?: null | number;
     intentLabel?: null | string;
+    /** 意图 BetP 分布（backend 映射中文 label，概率降序；旧卡/降级轮 null） */
+    intentBetp?: null | Array<{
+      /** 意图英文枚举 */
+      intent: string;
+      /** 中文标签 */
+      label: string;
+      /** 概率 0-1 */
+      p: number;
+    }>;
     /** 研判轮时刻（卡片 createTime，北京 ISO） */
     ts?: null | string;
     /** 威胁指数 0-1（算子失败轮卡片取降级默认 0） */
@@ -205,6 +80,8 @@ export namespace InsightApi {
     threatLevel?: null | string;
     /** 威胁定级中文（低/一般/重要/严重） */
     threatLevelLabel?: null | string;
+    /** AHP 威胁四准则得分（中文键 0-1，W3 雷达图；旧卡/降级轮 null） */
+    threatCriteria?: null | Record<string, number>;
   }
 
   /** W5 行动方案并行推演节（coa_by_sid 尾部 8 帧，插入序=时间序） */
@@ -222,12 +99,8 @@ export namespace InsightApi {
     /** W2 历史意图 / W3 历史威胁（键=目标 uuid；每目标最近 ~20 轮；缺席即空态） */
     target_history?: Record<string, TargetHistoryItem[]>;
     operator_log?: OperatorLog;
-    /** 最新一轮研判全景（W2/W3/矩阵/W1 数据源；null=等待研判数据） */
-    pipeline?: null | PipelineRound;
     /** 剧本心跳 */
     running?: boolean;
-    /** W1 主控调度摘要（按需任务） */
-    supervisor?: SupervisorDigest;
     /** 聚合时刻（北京 ISO） */
     ts?: string;
     /** 航迹窗口每目标最近 60 点升序（含友方；海图尾迹数据源，替换式消费；
@@ -390,6 +263,20 @@ export namespace InsightApi {
     payload?: null | Record<string, any>;
     trace_id?: null | string;
   }
+
+  /** 跨链路 span 检索行（GET /spans/search：interface+ts 直查 DB，不受
+   *  /traces 列表窗口限制——W2/W3 历史条目定位专用；backend 已按目标
+   *  命中优先 + |Δts| 升序排序，首条即最优） */
+  export interface SpanSearchItem {
+    duration_ms?: null | number;
+    id: number;
+    interface?: string;
+    name?: null | string;
+    ok?: boolean;
+    target_id?: null | string;
+    trace_id?: null | string;
+    ts?: null | string;
+  }
 }
 
 /**
@@ -418,5 +305,28 @@ export async function fetchSpanDetail(spanId: number, signal?: AbortSignal) {
   return requestClient.get<InsightApi.SpanDetail>(
     `/v1/agent/insight/spans/${spanId}`,
     { signal },
+  );
+}
+
+/**
+ * L1 跨链路 span 检索（W2/W3 历史条目「查看」定位）：目标研判轮 trace
+ * 可能已被 consult/coa 轮挤出 traces 列表窗口（前端启发式全落空），按
+ * interface+ts 直查 backend DB 命中 span 所在链路；检索失败由调用方降级
+ * 走列表内启发式。
+ */
+export async function fetchSpanSearch(
+  params: { interfaces: string[]; targetId?: string; ts?: string },
+  signal?: AbortSignal,
+) {
+  return requestClient.get<{ items: InsightApi.SpanSearchItem[] }>(
+    '/v1/agent/insight/spans/search',
+    {
+      params: {
+        interfaces: params.interfaces.join(','),
+        target_id: params.targetId,
+        ts: params.ts,
+      },
+      signal,
+    },
   );
 }

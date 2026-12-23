@@ -528,11 +528,12 @@ async def _writeback_to_supervisor(user_text: str, ai_text: str) -> None:
                        exc_info=True)
 
 
-async def ainvoke_situation_agent(
+async def _ainvoke_situation_agent_impl(
     matrix: dict,
     synthesis: dict,
     *,
     defer_epilogue: bool = False,
+    epilogue: bool = True,
 ) -> dict | None:
     """当轮分析：矩阵 + 综合算子结果 → {headline, synthesis_text, analysis_md}。
 
@@ -547,6 +548,8 @@ async def ainvoke_situation_agent(
     收尾三步（双回写 + 记忆滑窗）：默认串行 await（graph 旧路径不回归）；
     defer_epilogue=True（直连链路）改 create_task(_epilogue) 后台执行，
     移出研判关键路径（任务集 _EPILOGUE_TASKS 防 GC）。
+    epilogue=False（route_to_situation_agent 工具版）：工具结果已在
+    supervisor-consult 会话中，跳过整段收尾避免同会话重复注入。
     任何异常（构建/LLM/超时/结构化失败）→ None
     （不抛），调用方 headline 走模板降级、aiAssess 置 None，card 必推。
     """
@@ -637,6 +640,8 @@ async def ainvoke_situation_agent(
     # 裸 JSON 模仿污染）；旁路失败均仅 WARN + 自身记忆滑窗。
     # 默认串行（双回写超时上界 10+10s < analyze_node 45s 预算）；
     # defer_epilogue=True 后台化（直连链路关键路径压低）
+    if not epilogue:  # 工具版：结果已在 supervisor-consult 会话，跳过收尾避免重复注入
+        return parsed
     if defer_epilogue:
         task = asyncio.create_task(
             _epilogue(agent, user, raw_ai_text, parsed["analysis_md"])
@@ -648,3 +653,24 @@ async def ainvoke_situation_agent(
         await _writeback_to_supervisor(user, parsed["analysis_md"])
         await prune_thread_memory(agent, SITUATION_AGENT_THREAD_ID)
     return parsed
+
+
+# situation-auto thread 单写者锁：工具触发（route_to_situation_agent）与后台
+# 研判轮并发 ainvoke 会交织 checkpoint 读写（fork 对话历史）——统一串行化
+# 消除；锁内含 LLM wait_for，后台轮阻塞上界 = maritime_agent_timeout_sec。
+_AGENT_INVOKE_LOCK = asyncio.Lock()
+
+
+async def ainvoke_situation_agent(
+    matrix: dict,
+    synthesis: dict,
+    *,
+    defer_epilogue: bool = False,
+    epilogue: bool = True,
+) -> dict | None:
+    """单写者锁包装（见 _AGENT_INVOKE_LOCK 注释）；参数与降级语义见
+    _ainvoke_situation_agent_impl docstring。"""
+    async with _AGENT_INVOKE_LOCK:
+        return await _ainvoke_situation_agent_impl(
+            matrix, synthesis, defer_epilogue=defer_epilogue, epilogue=epilogue
+        )

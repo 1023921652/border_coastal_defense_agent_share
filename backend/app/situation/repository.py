@@ -227,6 +227,10 @@ async def arecent_target_history(limit: int = 20) -> dict[str, list[dict]]:
                     "threatIndex": t.get("threatIndex"),
                     "threatLevel": t.get("threatLevel"),
                     "threatLevelLabel": t.get("threatLevelLabel"),
+                    # 解释面可选键（透视页 W2 BetP 分布 / W3 准则雷达图；
+                    # 旧卡无此键 → None，前端 optional 防御）
+                    "intentBetp": t.get("intentBetp"),
+                    "threatCriteria": t.get("threatCriteria"),
                 }
             )
     return history

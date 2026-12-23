@@ -1,4 +1,4 @@
-import { computed, onUnmounted, ref, watch, type Ref } from 'vue';
+import { computed, onUnmounted, ref, watch } from 'vue';
 
 import {
   fetchC2Scenario,
@@ -12,21 +12,16 @@ import { TARGET_COLORS } from '../constants/insight';
 /**
  * 智能体透视大屏数据入口：单接口单请求轮询 + 焦点/锁定派生。
  *
- * 数据渠道严格划分（与渲染区块一一对应）：
- * - 目标队列/W1 行身份基座 ← window_targets（track_registry 实时，
- *   与研判链 graph 同源；friendly 已滤）；
- * - 意图/威胁叠加列（海图意图标签）← pipeline.intents/threats（最新研判
- *   轮算子 span 输出，当轮口径）；
- * - W2/W3 ← 按 resolvedTids.w2/w3 从 lastIntentByTid/lastThreatByTid
- *   （末次已知算子输出跨轮持久，轮切空窗保持上次结果；ts 与结果同源
- *   绑定）取 + targetById/target_history（历轮态势卡抽取的意图+威胁双键
- *   历史，两窗口共用）；
- * - 队列研判进度条/W1 矩阵前Ⅲ列 ← stageStatesByTid（研判轮 span 三段
- *   状态单一真相源，SupervisorPanel/TargetQueue 双消费同源同步）；
- * - 综合态势/告警 ticker ← card（态势综合算子）；
+ * 数据渠道严格划分（与渲染区块一一对应，研判结果全部卡源——态势卡是
+ * 现行直连研判链的真相源，spans 聚合路径已随主控激活移除退役）：
+ * - 目标队列/W2/W3/海图意图标签/排序 ← lastVerdictByTid（逐目标最新
+ *   研判结果：最新卡 targets[] 覆盖 + target_history 首条铺底，两源同出
+ *   situation_cards；卡源天然跨轮持久，无 span 轮切空窗问题）；
+ * - 综合态势/告警 ticker/W1 态势 AI 研判 ← card（算子 synthesis +
+ *   海防智能体 aiAssess 四段文案）；
  * - W5 行动方案并行推演 ← coa（coa_by_sid 最近 8 帧，算子/智能体/
  *   指挥员三来源对比）；
- * - 海图 tracks ← 仿真推送原文（与研判窗口正交）。
+ * - W7 ← operator_log（接口调用流水）；海图 tracks ← 仿真推送原文。
  *
  * 焦点/锁定（1+N 混排）：全局焦点 focusTid 单值（点选优先、消失自动回退
  * 末次已知威胁指数降序第一——跨轮持久排序键，轮切不归零不跳位）；
@@ -47,38 +42,26 @@ const FAIL_THRESHOLD = 3;
 
 /**
  * 可锁定窗口（「1+N」混排的 N）：锁按钮钉住该窗口的展示目标，全局焦点
- * 再切不影响；W1 研判矩阵/壳窗口（W4/W6）无单目标锁定语义不参与。
+ * 再切不影响；W1（态势 AI 研判，全队列级）/壳窗口（W4/W6）无单目标
+ * 锁定语义不参与。
  */
 export const LOCKABLE_WINDOWS = ['map', 'w2', 'w3', 'w5', 'w7'] as const;
 export type LockableWindow = (typeof LOCKABLE_WINDOWS)[number];
 
-/** 单段状态：done 完成 | hold 失败 | run 进行中 | idle 未开工（未触发） */
-export type StageState = 'done' | 'hold' | 'idle' | 'run';
-
-/** 研判三段状态（Ⅰ 主控智能体 → Ⅱ 海防研判graph → Ⅲ 态势分析智能体） */
-export interface StageTrio {
-  s1: StageState;
-  s2: StageState;
-  s3: StageState;
-}
-
-/** 末次已知算子输出缓存条目（输出 + 所属轮 round_ts 快照——头部轮次
- *  时刻与所显示结果同源绑定，轮切空窗不脱节） */
-export interface LastOutEntry<T> {
-  out: T;
-  roundTs: null | string;
-}
-
 /**
- * 链路追踪定位请求（W1/W2/W3/W7「查看」按钮 → TraceOverlay 消费）：
+ * 链路追踪定位请求（W2/W3/W7「查看」按钮 → TraceOverlay 消费）：
  * spanId=W7 算子流水主键（详情直查含 trace_id）；traceId+iface(+targetId)
- * =W1 轮流水叶行（轮锚 + trace 内 interface+target 唯一）；iface+ts
- * =按需任务/历史条目（跨 trace root_interface 或 started_at 邻近匹配）。
+ * =轮流水叶行（轮锚 + trace 内 interface+target 唯一）；ifaces+ts
+ * =历史条目（候选接口优先级列表——链路演进接口名漂移的跨代匹配，如
+ * W2 意图旧链 assess_intent / 现行直连链综合算子 assess_situation；
+ * 跨 trace root_interface 或 started_at 邻近匹配；与 iface 单值二选一，
+ * ifaces 优先）。
  */
 export interface TraceLocate {
   spanId?: number;
   traceId?: string;
   iface?: string;
+  ifaces?: string[];
   targetId?: string;
   ts?: string;
 }
@@ -88,13 +71,6 @@ function isAbortError(e: unknown): boolean {
     e instanceof Error &&
     (e.name === 'AbortError' || e.name === 'CanceledError')
   );
-}
-
-/** 持久表裁剪：出窗目标剔除防无界累积（重入窗下轮落库即恢复） */
-function pruneMap<T>(r: Ref<Map<string, T>>, ids: Set<string>) {
-  if (r.value.size <= ids.size) return;
-  const pruned = new Map([...r.value].filter(([k]) => ids.has(k)));
-  if (pruned.size !== r.value.size) r.value = pruned;
 }
 
 export function useInsightFeed() {
@@ -109,8 +85,6 @@ export function useInsightFeed() {
   const tick = ref(0);
   const operatorLog = ref<InsightApi.OperatorLogItem[]>([]);
   const windowTargets = ref<InsightApi.WindowTarget[]>([]);
-  const pipeline = ref<InsightApi.PipelineRound | null>(null);
-  const supervisor = ref<InsightApi.SupervisorDigest>({});
   const targetHistory = ref<Record<string, InsightApi.TargetHistoryItem[]>>({});
 
   // --- 焦点目标 ---
@@ -163,8 +137,6 @@ export function useInsightFeed() {
       tick.value = resp.tick ?? 0;
       operatorLog.value = resp.operator_log?.items ?? [];
       windowTargets.value = resp.window_targets ?? [];
-      pipeline.value = resp.pipeline ?? null;
-      supervisor.value = resp.supervisor ?? {};
       targetHistory.value = resp.target_history ?? {};
       failCount = 0;
       status.value = 'running';
@@ -204,7 +176,7 @@ export function useInsightFeed() {
   // --- 派生：身份基座（航迹窗口目标） ---
   const targets = computed(() => windowTargets.value);
 
-  /** 目标身份色（窗口 uuid 原序索引 % 3 循环；队列边框/海图尾迹/矩阵色点/W7 色点同源） */
+  /** 目标身份色（窗口 uuid 原序索引 % 3 循环；队列边框/海图尾迹/W7 色点同源） */
   const targetColorMap = computed(() => {
     const m = new Map<string, string>();
     targets.value.forEach((t, i) => {
@@ -213,83 +185,47 @@ export function useInsightFeed() {
     return m;
   });
 
-  // --- 派生：研判轮算子输出（按目标索引） ---
-  const intentByTid = computed(() => {
-    const m = new Map<string, InsightApi.IntentSpanOut>();
-    for (const [tid, v] of Object.entries(pipeline.value?.intents ?? {})) {
-      if (v) m.set(tid, v);
-    }
-    return m;
-  });
-
-  const threatByTid = computed(() => {
-    const m = new Map<string, InsightApi.ThreatSpanOut>();
-    for (const [tid, v] of Object.entries(pipeline.value?.threats ?? {})) {
-      if (v) m.set(tid, v);
-    }
-    return m;
-  });
-
-  // --- 派生：末次已知意图/威胁输出（跨轮持久，W2/W3 轮切空窗保持上次结果） ---
-  /** uuid → {out, roundTs}：算子输出落库即合并保留，轮切换（intents/threats
-   *  清空）不清洗——新轮该目标输出落库前 W2/W3 持续显示上次结果；仅收录
-   *  ok 且 response 有值的 span（backend 已滤），失败降级不覆盖末次有效结果 */
-  const lastIntentByTid = ref<Map<string, LastOutEntry<InsightApi.IntentSpanOut>>>(
-    new Map(),
+  // --- 派生：逐目标最新研判结果（卡源单一真相源） ---
+  /** uuid → 意图+威胁视图：target_history 首条铺底（历轮卡抽取的最新一条，
+   *  backend TTL 缓存 10s）→ 最新卡 targets[] 覆盖（同拍更新更即时）。两源
+   *  均产自 situation_cards，天然跨轮持久——新目标首卡未出的短暂缺席即
+   *  「待研判」空态，目标消失后键随服务端 20 卡窗口自然滚出，无需本地清洗 */
+  const lastVerdictByTid = computed<Map<string, InsightApi.TargetHistoryItem>>(
+    () => {
+      const m = new Map<string, InsightApi.TargetHistoryItem>();
+      for (const [tid, arr] of Object.entries(targetHistory.value)) {
+        const first = arr?.[0];
+        if (first) m.set(tid, first);
+      }
+      const c = card.value;
+      if (c) {
+        for (const t of c.targets ?? []) {
+          if (!t?.uuid) continue;
+          m.set(t.uuid, {
+            ts: c.createTime ?? null,
+            intentLabel: t.intentLabel ?? null,
+            intentConfidence: t.intentConfidence ?? null,
+            threatIndex: t.threatIndex ?? null,
+            threatLevel: t.threatLevel ?? null,
+            threatLevelLabel: t.threatLevelLabel ?? null,
+            intentBetp: t.intentBetp ?? null,
+            threatCriteria: t.threatCriteria ?? null,
+          });
+        }
+      }
+      return m;
+    },
   );
-  const lastThreatByTid = ref<Map<string, LastOutEntry<InsightApi.ThreatSpanOut>>>(
-    new Map(),
-  );
 
-  /** 末次输出合并：空表（轮切换空窗期）跳过保留末次值；内容 stringify 比较
-   *  ——轮询重复解析同内容不触发 ref 更新（与 lastThreatIndexByTid 同范式，
-   *  持久层仅随真实新数据变化）；roundTs=合并时 pipeline.round_ts 快照 */
-  function mergeLastOut<T>(
-    target: Ref<Map<string, LastOutEntry<T>>>,
-    incoming: Map<string, T>,
-    roundTs: null | string,
-  ) {
-    if (incoming.size === 0) return;
-    let changed = false;
-    const next = new Map(target.value);
-    for (const [tid, v] of incoming) {
-      const prev = next.get(tid);
-      if (!prev || JSON.stringify(prev.out) !== JSON.stringify(v)) {
-        next.set(tid, { out: v, roundTs });
-        changed = true;
+  /** 末次已知威胁指数（跨轮持久排序键；队列排序/焦点回退统一取本表） */
+  const lastThreatIndexByTid = computed(() => {
+    const m = new Map<string, number>();
+    for (const [tid, v] of lastVerdictByTid.value) {
+      if (typeof v.threatIndex === 'number' && Number.isFinite(v.threatIndex)) {
+        m.set(tid, v.threatIndex);
       }
     }
-    if (changed) target.value = next;
-  }
-
-  watch(intentByTid, (m) =>
-    mergeLastOut(lastIntentByTid, m, pipeline.value?.round_ts ?? null),
-  );
-  watch(threatByTid, (m) =>
-    mergeLastOut(lastThreatByTid, m, pipeline.value?.round_ts ?? null),
-  );
-
-  // --- 派生：末次已知威胁指数（跨轮持久排序键） ---
-  /** uuid → 0~1：威胁输出落库即合并保留，轮切换（threats 清空）不清洗——
-   *  队列排序/焦点回退统一取本表，顺序仅随真实新数据变化，消除
-   *  「轮切归零退窗口序 → 算子落库回升」的整列跳位 */
-  const lastThreatIndexByTid = ref<Map<string, number>>(new Map());
-  watch(threatByTid, (m) => {
-    if (m.size === 0) return; // 轮切换空窗期：保留末次值，不清洗
-    let changed = false;
-    const next = new Map(lastThreatIndexByTid.value);
-    for (const [tid, v] of m) {
-      const idx = v.threat?.threatIndex;
-      if (
-        typeof idx === 'number' &&
-        Number.isFinite(idx) &&
-        next.get(tid) !== idx
-      ) {
-        next.set(tid, idx);
-        changed = true;
-      }
-    }
-    if (changed) lastThreatIndexByTid.value = next;
+    return m;
   });
 
   /** 焦点回退：点选目标仍在窗口用之，否则回退末次已知威胁指数降序第一
@@ -308,17 +244,13 @@ export function useInsightFeed() {
   });
 
   /** 锁定目标出窗（TTL 300s 过期 / 剧本换目标）自动解锁——窗口回随全局
-   *  焦点不空窗；顺带裁剪三张持久表（末次指数/末次意图/末次威胁）防无界
-   *  累积（重入窗下轮落库即恢复） */
+   *  焦点不空窗（研判结果表为卡源派生，无本地持久层无需裁剪） */
   watch(targets, (list) => {
     const ids = new Set(list.map((t) => t.uuid));
     for (const win of LOCKABLE_WINDOWS) {
       const tid = lockedTids.value[win];
       if (tid && !ids.has(tid)) lockedTids.value[win] = null;
     }
-    pruneMap(lastThreatIndexByTid, ids);
-    pruneMap(lastIntentByTid, ids);
-    pruneMap(lastThreatByTid, ids);
   });
 
   /** 逐窗口有效展示目标：锁定值优先（watch 已保证在窗），兜底回全局焦点 */
@@ -334,85 +266,6 @@ export function useInsightFeed() {
   const targetById = computed(
     () => new Map(targets.value.map((t) => [t.uuid, t])),
   );
-
-  /** 逐目标研判三段状态（uuid → {s1,s2,s3}；友方不进 Map——队列按 iff 显
-   *  「友方目标不参与研判」）：W1 矩阵前Ⅲ列 + 目标队列进度条的**单一真相
-   *  源**，SupervisorPanel / TargetQueue 双消费，两端同源天然同步。
-   *  判据迁移自 SupervisorPanel（行为零变化，逐条等价）：
-   *  - Ⅰ 主控智能体（链路级）：graph 开工（dispatch span 在轮）→
-   *    chainState([supervisor_dispatch, tracks_window])；轮已收尾（空窗轮
-   *    /LLM 失败，dispatch 未落）→ activation ok? done : hold；轮进行中
-   *    未开工 → run（LLM 请求中脉冲）；pipeline null → idle（无轮全灰）；
-   *  - Ⅱ 海防研判graph（逐目标）：graph 开工 → chainState([assess_intent,
-   *    evaluate_threat], tid)（意图+威胁双算子，任一失败 hold）；未开工
-   *    idle；
-   *  - Ⅲ 态势分析智能体（链路级）：态势装配开工（activate_situation_agent
-   *    span 在轮）→ chainState([assess_situation, maritime_analyze,
-   *    situation_agent, c2_push_situation])；未开工 idle。
-   *  chainState：空集→run（开工未落库）、任一失败→hold、全 ok→done、
-   *  部分→run；lastOf=同 interface+target 按 id 序取末个（最新尝试）——
-   *  SupervisorPanel 的 TOPO 稳定排序在同 interface 内保持 id 序，at(-1)
-   *  等价。 */
-  const stageStatesByTid = computed<Map<string, StageTrio>>(() => {
-    const hasRound = pipeline.value !== null;
-    const spans = pipeline.value?.spans ?? [];
-    const lastOf = (iface: string, tid?: string) =>
-      spans
-        .filter(
-          (s) =>
-            s.interface === iface && (tid === undefined || s.target_id === tid),
-        )
-        .at(-1);
-    const chainState = (ifaces: string[], tid?: string): StageState => {
-      const found = ifaces
-        .map((i) => lastOf(i, tid))
-        .filter((s): s is InsightApi.RoundSpan => s !== undefined);
-      if (found.length === 0) return 'run';
-      if (found.some((s) => !s.ok)) return 'hold';
-      return found.length === ifaces.length ? 'done' : 'run';
-    };
-    const graphStarted = spans.some(
-      (s) => s.interface === 'supervisor_dispatch',
-    );
-    const situationStarted = spans.some(
-      (s) => s.interface === 'activate_situation_agent',
-    );
-    const roundDone = spans.some(
-      (s) =>
-        s.interface === 'supervisor_activation' ||
-        s.interface === 'maritime_round',
-    );
-    const s1: StageState = !hasRound
-      ? 'idle'
-      : graphStarted
-        ? chainState(['supervisor_dispatch', 'tracks_window'])
-        : roundDone
-          ? (spans.find((s) => s.interface === 'supervisor_activation')?.ok ===
-              false
-              ? 'hold'
-              : 'done')
-          : 'run';
-    const s3: StageState = situationStarted
-      ? chainState([
-          'assess_situation',
-          'maritime_analyze',
-          'situation_agent',
-          'c2_push_situation',
-        ])
-      : 'idle';
-    const m = new Map<string, StageTrio>();
-    for (const t of targets.value) {
-      if (t.iff === 'friendly') continue;
-      m.set(t.uuid, {
-        s1,
-        s2: graphStarted
-          ? chainState(['assess_intent', 'evaluate_threat'], t.uuid)
-          : 'idle',
-        s3,
-      });
-    }
-    return m;
-  });
 
   function setFocus(tid: string) {
     focusTid.value = tid;
@@ -433,21 +286,14 @@ export function useInsightFeed() {
     card,
     coa,
     operatorLog,
-    pipeline,
-    supervisor,
     targetHistory,
     targets,
     targetColorMap,
     scenario,
-    // 算子输出（按目标索引；intentByTid 供海图意图标签）
-    intentByTid,
-    // 末次已知意图/威胁输出（跨轮持久，W2/W3 轮切空窗保持上次结果）
-    lastIntentByTid,
-    lastThreatByTid,
+    // 逐目标最新研判结果（卡源；W2/W3/队列/海图意图标签共用）
+    lastVerdictByTid,
     // 末次已知威胁指数（跨轮持久排序键，队列排序/焦点回退同源）
     lastThreatIndexByTid,
-    // 逐目标研判三段状态（W1 矩阵前Ⅲ列 + 队列进度条单一真相源）
-    stageStatesByTid,
     // 焦点
     effectiveFocusTid,
     setFocus,

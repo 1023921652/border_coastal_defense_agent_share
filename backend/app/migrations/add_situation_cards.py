@@ -7,7 +7,11 @@ dev 环境：lifespan 的 create_all 已禁用（v3 约定），dev 也走本脚
     uv run python -m app.migrations.add_situation_cards --apply    # 真正执行
 
 幂等性：
-    - 表已存在 → 跳过 CREATE
+    - 表已存在 → 跳过 CREATE，但做「ORM 列差集自愈」：对比现行 SituationCard
+      ORM 列与 information_schema 实际列，缺失列逐个 ADD COLUMN（类型从 ORM
+      编译，不手抄 DDL）。历史旧卷的表若早于某些列加入 models（如 coa_structured_json
+      三列——全新库走 init_base_tables 直出全列，无任何增量迁移负责补存量表），
+      跑本脚本即收敛，防 1054 Unknown column。
     每步都先 information_schema 探测。
 
 回滚（手动）：
@@ -20,10 +24,12 @@ import asyncio
 import logging
 import sys
 
-from sqlalchemy import text
+from sqlalchemy import inspect, text
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.schema import CreateColumn
 
 from app.db.mysql.session import async_session_factory, engine
+from app.situation.models import SituationCardRecord
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -66,10 +72,34 @@ async def _constraint_exists(s, table: str, constraint: str) -> bool:
 
 # ============ 步骤 ============
 
+async def _heal_missing_columns(s, apply: bool) -> None:
+    """ORM 列差集自愈：存量表缺列（现行 models 有、表里没有）则 ADD COLUMN。
+
+    类型经 CreateColumn 从 ORM 编译（MySQL 方言），列位置不指定（追加尾部）；
+    现行缺失场景的列均可空或带 server_default，ADD COLUMN 无默认值兼容存量行。"""
+    existing = set(await s.run_sync(lambda sync_s: {
+        c["name"] for c in inspect(sync_s.get_bind()).get_columns("situation_cards")
+    }))
+    expected = SituationCardRecord.__table__.columns
+    missing = [c for c in expected if c.name not in existing]
+    if not missing:
+        logger.info("[skip] situation_cards 已存在且列齐全")
+        return
+    for col in missing:
+        col_ddl = str(CreateColumn(col).compile(dialect=engine.dialect))
+        logger.info("[heal] situation_cards 缺列补齐：%s %s", col.name, col_ddl)
+        if apply:
+            await s.execute(
+                text(f"ALTER TABLE situation_cards ADD COLUMN {col_ddl}")
+            )
+    if not apply:
+        logger.info("dry-run：以上补列未执行")
+
+
 async def _step_create_situation_cards(s, apply: bool) -> None:
     """建 situation_cards 表（一次 CREATE TABLE 含索引与约束）。"""
     if await _table_exists(s, "situation_cards"):
-        logger.info("[skip] situation_cards 已存在")
+        await _heal_missing_columns(s, apply)
         return
 
     ddl = """
@@ -98,12 +128,18 @@ async def _step_create_situation_cards(s, apply: bool) -> None:
 
 
 async def _verify(s) -> None:
-    """迁移后核对：表 + 索引 + 约束全部存在。"""
+    """迁移后核对：表 + 索引 + 约束存在。
+
+    ix_sitcard_eid_priority / ck_sitcard_priority 不作硬断言——priority 已随
+    V1.0 契约退役（drop_priority_from_situation_cards 负责删）；全新库经
+    init_base_tables 按现行 models 建表本就无此列此索引，旧库则随后续退役
+    迁移移除。"""
     assert await _table_exists(s, "situation_cards"), "situation_cards missing"
-    for idx in ("uq_sitcard_sid", "ix_sitcard_eid_created", "ix_sitcard_eid_priority"):
+    for idx in ("uq_sitcard_sid", "ix_sitcard_eid_created"):
         assert await _index_exists(s, "situation_cards", idx), f"index {idx} missing"
-    for ck in ("ck_sitcard_priority", "ck_sitcard_eid_positive"):
-        assert await _constraint_exists(s, "situation_cards", ck), f"CHECK {ck} missing"
+    assert await _constraint_exists(s, "situation_cards", "ck_sitcard_eid_positive"), (
+        "CHECK ck_sitcard_eid_positive missing"
+    )
     logger.info("verify OK：situation_cards 表/索引/约束全部就位")
 
 

@@ -633,16 +633,10 @@ async def get_sidebar_endpoint(
     session: SessionDep,
     ctx: CurrentUser,
 ):
-    """读取当前用户侧边栏配置。sidebar=null 表示未配置（前端 fallback 预设）。"""
+    """读取当前用户侧边栏配置；未配置/脏数据由 service 统一回默认（DEFAULT_SIDEBAR_CONFIG），
+    响应永不为 null。"""
     raw = await service.aget_sidebar(session, user_id=ctx.user_id)
-    if raw is None:
-        return SidebarOut(sidebar=None)
-    try:
-        config = SidebarConfig.model_validate(raw)
-    except Exception:
-        # 脏数据（旧版本 / 手改 DB / 字段缺失）→ 视为未配置，让前端用预设
-        return SidebarOut(sidebar=None)
-    return SidebarOut(sidebar=config)
+    return SidebarOut(sidebar=SidebarConfig.model_validate(raw))
 
 
 @router.put("/me/sidebar", response_model=SidebarOut)

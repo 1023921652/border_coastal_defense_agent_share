@@ -15,7 +15,8 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Optional, Sequence
+from datetime import datetime, timedelta
+from typing import Any, Optional
 
 from sqlalchemy import delete, func, insert, or_, select, text
 
@@ -261,145 +262,6 @@ async def aspans_by_trace(trace_id: str) -> list[dict]:
     ]
 
 
-async def alatest_round_outputs() -> Optional[dict]:
-    """最新一轮研判全景（HUD W2/W3/威胁矩阵/W1 调度矩阵共用数据源）。
-
-    step1 最新 trace_id：锚点=轮首叙事 span，两段式（存量兼容）：优先
-          interface='supervisor_activation_start'（激活开工叙事 span，LLM
-          调用前落库——请求期即切新轮，W1 Ⅰ 显「LLM 请求中」脉冲、Ⅱ
-          graph 未开工恒灰，主控 LLM 秒级延迟真实可见）；查不到（存量旧轮
-          无 start span）回退 interface='supervisor_dispatch'（图执行前
-          落库且显式带 trace_id 必非空）。均 agent='supervisor' 且显式带
-          trace_id 必非空——idx_agent_id(agent,id) 反序扫数行命中；轮首
-          锚点让 W1 在轮开始 ~1s（flush 0.2s 去抖 + 缓存/轮询）即切新轮、
-          后续 span 逐个到达逐个点亮（旧锚 maritime_round 轮尾落库，整轮
-          span 一次性到达无法逐任务实时渲染）；
-    step2 同轮全 span：idx_trace(trace_id,id) 命中。含 payload_json——
-          一轮 ~2N+5 条中仅 intent/threat span payload 大（~10KB/条），
-          ≈200KB/查询局域网可接受，保持查询简单不拆 SQL JSON_EXTRACT。
-    Python 拆装（按 trace_id 整体取 = 同轮原子，轮切换瞬间不出现半新半旧）：
-      intents/threats：{tid: response}——ok 且 payload.response 有值的 span；
-      失败目标 span 无 response 键 → 跳过该 tid（前端空态语义自然保留）；
-      agent_card：situation_agent span response（headline+synthesis_text）；
-      spans：全轮流水摘要（W1 任务列表/矩阵/统计条数据源，无 payload）。
-    空窗轮（M_NO_DATA 提前抛、dispatch 不打）：start span 仍落库（激活已
-    开工）→ 锚点切到近空轮（仅 start+activation），W1 重置为待研判态
-    （Ⅰ LLM 请求中脉冲 / Ⅱ Ⅲ 门控 idle）——空轮叙事=激活即开工，预期
-    行为。无数据返 None（端点转空态）；SQL 错误抛原异常由 caller
-    try/except。
-    """
-    eid = settings.tracks_system_tenant_id
-    async with async_session_factory() as s:
-        # 锚点两段式：优先激活开工 span（请求期即切新轮），存量旧轮无 start
-        # span 回退 dispatch（旧 trace 链路显示不退化）
-        trace_id = await s.scalar(
-            select(TraceSpan.trace_id)
-            .where(
-                TraceSpan.agent == "supervisor",
-                TraceSpan.interface == "supervisor_activation_start",
-                TraceSpan.enterprise_id == eid,
-            )
-            .order_by(TraceSpan.id.desc())
-            .limit(1)
-        ) or await s.scalar(
-            select(TraceSpan.trace_id)
-            .where(
-                TraceSpan.agent == "supervisor",
-                TraceSpan.interface == "supervisor_dispatch",
-                TraceSpan.enterprise_id == eid,
-            )
-            .order_by(TraceSpan.id.desc())
-            .limit(1)
-        )
-        if trace_id is None:
-            return None
-        rows = (
-            await s.execute(
-                select(TraceSpan)
-                .where(
-                    TraceSpan.trace_id == trace_id,
-                    TraceSpan.enterprise_id == eid,
-                )
-                .order_by(TraceSpan.id.asc())
-            )
-        ).scalars().all()
-    intents: dict[str, Any] = {}
-    threats: dict[str, Any] = {}
-    agent_card: Optional[dict] = None
-    spans: list[dict] = []
-    round_ts: Optional[Any] = None
-    for r in rows:
-        response = (r.payload_json or {}).get("response")
-        if r.ok and isinstance(response, dict):
-            if r.interface == "assess_intent" and r.target_id:
-                intents[r.target_id] = response
-            elif r.interface == "evaluate_threat" and r.target_id:
-                threats[r.target_id] = response
-            elif r.interface == "situation_agent":
-                agent_card = response
-        spans.append(
-            {
-                "interface": r.interface,
-                "name": r.name,
-                "stage_no": r.stage_no,
-                "agent": r.agent,
-                "target_id": r.target_id,
-                "ok": bool(r.ok),
-                "duration_ms": r.duration_ms,
-                "output_summary": r.output_summary,
-                "ts": r.ts.isoformat(),
-            }
-        )
-        if round_ts is None or r.ts > round_ts:
-            round_ts = r.ts
-    return {
-        "trace_id": trace_id,
-        "round_ts": round_ts.isoformat() if round_ts else None,
-        "intents": intents,
-        "threats": threats,
-        "agent_card": agent_card,
-        "spans": spans,
-    }
-
-
-async def arecent_summaries(
-    agents: Sequence[str], interfaces: Sequence[str], limit: int
-) -> list[dict]:
-    """按 agent+interface 取最近 span 摘要（不含 payload；W1 按需任务流水）。
-
-    idx_agent_id(agent,id) 反序扫即命中（谓词带 agent 走索引）；返回倒序
-    [{interface,ts,ok,duration_ms,output_summary}]——现消费方：
-    (['plan','report'],['coa_round','report_round'],6) 按需任务流水。
-    """
-    async with async_session_factory() as s:
-        rows = await s.execute(
-            select(
-                TraceSpan.interface,
-                TraceSpan.ts,
-                TraceSpan.ok,
-                TraceSpan.duration_ms,
-                TraceSpan.output_summary,
-            )
-            .where(
-                TraceSpan.agent.in_(list(agents)),
-                TraceSpan.interface.in_(list(interfaces)),
-                TraceSpan.enterprise_id == settings.tracks_system_tenant_id,
-            )
-            .order_by(TraceSpan.id.desc())
-            .limit(limit)
-        )
-    return [
-        {
-            "interface": r.interface,
-            "ts": r.ts.isoformat(),
-            "ok": bool(r.ok),
-            "duration_ms": r.duration_ms,
-            "output_summary": r.output_summary,
-        }
-        for r in rows
-    ]
-
-
 async def aspan_detail(span_id: int) -> dict | None:
     """L1 单 span 详情（含 payload_json 原文；对话面键按 _DETAIL_KEY_ORDER
     重排——MySQL JSON 列按键长重排，写侧 dict 序读出必乱）；不存在返 None。"""
@@ -427,3 +289,83 @@ async def aspan_detail(span_id: int) -> dict | None:
         "payload": _reorder_detail_payload(row.payload_json),
         "ts": row.ts.isoformat(),
     }
+
+
+async def asearch_spans(
+    interfaces: list[str],
+    target_id: Optional[str] = None,
+    ts: Optional[datetime] = None,
+    *,
+    limit: int = 3,
+    window_sec: int = 300,
+) -> list[dict]:
+    """跨链路 span 检索（W2/W3 历史条目「查看」定位的后端路径）。
+
+    不受 /traces 列表窗口限制——目标研判轮 trace 被 consult/coa 轮挤出
+    列表窗口后，前端启发式（root_interface 匹配 + started_at 邻近）全落
+    空，由此处按 interface + ts 直查 DB 命中。候选接口列表语义：优先级
+    序逐个放宽（assess_intent 旧链单目标 → assess_situation 现行综合算子
+    多目标 span）。
+
+    ts 给定时 SQL 预过滤 ±window_sec（W2/W3 历史 ts=卡片生成时刻=研判轮
+    轮末，与轮中段 span 完成时刻差为轮后半段耗时秒级——300s 宽窗覆盖；
+    ts 需 naive 北京墙上时间，与 DB 列一致）。排序 Python 侧承担（免 SQL
+    窗口函数依赖）：目标精确命中（target_id 相等——单目标算子 span）优先
+    → |Δts| 升序 → id 倒序（ts 缺失时自然退化为最新在前）。捞取上限
+    500 行防大表全捞（idx_interface/idx_ts 命中，实际远小于此）。
+    """
+    if not interfaces:
+        return []
+    eid = settings.tracks_system_tenant_id
+    conditions = [
+        TraceSpan.interface.in_(interfaces),
+        TraceSpan.trace_id.is_not(None),
+        TraceSpan.enterprise_id == eid,
+    ]
+    if ts is not None:
+        conditions.append(
+            TraceSpan.ts.between(
+                ts - timedelta(seconds=window_sec),
+                ts + timedelta(seconds=window_sec),
+            )
+        )
+    async with async_session_factory() as s:
+        rows = await s.execute(
+            select(
+                TraceSpan.id,
+                TraceSpan.ts,
+                TraceSpan.interface,
+                TraceSpan.name,
+                TraceSpan.target_id,
+                TraceSpan.ok,
+                TraceSpan.duration_ms,
+                TraceSpan.trace_id,
+            )
+            .where(*conditions)
+            .order_by(TraceSpan.id.desc())
+            .limit(500)
+        )
+        items = rows.all()
+
+    def _sort_key(r: Any) -> tuple[int, float, int]:
+        target_rank = 0 if (target_id and r.target_id == target_id) else 1
+        delta = (
+            abs((r.ts - ts).total_seconds())
+            if ts is not None and r.ts is not None
+            else 0.0
+        )
+        return (target_rank, delta, -r.id)
+
+    return [
+        {
+            "id": r.id,
+            "ts": r.ts.isoformat() if r.ts else None,
+            "interface": r.interface,
+            "name": r.name,
+            "target_id": r.target_id,
+            "ok": bool(r.ok),
+            "duration_ms": r.duration_ms,
+            "trace_id": r.trace_id,
+        }
+        for r in sorted(items, key=_sort_key)[: max(1, limit)]
+    ]

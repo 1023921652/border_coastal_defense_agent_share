@@ -209,7 +209,7 @@ async def _activate_supervisor() -> None:
 
     整体耗时日志（成功 INFO / 失败 WARN 均带 elapsed——覆盖变体决策 + 工具内
     研判全程）；LLM 调用前先落 supervisor_activation_start 开工叙事 span
-    （duration 0，请求期即切新轮锚点，见 alatest_round_outputs）；
+    （duration 0，请求期即落库）；
     supervisor_activation span（finally 收尾）承载 L1「Ⅰ 主控智能体」阶段
     真实 duration 与对话面参数详情（flat 平铺五消息键，按真实对话时序）：
     SystemMessage=调度变体系统提示 / HumanMessage=激活指令全文 /
@@ -254,10 +254,8 @@ async def _activate_supervisor() -> None:
     trace_id = trace_context.new_trace_id("supervisor-activation")
     token = trace_context.set_trace(trace_id)
     prompt_text = _ACTIVATION_PROMPT.format(ts=ts)
-    # 激活开工叙事 span（LLM 调用前即落库）：请求期（秒级网络延迟）在 W1 矩阵
-    # 有即时表征——轮首锚点（alatest_round_outputs 优先取本 span）随本 span
-    # flush 即切新轮，Ⅰ 显「LLM 请求中」脉冲、Ⅱ graph 未开工恒灰，主控
-    # LLM 延迟真实可见（此前请求期 pipeline 锚上一轮满格绿、延迟零表征）。
+    # 激活开工叙事 span（LLM 调用前即落库）：请求期（秒级网络延迟）有即时
+    # 表征——本 span flush 即切新轮（旧链透视页消费方已随直连链退役）。
     # 瞬时叙事动作（duration 0，与 supervisor_dispatch 同范式）；ok 默认
     # True——激活动作已真实发生，LLM 失败由收尾 supervisor_activation
     # ok=False 承载

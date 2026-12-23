@@ -340,18 +340,18 @@ async def _run(apply: bool) -> MigrationStats:
     stats = MigrationStats()
 
     async with async_session_factory() as s:
-        async with s.begin() as conn:
-            if not await _table_exists(conn, "mineru_documents"):
-                logger.error("mineru_documents table not found; aborting")
-                sys.exit(2)
+        # s.begin() 返回 AsyncSessionTransaction（无 execute）——须用 session 本身
+        if not await _table_exists(s, "mineru_documents"):
+            logger.error("mineru_documents table not found; aborting")
+            sys.exit(2)
 
     client = await get_async_milvus_client()
 
     offset = 0
     while True:
         async with async_session_factory() as s:
-            async with s.begin() as conn:
-                batch = await _fetch_doc_batch(conn, offset, BATCH_SIZE)
+            async with s.begin():
+                batch = await _fetch_doc_batch(s, offset, BATCH_SIZE)
         if not batch:
             break
         offset += len(batch)

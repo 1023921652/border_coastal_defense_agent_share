@@ -27,7 +27,6 @@ from app.agent.tool.frontend.tools import (
 from app.agent.tool.operators import (
     op_coa,
     op_intent,
-    op_situation_synthesis,
     op_threat,
 )
 
@@ -65,11 +64,11 @@ FRONTEND_TOOLS = [
 ]
 
 # 海防研判算子 @tool：主控人工询问入口
+# （综合态势研判走 situation_agent/tools.py::route_to_situation_agent）
 
 MARITIME_TOOLS = [
     op_intent,
     op_threat,
-    op_situation_synthesis,
 ]
 
 # 海防研判轮（定时节拍专用）：仅主控调度变体装配（build_scheduled_agent

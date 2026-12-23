@@ -62,8 +62,9 @@ def _record(
     output_text: str | None = None,
     error: Exception | None = None,
 ) -> None:
-    """span 埋点（record_span 纯内存永不抛——既有保证；input_summary 超
-    长由 recorder _truncate 384 截断兜底）。"""
+    """span 埋点（record_span 纯内存永不抛——既有保证；input/output_summary
+    超长由 recorder _truncate 384 截断兜底；失败路径 output_text=None →
+    output_summary=None，结果上下文由 error 承载）。"""
     recorder.record_span(
         interface=tool_name,
         name=_TOOL_TITLES.get(tool_name, f"工具调用 {tool_name}"),
@@ -72,6 +73,7 @@ def _record(
         ok=ok,
         duration_ms=duration_ms,
         input_summary=f"args={args}",
+        output_summary=output_text,
         request=args,
         response={"output": output_text} if output_text is not None else None,
         error=str(error) if error else None,

@@ -5,7 +5,8 @@
 - report_agent 复盘简报「处置方案回顾」：format_plan 把任务定稿方案
   渲染为注入 HumanMessage 的材料文本
 - service.generate_and_dispatch 对话回显：summarize_plan 产单行短摘要
-  （route_to_coa 文本返回）
+  + plan_brief 产逐任务明细（目标/任务类型/装备与数量——route_to_coa
+  文本返回，主控 LLM 据此直接呈现方案内容）
 - 快速路径 planText 模板回退：fallback_task_plan_text 从「任务四字段 +
   意图/威胁研判摘要」确定性拼装（LLM 总结失败/缺项保底，行式格式与
   LLM 输出同构——无人协同平台按行解析 planText）
@@ -97,6 +98,28 @@ def format_plan(plan: Optional[dict]) -> str:
         blocks.append("\n".join(lines))
 
     return "\n\n".join(blocks)
+
+
+def plan_brief(plan: Optional[dict]) -> str:
+    """三键方案 → 逐任务明细简报（route_to_coa 对话回显明细段）。
+
+    每任务一行：目标 uuid｜任务类型（taskTypeLabel）｜装备 类型×数量；
+    无装备如实标「无配置」。供主控 LLM 直接表格化呈现给值班员
+    （三要素：任务类型、装备类型、数量——不含 planText 长文）。
+    """
+    if not plan:
+        return ""
+    lines = []
+    for tp in plan.get("targetPlans") or []:
+        if not isinstance(tp, dict):
+            continue
+        uuids = ",".join(str(u) for u in (tp.get("targetUuids") or [])) or "?"
+        seg = "、".join(
+            f"{e.get('equipmentType', '')}×{e.get('quantity', '?')}"
+            for e in (tp.get("equipments") or []) if isinstance(e, dict)
+        )
+        lines.append(f"- 目标 {uuids}｜{tp.get('taskTypeLabel', '')}｜装备：{seg or '无配置'}")
+    return "\n".join(lines)
 
 
 def summarize_plan(plan: Optional[dict]) -> str:

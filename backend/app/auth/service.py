@@ -32,6 +32,7 @@ from app.auth.models import (
     AuthUserRole,
 )
 from app.auth.permissions import PERMISSIONS, ROLE_TEMPLATES, BUILTIN_ROLE_NAMES
+from app.auth.schemas import DEFAULT_SIDEBAR_CONFIG, SidebarConfig
 from app.auth.security import (
     create_access_token,
     create_refresh_token,
@@ -1585,26 +1586,49 @@ async def aput_preferences_theme(
 
 
 # ============ Sidebar Config ============
-async def aget_sidebar(session: AsyncSession, *, user_id: int) -> dict[str, Any] | None:
-    """读取侧边栏折叠菜单配置。返 None 表示未配置（前端 fallback 预设）。
+async def aget_sidebar(session: AsyncSession, *, user_id: int) -> dict[str, Any]:
+    """读取侧边栏折叠菜单配置；未配置/脏数据返回服务端默认配置（DEFAULT_SIDEBAR_CONFIG）。
 
-    sidebar_config 列结构：{"groups": [{id,label,icon,items:[{id,label,prompt}]}]}
+    sidebar_config 列结构：{"groups": [{id,label,icon,items:[{id,label,prompt}]}]}。
+    返回默认的三种情形（统一兜底，GET 永不 null、永不 500）：
+      1. 列为 NULL（新用户注册不写该列 / 清库重建用户）
+      2. 非 dict / JSON 串解析失败（脏数据）
+      3. dict 但不满足 SidebarConfig 契约（如 groups 超 12 组上限）——
+         若不在此拦截，脏数据会在响应模型构造处炸 500
+    默认值每次 model_dump() 产全新结构，调用方拿到的 dict 与共享常量零共享，
+    任何篡改/持久化写回都不会污染默认值。
     """
     row = (
         await session.execute(
             select(AuthUser.sidebar_config).where(AuthUser.id == user_id)
         )
     ).scalar_one_or_none()
+    cfg: Any = None
     if row is None:
-        return None
-    # MySQL JSON 列返 dict 或 str（视驱动）；统一归一为 dict
-    if isinstance(row, str):
+        cfg = None
+    elif isinstance(row, str):
+        # MySQL JSON 列返 dict 或 str（视驱动）；统一归一为 dict
         try:
             import json
-            return json.loads(row)
+            cfg = json.loads(row)
         except (ValueError, TypeError):
-            return None
-    return row if isinstance(row, dict) else None
+            cfg = None
+    elif isinstance(row, dict):
+        cfg = row
+    else:
+        cfg = None
+
+    if cfg is None:
+        return DEFAULT_SIDEBAR_CONFIG.model_dump()
+    try:
+        SidebarConfig.model_validate(cfg)
+    except ValueError:
+        logger.warning(
+            "user %d sidebar_config violates SidebarConfig contract; falling back to default",
+            user_id,
+        )
+        return DEFAULT_SIDEBAR_CONFIG.model_dump()
+    return cfg
 
 
 async def aput_sidebar(

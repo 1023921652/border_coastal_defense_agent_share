@@ -3,15 +3,16 @@
 覆盖：
 - Pydantic 拒绝矩阵（纯内存，不依赖 DB）：组超上限 / 项超上限 / icon 超长 /
   extra 字段 / 空 label / 空 id / prompt 超长
-- 端点 e2e（owner_client，真 MySQL）：未配置 GET null / PUT→GET 回读 /
-  DB 塞脏数据 GET null / 无 token 401 / PUT 后审计日志落库
+- 端点 e2e（owner_client，真 MySQL）：未配置 GET 返服务端默认 /
+  PUT→GET 回读 / DB 塞脏数据（非法结构与超限结构）返默认 /
+  默认值多次获取互不污染 / 无 token 401 / PUT 后审计日志落库
 """
 from __future__ import annotations
 
 import pytest
 from sqlalchemy import update
 
-from app.auth.schemas import SidebarConfig
+from app.auth.schemas import DEFAULT_SIDEBAR_CONFIG, SidebarConfig
 
 
 def _valid_group(idx: int = 0, items: int = 1) -> dict:
@@ -104,11 +105,12 @@ class TestSidebarSchema:
 
 
 # ============ 端点 e2e（owner_client，真 MySQL） ============
-async def test_get_sidebar_unconfigured_returns_null(owner_client):
+async def test_get_sidebar_unconfigured_returns_default(owner_client):
+    """新用户（未配置）GET → 服务端默认配置（清库重建用户同语义，永不为 null）。"""
     client, headers, _, _ = owner_client
     r = await client.get("/v1/auth/me/sidebar", headers=headers)
     assert r.status_code == 200, r.text
-    assert r.json() == {"sidebar": None}
+    assert r.json() == {"sidebar": DEFAULT_SIDEBAR_CONFIG.model_dump()}
 
 
 async def test_put_then_get_roundtrip(owner_client):
@@ -153,8 +155,8 @@ async def test_put_overwrite_second_wins(owner_client):
     assert groups[0]["id"] == "g_1"
 
 
-async def test_dirty_db_data_returns_null(owner_client):
-    """DB 手塞脏 JSON（非法结构）→ GET 返 null（前端用预设）。"""
+async def test_dirty_db_data_returns_default(owner_client):
+    """DB 手塞脏 JSON（非法结构）→ GET 返服务端默认（统一兜底不 500）。"""
     client, headers, _, uid = owner_client
     from app.db.mysql.session import async_session_factory
     from app.auth.models import AuthUser
@@ -169,7 +171,46 @@ async def test_dirty_db_data_returns_null(owner_client):
 
     r = await client.get("/v1/auth/me/sidebar", headers=headers)
     assert r.status_code == 200, r.text
-    assert r.json() == {"sidebar": None}
+    assert r.json() == {"sidebar": DEFAULT_SIDEBAR_CONFIG.model_dump()}
+
+
+async def test_overlimit_db_data_returns_default(owner_client):
+    """合法 dict 但违反契约（13 组超上限）→ service 层拦截回默认，
+    不放行到响应模型构造处炸 500。"""
+    client, headers, _, uid = owner_client
+    from app.db.mysql.session import async_session_factory
+    from app.auth.models import AuthUser
+
+    async with async_session_factory() as s:
+        async with s.begin():
+            await s.execute(
+                update(AuthUser)
+                .where(AuthUser.id == uid)
+                .values(
+                    sidebar_config={"groups": [_valid_group(i) for i in range(13)]}
+                )
+            )
+
+    r = await client.get("/v1/auth/me/sidebar", headers=headers)
+    assert r.status_code == 200, r.text
+    assert r.json() == {"sidebar": DEFAULT_SIDEBAR_CONFIG.model_dump()}
+
+
+async def test_default_config_not_shared_between_reads(owner_client):
+    """默认值防篡改回归：两次 aget_sidebar 返回独立结构，
+    调用方改第一份不影响后续读取（model_dump 每次全新，常量零共享）。"""
+    _, _, _, uid = owner_client
+    from app.auth import service as auth_service
+    from app.db.mysql.session import async_session_factory
+
+    async with async_session_factory() as s:
+        d1 = await auth_service.aget_sidebar(s, user_id=uid)
+        assert d1 == DEFAULT_SIDEBAR_CONFIG.model_dump()
+        d1["groups"].append({"hacked": True})
+        d1["groups"][0]["label"] = "被篡改"
+
+        d2 = await auth_service.aget_sidebar(s, user_id=uid)
+    assert d2 == DEFAULT_SIDEBAR_CONFIG.model_dump()
 
 
 async def test_put_invalid_body_returns_422(owner_client):

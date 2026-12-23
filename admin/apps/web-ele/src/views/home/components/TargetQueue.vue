@@ -1,23 +1,21 @@
 <script lang="ts" setup>
-import type { StageTrio } from '../composables/useInsightFeed';
-
 import { computed } from 'vue';
 
-import { IFF_COLORS, IFF_LABELS, typeLabelOf } from '../constants/insight';
+import {
+  IFF_COLORS,
+  IFF_LABELS,
+  THREAT_LEVELS,
+  typeLabelOf,
+} from '../constants/insight';
 
 /**
  * V3 左列目标队列（数据渠道严格划分）：行身份 ← 航迹窗口目标
  * （track_registry 实时，含友方——新目标秒级出现不等研判，友方行显
  * 「友方目标不参与研判」专态）；右上角敌我徽章 ← iff（敌方/友方/未知，
- * 与 W2/W3 身份行同源色板）；排序 ← 末次已知威胁指数降序（useInsightFeed
- * 跨轮持久排序键——轮切换不归零防整列跳位，友方/新目标无值垫底）；
- * 行尾研判进度条 ← useInsightFeed.stageStatesByTid 三段状态（与 W1 矩阵
- * 前Ⅲ列单一真相源同源同步；Ⅰ 主控智能体 → Ⅱ 海防研判graph → Ⅲ 态势
- * 分析智能体；连续无分割条：宽度=(终结段+run 半步)/3——暗=未开工/
- * 半步流光=研判中/实色=部分终结/满条辉光=完成，hold 叠橙色系）。轮切
- * 重建（.prog :key=轮 trace_id）——新一轮不播满条倒退收缩过渡，从零
- * 起步增长到当前进度（prog-grow-in 挂载动画 + is-run 流光并行，半步
- * 流光可见性保留）。
+ * 与 W2/W3 身份行同源色板）；排序 ← 末次已知威胁指数降序（卡源跨轮
+ * 持久排序键——轮切换不归零防整列跳位，友方/新目标无值垫底）；行尾
+ * 研判结果双 tag ← lastVerdictByTid（卡源逐目标最新研判：意图 label +
+ * 威胁定级/指数，威胁色与 W3 定级同源 THREAT_LEVELS）。
  * 意图/威胁明细列已移除（明细由 W2/W3 服务焦点目标），告警红标已移除
  * （告警归综合态势顶栏 ticker）。
  */
@@ -30,31 +28,35 @@ const props = defineProps<{
   focusTid?: null | string;
   /** 逐窗口锁定目标（win → uuid；行上显示锁定标记——恒显全量语义不变） */
   lockedTids?: Record<string, null | string>;
-  /** 研判轮锚点（pipeline.trace_id，每轮唯一轮内稳定）——轮切重建进度条，
-   *  新一轮不播上一轮满条的倒退收缩过渡（从当前进度重新起步） */
-  roundKey?: string;
-  /** 逐目标研判三段状态（uuid → {s1,s2,s3}，与 W1 矩阵前Ⅲ列单一真相源） */
-  stageStatesByTid?: Map<string, StageTrio>;
   /** 航迹窗口目标（身份基座） */
   targets: InsightApi_WindowTarget[];
-  /** 末次已知威胁指数（uuid → 0~1，跨轮持久排序键；友方/新目标无值垫底） */
+  /** 末次已知威胁指数（uuid → 0~1，卡源跨轮持久排序键；友方/新目标无值垫底） */
   lastThreatIndexByTid?: Map<string, number>;
+  /** 逐目标最新研判结果（卡源；行尾意图/威胁双 tag 数据源） */
+  verdictByTid?: Map<string, InsightApi_TargetHistoryItem>;
 }>();
 
 const emit = defineEmits<{ select: [uuid: string] }>();
 
 type InsightApi_WindowTarget = import('#/api').InsightApi.WindowTarget;
-
-/** 友方无研判语义的兜底三元组（feed Map 缺行退暗条，不误显 skip 文案） */
-const IDLE_TRIO: StageTrio = { s1: 'idle', s2: 'idle', s3: 'idle' };
+type InsightApi_TargetHistoryItem =
+  import('#/api').InsightApi.TargetHistoryItem;
 
 interface Row {
   color: string;
+  /** 友方专态（不参与研判，行尾固定文案） */
+  friendly: boolean;
   iff: { color: string; label: string };
   isFocus: boolean;
   lockCount: number;
-  /** 进度条元数据（null=友方 skip 文案） */
-  prog: null | { cls: string; width: number };
+  /** 行尾研判结果（null 且非友方=「待研判」灰占位） */
+  verdict: null | {
+    intentConfidence: null | string;
+    intentLabel: null | string;
+    threatColor: string;
+    threatIdx: string;
+    threatLabel: string;
+  };
   typeLabel: string;
   uuid: string;
 }
@@ -65,45 +67,47 @@ const rows = computed<Row[]>(() => {
     const tb = props.lastThreatIndexByTid?.get(b.uuid) ?? 0;
     return tb - ta;
   });
-  return sorted.map((t) => ({
-    color: props.colorMap?.get(t.uuid) ?? 'rgba(0, 229, 255, 0.3)',
-    // 敌我徽章（右上角）：iff 枚举缺席/非法值兜底「未知」橙
-    iff: {
-      color: IFF_COLORS[t.iff ?? ''] ?? '#FF9F43',
-      label: IFF_LABELS[t.iff ?? ''] ?? '未知',
-    },
-    isFocus: t.uuid === props.focusTid,
-    lockCount: Object.values(props.lockedTids ?? {}).filter(
-      (tid) => tid === t.uuid,
-    ).length,
-    prog:
-      t.iff === 'friendly'
-        ? null
-        : progMeta(props.stageStatesByTid?.get(t.uuid) ?? IDLE_TRIO),
-    typeLabel: typeLabelOf(t),
-    uuid: t.uuid,
-  }));
+  return sorted.map((t) => {
+    const v = props.verdictByTid?.get(t.uuid) ?? null;
+    return {
+      color: props.colorMap?.get(t.uuid) ?? 'rgba(0, 229, 255, 0.3)',
+      // 敌我徽章（右上角）：iff 枚举缺席/非法值兜底「未知」橙
+      iff: {
+        color: IFF_COLORS[t.iff ?? ''] ?? '#FF9F43',
+        label: IFF_LABELS[t.iff ?? ''] ?? '未知',
+      },
+      isFocus: t.uuid === props.focusTid,
+      friendly: t.iff === 'friendly',
+      lockCount: Object.values(props.lockedTids ?? {}).filter(
+        (tid) => tid === t.uuid,
+      ).length,
+      verdict:
+        t.iff === 'friendly' || !v
+          ? null
+          : {
+              intentConfidence:
+                typeof v.intentConfidence === 'number' &&
+                Number.isFinite(v.intentConfidence)
+                  ? v.intentConfidence.toFixed(2)
+                  : null,
+              intentLabel: v.intentLabel ?? null,
+              threatColor:
+                THREAT_LEVELS[v.threatLevel ?? '']?.color ?? '#7C93B0',
+              threatIdx:
+                typeof v.threatIndex === 'number' &&
+                Number.isFinite(v.threatIndex)
+                  ? v.threatIndex.toFixed(2)
+                  : '--',
+              threatLabel:
+                v.threatLevelLabel ??
+                THREAT_LEVELS[v.threatLevel ?? '']?.label ??
+                '--',
+            },
+      typeLabel: typeLabelOf(t),
+      uuid: t.uuid,
+    };
+  });
 });
-
-/** 三段状态 → 进度条元数据：宽度=(已终结段数 + run 半步)/3——run 以半步
- *  流光可见（0 宽流光不可见，轮切瞬间与 W1 Ⅰ脉冲同步的关键）；全终结=
- *  完成满条、无 run 有终结=is-partial 实色（空窗轮 Ⅰ done/失败中止残局）；
- *  hold 任一存在叠 is-deg 橙色系 */
-function progMeta(p: StageTrio): { cls: string; width: number } {
-  const states = [p.s1, p.s2, p.s3];
-  const ended = states.filter((s) => s === 'done' || s === 'hold').length;
-  const anyRun = states.includes('run');
-  let stageCls = '';
-  if (ended === 3) stageCls = 'is-complete';
-  else if (anyRun) stageCls = 'is-run';
-  else if (ended > 0) stageCls = 'is-partial';
-  return {
-    cls: [stageCls, states.includes('hold') ? 'is-deg' : '']
-      .filter(Boolean)
-      .join(' '),
-    width: ((ended + (anyRun ? 0.5 : 0)) / 3) * 100,
-  };
-}
 </script>
 
 <template>
@@ -142,21 +146,29 @@ function progMeta(p: StageTrio): { cls: string; width: number } {
         </span>
       </div>
 
-      <!-- 研判进度（← stageStatesByTid 三段状态，与 W1 矩阵前Ⅲ列同源同步；
-           连续无分割条：宽度=(终结段+run 半步)/3——暗=未开工 流光=研判中
-           实色=部分终结 满条辉光=已完成，hold 叠橙色系） -->
+      <!-- 行尾研判结果（卡源：意图 label + 威胁定级/指数，色与 W3 定级同源；
+           友方显专态文案，无研判数据灰占位「待研判」） -->
       <div class="r3">
-        <span class="r3__label">研判进度</span>
-        <div
-          v-if="t.prog"
-          :key="roundKey"
-          class="prog"
-          :class="t.prog.cls"
-          title="Ⅰ 主控智能体 → Ⅱ 海防研判graph → Ⅲ 态势分析智能体"
-        >
-          <i :style="{ width: `${t.prog.width}%` }"></i>
-        </div>
-        <span v-else class="r3__skip">友方目标不参与研判</span>
+        <template v-if="t.verdict">
+          <span class="vtag vtag--intent">
+            {{ t.verdict.intentLabel ?? '待研判' }}
+            <i v-if="t.verdict.intentConfidence" class="num">
+              {{ t.verdict.intentConfidence }}
+            </i>
+          </span>
+          <span
+            class="vtag"
+            :style="{
+              color: t.verdict.threatColor,
+              borderColor: t.verdict.threatColor,
+            }"
+          >
+            {{ t.verdict.threatLabel }}
+            <i class="num">{{ t.verdict.threatIdx }}</i>
+          </span>
+        </template>
+        <span v-else-if="t.friendly" class="r3__skip">友方目标不参与研判</span>
+        <span v-else class="r3__skip">待研判</span>
       </div>
     </div>
     <p v-if="rows.length === 0" class="empty">暂无态势目标</p>
@@ -257,22 +269,14 @@ function progMeta(p: StageTrio): { cls: string; width: number } {
   font-weight: 700;
 }
 
-/* 研判进度行：左标签 + 连续进度条（无分割线，三段折算 1/3 宽度步进）。
-   状态全靠条形自表达：暗轨道=待研判、青色流光=研判中、满条青绿辉光=
-   已完成；degraded 橙色系变体（span 落库=环节已结束，失败明细由 W1/W7
-   呈现，队列只标色） */
+/* 研判结果行：意图/威胁双 tag（威胁色随定级四档，与 W3 定级大字同源；
+   友方/无数据走灰文案占位） */
 .r3 {
   display: flex;
-  gap: 8px;
+  gap: 6px;
   align-items: center;
   margin-top: 5px;
-}
-
-.r3__label {
-  flex-shrink: 0;
-  font-size: 9.5px;
-  letter-spacing: 1px;
-  color: var(--txt-faint);
+  min-height: 16px;
 }
 
 .r3__skip {
@@ -281,72 +285,36 @@ function progMeta(p: StageTrio): { cls: string; width: number } {
   color: var(--txt-faint);
 }
 
-.prog {
-  flex: 1;
-  height: 4px;
+.vtag {
+  display: inline-flex;
+  flex-shrink: 0;
+  gap: 3px;
+  align-items: baseline;
+  padding: 0 5px;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  border: 1px solid;
+  border-radius: 2px;
+}
+
+/* 意图 tag 青色系定色（卡源 intentLabel 已中文）；margin 与 .r3 gap
+   叠加拉开与威胁 tag 的视觉间距 */
+.vtag--intent {
+  margin-right: 6px;
+  max-width: 60%;
   overflow: hidden;
-  border-radius: 2px;
-  background: var(--bg4);
+  color: rgba(0, 229, 255, 0.85);
+  border-color: rgba(0, 229, 255, 0.4);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.prog i {
-  display: block;
-  height: 100%;
-  border-radius: 2px;
-  transition: width 0.5s cubic-bezier(0.2, 0.8, 0.3, 1);
-  /* 挂载起步动画（轮切重建/新行入窗播一次）：from 0 → 绑定宽（to 缺省=
-     当前计算值）；与 transition 正交——轮内推进仍走 transition */
-  animation: prog-grow-in 0.5s cubic-bezier(0.2, 0.8, 0.3, 1);
-}
-
-@keyframes prog-grow-in {
-  from {
-    width: 0;
-  }
-}
-
-/* 研判中：青色流光扫描（keyframes 挂 index.vue 全局区，与 breathe 同范式） */
-.prog.is-run i {
-  background: linear-gradient(
-    90deg,
-    rgba(0, 229, 255, 0.25),
-    var(--cyan),
-    rgba(0, 229, 255, 0.25)
-  );
-  background-size: 200% 100%;
-  animation: insight-prog-flow 1.1s linear infinite;
-}
-
-/* 完成：满条实色青绿渐变 + 辉光（替代原「已完成」文字） */
-.prog.is-complete i {
-  background: linear-gradient(90deg, var(--cyan), var(--green));
-  box-shadow: 0 0 6px rgba(0, 229, 255, 0.35);
-}
-
-/* 降级变体：橙流光 / 橙实色 */
-.prog.is-run.is-deg i {
-  background: linear-gradient(
-    90deg,
-    rgba(255, 159, 67, 0.25),
-    var(--orange),
-    rgba(255, 159, 67, 0.25)
-  );
-  background-size: 200% 100%;
-}
-
-.prog.is-complete.is-deg i {
-  background: linear-gradient(90deg, var(--orange), #ff6b81);
-  box-shadow: 0 0 6px rgba(255, 159, 67, 0.35);
-}
-
-/* 部分终结实色（无 run 段：空窗轮 Ⅰ done / 失败中止残局）——半程青/橙
-   实色补齐「已亮列但无流光」可见性（与 W1 对应列 done/hold 同步） */
-.prog.is-partial i {
-  background: var(--cyan);
-}
-
-.prog.is-partial.is-deg i {
-  background: var(--orange);
+.vtag i {
+  font-size: 9px;
+  font-style: normal;
+  font-weight: 400;
+  opacity: 0.85;
 }
 
 .empty {

@@ -1,0 +1,195 @@
+# backend 本地一键联调（backend + MySQL + Redis + Milvus + MinerU + 迁移）。
+# 生产部署走 k8s（单 pod 单 worker），不使用本文件。
+# 用法：cd backend && docker compose -f docker/compose.yml up -d --build
+# 说明：
+# - mysql/redis 映射宿主标准端口 3306/6379（原占用二端口的宿主服务已停；若日后重建
+#   旧容器需先改映射防冲突）；
+# - Milvus（v2.5.27 单容器内嵌 etcd + 本地存储形态，无需独立 etcd/minio）与
+#   MinerU（3.4.4 CPU，bind mount 宿主 E:/minerU/models 权重零下载）已入 compose，
+#   backend 对二者弱依赖（service_started）：不可达时 /v1/rag 503 / 文档解析失败，不拖垮 agent；
+# - NebulaGraph / operator 仍不进 compose（缺席均有降级路径）；
+#   需连宿主 operator 时放开 backend.environment 中 OPERATOR_BASE_URL。
+name: bcd-backend
+
+services:
+  mysql:
+    image: docker.m.daocloud.io/library/mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: rbac
+      TZ: Asia/Shanghai
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    volumes:
+      - bcd-mysql-data:/var/lib/mysql
+    # 宿主直连（GUI 客户端/dev 调试）：root/root，库 rbac
+    ports:
+      - "3306:3306"
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-proot"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+
+  redis:
+    # Redis Stack（RedisJSON + RediSearch）：LangGraph checkpointer（AsyncRedisSaver）的
+    # JSON.SET / FT.* 依赖服务端模块，纯 redis:alpine 不可用（每轮对话收尾写 checkpoint
+    # 报 unknown command 'JSON.SET'）；锁 7.4.0-v4 与原 7.4.x 线对齐。宿主 :6379 直连的
+    # dev backend 同享此栈。
+    image: docker.m.daocloud.io/redis/redis-stack-server:7.4.0-v4
+    volumes:
+      - bcd-redis-data:/data
+    # 宿主直连（redis-cli / GUI 调试）
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # ============ Milvus v2.5.27 standalone（单容器内嵌 etcd + 本地存储形态，
+  # 对齐用户本机已验证容器 818afd5a72c6；无需独立 etcd/minio 容器） ============
+  milvus:
+    # 铁律：锁 v2.5.27（chapter schema 依赖 2.5.7+ 服务端特性，禁升 v3/禁降 2.4）；
+    # 复用本机已有镜像故不加 registry 前缀（防重拉）
+    image: milvusdb/milvus:v2.5.27
+    command: ["milvus", "run", "standalone"]
+    security_opt:
+      - seccomp:unconfined
+    environment:
+      # 内嵌 etcd（数据在 /var/lib/milvus/etcd）+ 本地存储（免 minio）
+      ETCD_USE_EMBED: "true"
+      ETCD_DATA_DIR: /var/lib/milvus/etcd
+      ETCD_CONFIG_PATH: /milvus/configs/embedEtcd.yaml
+      COMMON_STORAGETYPE: local
+    volumes:
+      # 相对 compose 文件目录（docker/milvus/embedEtcd.yaml，内容与官方一致）
+      - ./milvus/embedEtcd.yaml:/milvus/configs/embedEtcd.yaml:ro
+      - bcd-milvus:/var/lib/milvus
+    # 19530 供宿主 dev backend（uv run fastapi dev）复用；9091 metrics/healthz
+    ports:
+      - "19530:19530"
+      - "9091:9091"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
+      interval: 30s
+      start_period: 90s
+      timeout: 20s
+      retries: 3
+
+  # ============ MinerU 3.4.4 CPU（backend 文档解析依赖，弱依赖） ============
+  mineru:
+    build:
+      context: ..
+      dockerfile: docker/mineru/Dockerfile
+      args:
+        PIP_INDEX_URL: https://mirrors.aliyun.com/pypi/simple
+    image: bcd-mineru:3.4.4-cpu
+    # 宿主已下载权重（2.5GB modelscope hub 布局）只读挂载，容器零下载；
+    # 换机器时经 MINERU_MODELS_DIR env 覆盖（默认本机 E 盘路径）
+    volumes:
+      - type: bind
+        source: ${MINERU_MODELS_DIR:-E:/minerU/models}
+        target: /mineru_models
+        read_only: true
+    # 8001:8000 —— 宿主 dev backend 默认 MINERU_BASE_URL=http://localhost:8001 直接命中
+    ports:
+      - "8001:8000"
+    # CPU pipeline 五模型 + torch 运行时峰值约 4-6GB，8G 上限防 OOM 拖垮宿主其他容器
+    mem_limit: 8g
+
+  # 建表迁移（one-shot，全部幂等）：lifespan 的 create_all 已禁用，
+  # 首次起库必须走迁移脚本；rebuild_mineru_collections 与 fix_category_drift
+  # 需 Milvus 在线故不在列，Milvus 缺席时 /v1/rag 返 503 降级不拖垮 backend
+  migrate:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      args:
+        # 与手动构建同源（阿里 PyPI）保证层缓存命中；官方源国内直连极慢
+        UV_DEFAULT_INDEX: https://mirrors.aliyun.com/pypi/simple
+    depends_on:
+      mysql:
+        condition: service_healthy
+    restart: "no"
+    # 模型 import 链连坐 embedding 模块级构造（OpenAIEmbeddings）需 LLM key，
+    # 与 backend 共享 ../.env；DATABASE_URL 覆盖仍优先于 env_file
+    env_file:
+      - ../.env
+    environment:
+      DATABASE_URL: mysql+aiomysql://root:root@mysql:3306/rbac?charset=utf8mb4
+    command:
+      - sh
+      - -c
+      - |
+        python -m app.migrations.init_base_tables --apply &&
+        python -m app.migrations.add_chat_sessions --apply &&
+        python -m app.migrations.add_chat_messages_and_keywords --apply &&
+        python -m app.migrations.add_chat_assets --apply &&
+        python -m app.migrations.add_chat_notifications --apply &&
+        python -m app.migrations.add_situation_cards --apply &&
+        python -m app.migrations.add_report_columns_to_situation_cards --apply &&
+        python -m app.migrations.drop_priority_from_situation_cards --apply &&
+        python -m app.migrations.add_task_id_to_situation_cards --apply &&
+        python -m app.migrations.drop_agent_tasks --apply &&
+        python -m app.migrations.add_token_usages_table --apply &&
+        python -m app.migrations.add_user_sidebar_config --apply &&
+        python -m app.migrations.add_user_preferences --apply &&
+        python -m app.migrations.add_mineru_categories --apply &&
+        python -m app.migrations.add_mineru_workspace --apply &&
+        python -m app.agent.rag.mineru_rag.migrations.add_category_name_unique --apply &&
+        python -m app.notifications.migrations.add_displayed_at --apply &&
+        python -m app.notifications.migrations.expand_categories_ops --apply &&
+        python -m app.migrations.restore_asset_urls_in_messages --apply &&
+        python -m app.migrations.seed_default_admin --apply
+
+  backend:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      args:
+        UV_DEFAULT_INDEX: https://mirrors.aliyun.com/pypi/simple
+    ports:
+      - "8000:8000"
+    # ../.env（backend 根）透传 LLM key 等密钥；environment 优先级高于 env_file，
+    # 故下方仅覆盖容器内拓扑相关地址
+    env_file:
+      - ../.env
+    environment:
+      DATABASE_URL: mysql+aiomysql://root:root@mysql:3306/rbac?charset=utf8mb4
+      REDIS_HOST: redis
+      # 限流 Redis 独立 URI（.env 显式 localhost 会透传进容器，须覆盖指向内网 redis；
+      # db=1 保持 .env 语义：限流键与主业务 db0 隔离）
+      RATE_LIMIT_REDIS_URI: redis://redis:6379/1
+      # 算子服务（operator，宿主 :8005）——config 默认 localhost 容器内不可达，
+      # 须指向宿主 LAN IP（用户环境 operator 实跑 192.168.139.45:8005）
+      OPERATOR_BASE_URL: http://192.168.139.45:8005
+      # Milvus/MinerU 容器内拓扑地址（覆盖 config.py 的 localhost 默认值）
+      MILVUS_URI: http://milvus:19530
+      MINERU_BASE_URL: http://mineru:8000
+    volumes:
+      - bcd-app-data:/app/app/data
+      - bcd-logs:/app/logs
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      # 弱依赖：只保证启动顺序不等 healthy——Milvus/MinerU 宕机 backend 照常起
+      # （/ready 故意不 ping 二者防雪崩；RAG/文档解析各自降级）
+      milvus:
+        condition: service_started
+      mineru:
+        condition: service_started
+
+volumes:
+  bcd-mysql-data:
+  bcd-redis-data:
+  bcd-app-data:
+  bcd-logs:
+  bcd-milvus:

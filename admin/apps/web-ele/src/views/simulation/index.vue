@@ -16,7 +16,10 @@ import CoaRequestDialog from './components/CoaRequestDialog.vue';
 import JudgmentTimeline from './components/JudgmentTimeline.vue';
 import ReportDialog from './components/ReportDialog.vue';
 import SituationPanel from './components/SituationPanel.vue';
-import { useSimulationFeed } from './composables/useSimulationFeed';
+import {
+  TASK_COMPLETE_REJECTED_MSG,
+  useSimulationFeed,
+} from './composables/useSimulationFeed';
 
 /**
  * 指控平台仿真页：剧本推航迹（backend app/simulation）→ 研判链推卡 →
@@ -129,8 +132,12 @@ async function onDispatchCoa(plan: SimulationApi.CoaPlanPayload) {
 async function onCompleteTaskFromPanel() {
   try {
     await feed.completeTask();
-  } catch {
-    // 全局响应拦截器弹错（预校验失败 400/404 等）；生成态已复位可重试
+  } catch (e) {
+    // 全局响应拦截器弹错（预校验失败 400/404 等）；composable 防御分支
+    // （ok 非 true，本地 throw 无拦截器提示）兜底 toast；生成态已复位可重试
+    if (e instanceof Error && e.message === TASK_COMPLETE_REJECTED_MSG) {
+      ElMessage.error(e.message);
+    }
   }
 }
 

@@ -491,12 +491,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     common_count = len(common_tools)
 
     # ============ 前端 UI 控制工具（需求二十三，main agent 专用）============
-    try:
-        from app.agent.tool import FRONTEND_TOOLS
-        frontend_tools = list(FRONTEND_TOOLS)
-    except Exception:
-        logger.exception("frontend ui tools import failed; agent will start without them")
-        frontend_tools = []
+    # [临时裁剪] ui_* 工具暂下线（仅注释不删除；恢复 = 还原下方 try 块并删除空列表）。
+    # 变量级清空：supervisor/flat/MCP 降级三分支的引用点全部自动生效，拼装行零改动
+    # try:
+    #     from app.agent.tool import FRONTEND_TOOLS
+    #     frontend_tools = list(FRONTEND_TOOLS)
+    # except Exception:
+    #     logger.exception("frontend ui tools import failed; agent will start without them")
+    #     frontend_tools = []
+    frontend_tools: list = []
 
     # ============ 子代理入口工具（route_to_*）============
     # v2.1 supervisor 模式核心：主 agent 仅通过这些工具委派专家
@@ -507,9 +510,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         )
         subagent_tools = [route_to_rag_search]
         # weather 子代理（supervisor 模式专用；flat 模式 weather 工具已在 common_tools）
-        if settings.agent_routing_mode == "supervisor":
-            from app.agent.subagent.weather.tools import route_to_weather
-            subagent_tools.append(route_to_weather)
+        # [临时裁剪] route_to_weather 暂下线（连 if 行一起注释——体内只剩
+        # 注释会成空块 SyntaxError；恢复 = 还原下方三行）
+        # if settings.agent_routing_mode == "supervisor":
+        #     from app.agent.subagent.weather.tools import route_to_weather
+        #     subagent_tools.append(route_to_weather)
     except Exception:
         logger.exception(
             "subagent tools import failed; agent will start without them"
@@ -517,13 +522,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         subagent_tools = []
 
     # 海防咨询工具（独立 try：挂了不拖垮 rag/weather 子代理）
-    try:
-        from app.agent.subagent.maritime.tools import route_to_maritime_consult
-        subagent_tools.extend([route_to_maritime_consult])
-    except Exception:
-        logger.exception(
-            "maritime tools import failed; agent will start without them"
-        )
+    # [临时裁剪] route_to_maritime_consult 暂下线（仅注释不删除；恢复 = 还原下方块）
+    # try:
+    #     from app.agent.subagent.maritime.tools import route_to_maritime_consult
+    #     subagent_tools.extend([route_to_maritime_consult])
+    # except Exception:
+    #     logger.exception(
+    #         "maritime tools import failed; agent will start without them"
+    #     )
 
     # 处置方案生成工具（独立 try：凭态势 id 调方案智能体，挂了不拖垮前三者）
     try:
@@ -534,27 +540,63 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             "coa_agent tools import failed; agent will start without it"
         )
 
+    # 手工单目标研判工具（独立 try：op_intent/op_threat 算子 HTTP 工具，
+    # 按名单 import；旧 op_situation_synthesis 已删除，综合研判走下方
+    # route_to_situation_agent）
+    operator_tools: list = []
+    try:
+        from app.agent.tool.operators import op_intent, op_threat
+        operator_tools = [op_intent, op_threat]
+    except Exception:
+        logger.exception(
+            "operator tools import failed; agent will start without them"
+        )
+
+    # 态势智能体路由工具（独立 try：situation_agent 包「算子+LLM」综合研判）
+    situation_tools: list = []
+    try:
+        from app.agent.subagent.situation_agent.tools import (
+            route_to_situation_agent,
+        )
+        situation_tools = [route_to_situation_agent]
+    except Exception:
+        logger.exception(
+            "situation agent tool import failed; agent will start without it"
+        )
+
 
     subagent_count = len(subagent_tools)
 
     try:
-        from app.agent.mcp.client import tools_context
+        # [临时裁剪] MCP server 子进程启动关闭（仅注释不删除；恢复 = 还原
+        # 下方 import 行并删除 noop 顶替）。noop 空上下文管理器同名遮蔽：
+        # async with 行与体内 200+ 行缩进零改动，mcp_tools 恒为 []，
+        # supervisor/flat/日志 len() 引用全部安全，except 降级分支永不触发
+        # from app.agent.mcp.client import tools_context
+
+        @asynccontextmanager
+        async def tools_context():
+            yield []
 
         async with tools_context() as mcp_tools:
             # v2.1 按路由模式装配主 agent 工具
             if settings.agent_routing_mode == "supervisor":
-                # supervisor 模式：主 agent 仅 time + 4 route_to_* + op_coa + 前端 UI 控制 + MCP
+                # supervisor 模式（当前裁剪态）：time + route_to_rag_search/
+                # route_to_coa/route_to_situation_agent + op_intent/op_threat
+                # （ui_*/weather/maritime_consult/MCP 临时裁剪）
                 from app.agent.tool.time import get_current_time
                 main_tools = (
                     [get_current_time]
                     + frontend_tools
                     + list(subagent_tools)
                     + list(mcp_tools)
+                    + list(operator_tools)
+                    + list(situation_tools)
                 )
                 # supervisor 模式不挂 rag/mineru/common（下沉到 inner agent）
                 logger.info(
-                    "agent mode=supervisor, main_tools=%d (time+routes+coa+mcp=%d, "
-                    "submerged rag=%d mineru=%d common=%d)",
+                    "agent mode=supervisor, main_tools=%d (time+routes+operators"
+                    "+situation+mcp=%d, submerged rag=%d mineru=%d common=%d)",
                     len(main_tools), len(mcp_tools),
                     rag_count, mineru_count, common_count,
                 )
@@ -568,6 +610,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     + common_tools
                     + subagent_tools
                     + frontend_tools
+                    + operator_tools
+                    + situation_tools
                 )
                 logger.info(
                     "agent mode=flat, tools=%d (mcp=%d, rag=%d, mineru=%d, common=%d, subagent=%d)",
@@ -755,7 +799,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 from app.agent.tool.time import get_current_time
                 all_tools = (
                     [get_current_time] + frontend_tools + list(subagent_tools)
-                    + coa_tools
+                    + list(operator_tools) + list(situation_tools)
                 )
             else:
                 all_tools = (
