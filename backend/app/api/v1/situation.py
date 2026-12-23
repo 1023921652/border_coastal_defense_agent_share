@@ -6,16 +6,17 @@
 + suggestions）。结果经 ``POST /api/v1/c2/coa-result`` 端点回流（c2
 客户端推送入 /api/v1/c2/state，admin 轮询展示）。
 
-任务链（6.4/6.5）：
+任务链（6.4/6.5，2026-12-23 6.4 修订：agent_tasks 表退役，任务链归一
+situation_cards）：
 - ``POST /api/v1/agent/coa-post`` 方案任务下发——指控员下发任务时调用
   （无论是否调整过 3.3 推送的方案）。**taskId 由指控侧生成**（admin
-  本地取号 1~9999 循环 / 真实指控系统自有编号体系），backend 按 taskId
-  upsert 落库（同 taskId 重推覆盖，report 列保留）+ override 落库（含
-  taskId 审计）+ c2 客户端回环推三键帧刷新大屏（失败仅 WARN——DB 是
-  真相源）。
-- ``GET /api/v1/agent/task-complete?taskId=`` 任务终结通知（预校验任务
-  存在 404 快速失败后 fire-and-forget 激活文书与报告生成智能体，简报
-  经 report_result 帧回流 admin 模态框）。
+  本地取号 1~9999 循环 / 真实指控系统自有编号体系），backend 按
+  situation_id 定位卡行更新 **task_id + coa_override_json**（含 taskId
+  审计；换 taskId 重推条件清简报列）。**不回环推帧**——大屏刷新由
+  admin 提交成功后本地写帧承担。
+- ``GET /api/v1/agent/task-complete?taskId=`` 任务终结通知（按 task_id
+  查卡预校验 404 快速失败后 fire-and-forget 激活文书与报告生成智能体，
+  简报回填卡行 report_md，经 report_result 帧回流 admin 模态框）。
 - ``POST /api/v1/agent/situation/report-review`` 专家评审回传——针对该
   态势实际下发的处置方案逐目标评合理性，整包同行覆盖 expert_review 列。
 - ``GET /api/v1/agent/situation/{sid}/coa`` 回读方案与已评审内容（评审
@@ -43,14 +44,12 @@ from pydantic import (
     model_validator,
 )
 
-from app.core.time import now_bj_naive
 from app.simulation.schemas import TargetPlanPush
 from app.situation.repository import (
+    get_card_by_task_id,
     get_coa_record,
-    get_task,
     update_coa_override,
     update_expert_review,
-    upsert_task,
 )
 
 logger = logging.getLogger(__name__)
@@ -145,7 +144,8 @@ class CoaPostIn(BaseModel):
 
     targetPlans 与算子输出/coa-result 帧/override 落库四处同构
     （TargetPlanPush 逐项校验，不合规 422→信封 40001）。幂等：同 taskId
-    重推覆盖，简报表列保留。
+    重推覆盖（卡行简报列保留）；换 taskId 重推清旧简报（repository 条件
+    清列，防旧任务简报串新任务）。
     """
 
     taskId: str = Field(min_length=1, max_length=64)
@@ -175,15 +175,13 @@ class CoaPostIn(BaseModel):
 async def coa_post_http(payload: CoaPostIn) -> dict:
     """方案任务下发（免鉴权，须部署层网络隔离）。
 
-    三步（落库失败 500 不静默，对齐任务链铁律）：
-    ① override 落库（含 taskId 审计；卡片行不存在 404——态势可能已被
-       顶替）；
-    ② agent_tasks 按 taskId upsert（plan_json 三键，简报取材真相源；
-       同 taskId 重推覆盖 plan_json/create_time，report_md/report_at
-       保留——简报对既往执行负责）；
-    ③ c2 客户端回环推 coa-result 三键帧入 state（大屏刷新；复用端点
-       归一化/createTime 盖章/幂等短路；失败仅 WARN——DB 是真相源，
-       下一拍轮询自然刷新）。
+    两步（落库失败 500 不静默，对齐任务链铁律）：
+    ① 预校验卡行存在（404——态势可能已被顶替）；
+    ② 按 situation_id 定位卡行更新 **task_id + coa_override_json**（含
+       taskId 审计；换 taskId 重推条件清简报列，同 taskId 幂等重推保留
+       ——简报对既往执行负责）。
+    大屏刷新由 admin 提交成功后本地写帧承担（backend 不回环推
+    coa-result——6.4 修订，接口语义收敛为纯落库）。
     """
     sid = payload.situationId
     try:
@@ -201,21 +199,10 @@ async def coa_post_http(payload: CoaPostIn) -> dict:
         "headline": payload.headline,
         "targetPlans": target_plans,
     }
-    plan_json = {
-        "situationId": sid,
-        "headline": payload.headline,
-        "targetPlans": target_plans,
-    }
     try:
-        ok = await update_coa_override(sid, override)
+        ok = await update_coa_override(sid, override, payload.taskId)
         if not ok:
             raise RuntimeError("override 写入未命中行")
-        await upsert_task(
-            task_id=payload.taskId,
-            situation_id=sid,
-            plan_json=plan_json,
-            create_time=now_bj_naive(),
-        )
     except Exception:  # noqa: BLE001 —— 落库是本端点核心语义
         logger.exception("[situation-http] coa_post 落库失败 taskId=%s sid=%s",
                          payload.taskId, sid)
@@ -225,17 +212,6 @@ async def coa_post_http(payload: CoaPostIn) -> dict:
         "[situation-http] coa_post taskId=%s sid=%s headline=%s tasks=%d caller=anonymous",
         payload.taskId, sid, payload.headline, len(target_plans),
     )
-
-    # 延迟 import 断环（同 coa_request_http）：回环推帧刷新大屏（失败仅 WARN）
-    from app.c2 import client as c2
-
-    frame = {"situationId": sid, "headline": payload.headline,
-             "targetPlans": target_plans}
-    if not await c2.push_coa_result(frame):
-        logger.warning(
-            "[situation-http] coa-post 帧推送失败（写库已成功）taskId=%s sid=%s",
-            payload.taskId, sid,
-        )
     return {"ok": True}
 
 
@@ -246,17 +222,18 @@ async def coa_post_http(payload: CoaPostIn) -> dict:
 async def task_complete_http(taskId: str = Query(min_length=1, max_length=64)) -> dict:
     """任务终结通知（指控平台语义：GET 传送 taskId 通知任务执行完成；免鉴权）。
 
-    admin 仿真页「任务终结」按钮入口。预校验（任务不存在 404 快速失败）
-    后 create_task fire-and-forget 激活文书与报告生成智能体（取任务定稿
-    方案 + 关联卡 + 各目标历史航迹 → 简报 md → 回填 → report_result 帧回流
-    admin 简报模态框）。service 层 in-flight 去重，本端点对重复终结恒返 ok。
+    admin 仿真页「任务终结」按钮入口。预校验（按 task_id 查卡不存在 404
+    快速失败）后 create_task fire-and-forget 激活文书与报告生成智能体
+    （取卡行定稿方案 override ?? structured + 各目标历史航迹 → 简报 md →
+    回填卡行 report_md → report_result 帧回流 admin 简报模态框）。
+    service 层 in-flight 去重，本端点对重复终结恒返 ok。
     """
     tid = taskId.strip()
     if not tid:
         raise HTTPException(status_code=422, detail="taskId 不能为空")
 
     try:
-        task = await get_task(tid)
+        task = await get_card_by_task_id(tid)
     except Exception:  # noqa: BLE001 —— 预校验查询故障走 500（快速失败）
         logger.exception("[situation-http] task-complete 预校验查询失败 taskId=%s", tid)
         raise HTTPException(status_code=500, detail="任务查询失败，请稍后重试")

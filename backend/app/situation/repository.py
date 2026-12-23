@@ -12,10 +12,10 @@
 - get_coa_record：按态势 id 取整行方案相关字段（含 structured / override）
 - update_coa：处置指令回填（targets-only 结构化载荷，同 situation_id 后写赢；
   coa_md 列已停用——md 方案文本废除，列保留免迁移不读写）
-- update_coa_override：指挥员修改后方案回写（同行覆盖 override 列）
-- upsert_task：任务推送落库（V1.0 6.4：taskId 指控侧携带，backend 回显不取号）
-- get_task：按 taskId 取整行任务（task-complete 预校验/简报取材）
-- update_task_report：任务简报回填（agent_tasks.report_md 后写赢）
+- update_coa_override：coa-post 定稿回写（6.4 修订：task_id + override
+  同行覆盖；换 taskId 重推条件清简报列防旧简报串新任务）
+- get_card_by_task_id：按 taskId 取卡（task-complete 预校验/简报取材）
+- update_card_report：任务简报回填（卡行 report_md 后写赢）
 - update_expert_review：专家评审回写（打分+纠错标注，同行覆盖）
 
 态势 id 语义：1~9999 纯数字（V1.0 契约 3.1.4 口径；16 位 hex 对值班员
@@ -33,13 +33,13 @@ from __future__ import annotations
 import logging
 from datetime import datetime
 
-from sqlalchemy import select, text, update
+from sqlalchemy import case, select, text, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 
 from app.core.config import settings
 from app.core.time import now_bj_naive
 from app.db.mysql.session import async_session_factory
-from app.situation.models import AgentTaskRecord, SituationCardRecord
+from app.situation.models import SituationCardRecord
 
 logger = logging.getLogger(__name__)
 
@@ -68,7 +68,8 @@ async def save_card(card: dict) -> None:
 
     卡片为 V1.0 3.1.5 新契约（situationId/createTime 键，无 priority）。
     撞 unique(situation_id)（号池 wrap 复用槽位 / 并发取号）→ 整行覆盖：
-    新态势顶替旧态势，coa_md/coa_generated_at 置 NULL——旧方案不得串到新态势。
+    新态势顶替旧态势，coa_md/coa_generated_at/task_id/report 列置 NULL
+    ——旧方案与旧任务简报不得串到新态势。
     """
     sid = card.get("situationId") or ""
     if not sid:
@@ -119,6 +120,9 @@ async def save_card(card: dict) -> None:
         coa_structured_json=None,
         coa_override_json=None,
         coa_override_at=None,
+        task_id=None,
+        report_md=None,
+        report_generated_at=None,
         expert_review=None,
         expert_reviewed_at=None,
     )
@@ -132,6 +136,9 @@ async def save_card(card: dict) -> None:
         coa_structured_json=None,
         coa_override_json=None,
         coa_override_at=None,
+        task_id=None,
+        report_md=None,
+        report_generated_at=None,
         expert_review=None,
         expert_reviewed_at=None,
     )
@@ -276,87 +283,111 @@ async def update_coa(situation_id: str, structured: dict) -> bool:
     return bool(result.rowcount)
 
 
-async def update_coa_override(situation_id: str, override: dict) -> bool:
-    """指挥员修改后方案回写（同行覆盖 coa_override_json / coa_override_at）。
+async def update_coa_override(situation_id: str, override: dict, task_id: str) -> bool:
+    """coa-post 定稿回写（6.4 修订：task_id + override 同行覆盖）。
 
-    不存在行返 False（caller 走 404）。多次提交同行覆盖（后写赢）。
+    不存在行返 False（caller 走 404）。多次提交同行覆盖（后写赢）；
+    **换 taskId 重推条件清简报列**（同 taskId 幂等重推保留——简报对既往
+    执行负责）：同一张卡先后下发 taskId=A（简报已落）再下发 taskId=B，
+    A 的简报不得串到 B。
+
+    实现取「事务内先读旧行 task_id 再 UPDATE」而非单条 SQL 级 CASE：
+    SQLAlchemy .values() 生成的 SET 子句按列序重排不保参数序，且 MySQL
+    单表 UPDATE 的 SET 从左到右求值（非标准 SQL 全取旧值）——CASE 引用
+    的 task_id 若被排在赋新值之后则恒真、简报永不清（真库实测双重踩坑）。
     """
     async with async_session_factory() as s:
-        result = await s.execute(
-            update(SituationCardRecord)
-            .where(
-                SituationCardRecord.situation_id == situation_id,
-                SituationCardRecord.enterprise_id == settings.tracks_system_tenant_id,
+        async with s.begin():
+            # 取 (id, 旧 task_id)：行不存在 → row None 返 False；行存在但
+            # task_id=NULL（首次下发）是合法态，不得误判行缺席
+            row = (
+                await s.execute(
+                    select(SituationCardRecord.id, SituationCardRecord.task_id).where(
+                        SituationCardRecord.situation_id == situation_id,
+                        SituationCardRecord.enterprise_id == settings.tracks_system_tenant_id,
+                    )
+                )
+            ).first()
+            if row is None:
+                return False
+            keep_report = row[1] == task_id
+            await s.execute(
+                update(SituationCardRecord)
+                .where(
+                    SituationCardRecord.situation_id == situation_id,
+                    SituationCardRecord.enterprise_id == settings.tracks_system_tenant_id,
+                )
+                .values(
+                    coa_override_json=override,
+                    coa_override_at=now_bj_naive(),
+                    task_id=task_id,
+                    report_md=(
+                        SituationCardRecord.report_md if keep_report else None
+                    ),
+                    report_generated_at=(
+                        SituationCardRecord.report_generated_at if keep_report else None
+                    ),
+                )
             )
-            .values(coa_override_json=override, coa_override_at=now_bj_naive())
-        )
-        await s.commit()
-    return bool(result.rowcount)
+    return True
 
 
-async def upsert_task(
-    task_id: str, situation_id: str, plan_json: dict, create_time: datetime
-) -> None:
-    """任务推送落库（V1.0 6.4：POST /api/v1/agent/task）。
+async def get_card_by_task_id(task_id: str) -> dict | None:
+    """按 taskId 取卡整行（任务终结预校验 + 简报取材共用）；不存在返 None。
 
-    taskId 指控侧携带（backend 校验回显不取号）；同 taskId 重推覆盖
-    situation_id/plan_json/create_time（幂等），report_md/report_at 保留
-    ——简报对既往执行负责。失败抛 SQLAlchemyError 由 caller 决策
-    （端点 500：任务落库是本端点核心语义）。
-    """
-    stmt = mysql_insert(AgentTaskRecord).values(
-        enterprise_id=settings.tracks_system_tenant_id,
-        task_id=task_id,
-        situation_id=situation_id,
-        plan_json=plan_json,
-        create_time=create_time,
-    )
-    stmt = stmt.on_duplicate_key_update(
-        situation_id=stmt.inserted.situation_id,
-        plan_json=stmt.inserted.plan_json,
-        create_time=stmt.inserted.create_time,
-    )
-    async with async_session_factory() as s:
-        await s.execute(stmt)
-        await s.commit()
-
-
-async def get_task(task_id: str) -> dict | None:
-    """按 taskId 取整行任务；不存在返 None。
-
-    task-complete 预校验（404 快速失败）与简报取材（plan_json/situation_id）共用。
+    task_id 非唯一（普通索引）——同 taskId 理论落多行时取最新（id 倒序
+    LIMIT 1）。简报取材字段一次取全：plan=override??structured 由 caller
+    决定优先级，headline 从 card_json 取（畸形时 caller 降级空标题）。
     """
     async with async_session_factory() as s:
         row = await s.scalar(
-            select(AgentTaskRecord).where(
-                AgentTaskRecord.task_id == task_id,
-                AgentTaskRecord.enterprise_id == settings.tracks_system_tenant_id,
+            select(SituationCardRecord)
+            .where(
+                SituationCardRecord.task_id == task_id,
+                SituationCardRecord.enterprise_id == settings.tracks_system_tenant_id,
             )
+            .order_by(SituationCardRecord.id.desc())
+            .limit(1)
         )
     if not row:
         return None
     return {
         "task_id": row.task_id,
         "situation_id": row.situation_id,
-        "plan_json": dict(row.plan_json) if row.plan_json else None,
-        "create_time": row.create_time,
+        "card_json": dict(row.card_json) if row.card_json else None,
+        "coa_override_json": (
+            dict(row.coa_override_json) if row.coa_override_json else None
+        ),
+        "coa_structured_json": (
+            dict(row.coa_structured_json) if row.coa_structured_json else None
+        ),
         "report_md": row.report_md,
     }
 
 
-async def update_task_report(task_id: str, report_md: str) -> bool:
-    """任务简报回填（agent_tasks 同行后写赢，report_md + report_at 一并写）。
+async def update_card_report(task_id: str, report_md: str) -> bool:
+    """任务简报回填（卡行 report_md + report_generated_at 后写赢）。
 
     不存在行返 False（caller 只 WARN——简报已生成，推送不因落库失败阻塞）。
+    task_id 非唯一理论多行时只更新最新一行——原生 SQL ORDER BY id DESC
+    LIMIT 1 防互踩（SQLAlchemy update() 构造器不支持 order_by/limit 链式，
+    曾 AttributeError 致回填静默失败，e2e 实测踩坑；同 new_situation_id
+    原生 SQL 先例）。
     """
     async with async_session_factory() as s:
         result = await s.execute(
-            update(AgentTaskRecord)
-            .where(
-                AgentTaskRecord.task_id == task_id,
-                AgentTaskRecord.enterprise_id == settings.tracks_system_tenant_id,
-            )
-            .values(report_md=report_md, report_at=now_bj_naive())
+            text(
+                "UPDATE situation_cards SET report_md = :md, "
+                "report_generated_at = :ts "
+                "WHERE task_id = :tid AND enterprise_id = :eid "
+                "ORDER BY id DESC LIMIT 1"
+            ),
+            {
+                "md": report_md,
+                "ts": now_bj_naive(),
+                "tid": task_id,
+                "eid": settings.tracks_system_tenant_id,
+            },
         )
         await s.commit()
     return bool(result.rowcount)

@@ -561,6 +561,7 @@ async def run_maritime_direct_loop() -> None:
                 continue
             try:
                 n = await _direct_round()
+                await asyncio.sleep(10)
             except Exception:  # noqa: BLE001 —— 绝不阻塞下一轮
                 logger.warning("[direct] 直连研判轮失败（下一轮自然重试）", exc_info=True)
                 continue

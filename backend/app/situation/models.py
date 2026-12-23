@@ -10,9 +10,11 @@
   卡片无 priority，全局威胁等级由 card_json.synthesis 确定性承载
 - coa_md / coa_generated_at 可空：方案与态势的关联 = 同行回填（后写赢），
   未生成过方案的两列为 NULL；槽位被新态势顶替时一并置空
+- task_id（6.4 修订）：指控下发任务时 coa-post 按 situation_id 定位本表
+  行更新 task_id + coa_override_json；任务终结与简报链路按 task_id 查卡，
+  简报回填本表 report_md（agent_tasks 表已删除，drop_agent_tasks 迁移）
 - expert_review 可空：专家评审（打分+逐目标合理性判定）同行后写赢，
-  槽位顶替时置空；任务简报已随 V1.0 任务链改挂 agent_tasks（taskId
-  关联），本表 report 列退役不读写（存量列免迁移保留）
+  槽位顶替时置空
 - 主查询路径：(enterprise_id, created_at) 按时间倒序
 
 时区约定：所有 DateTime 列存北京墙上时间 naive（项目 v3.0 约定）。
@@ -100,8 +102,19 @@ class SituationCardRecord(Base):
         DateTime, nullable=True, comment="修改后方案最近一次提交时刻",
     )
 
-    # 任务简报回填列已随任务链改挂 agent_tasks（taskId 关联）退役：
-    # 列保留免迁移不读写（简报真相源在任务表 report_md）
+    # 任务链列（6.4 修订：agent_tasks 退役，任务链归一卡上）
+    # 指控下发任务 id（coa-post 写入；换 taskId 重推时 update_coa_override
+    # 条件清简报列防旧简报串新任务；槽位顶替时 save_card 置 NULL）
+    task_id: Mapped[str | None] = mapped_column(
+        String(64), nullable=True, index=True,
+        comment="最近下发的任务 id（指控侧生成；NULL=未下发）",
+    )
+    report_md: Mapped[str | None] = mapped_column(
+        Text, nullable=True, comment="任务简报 markdown（NULL=未生成）",
+    )
+    report_generated_at: Mapped[datetime | None] = mapped_column(
+        DateTime, nullable=True, comment="任务简报最近一次生成时间",
+    )
 
     # 专家评审（指挥端模态框打分与纠错标注回传；同行覆盖）
     expert_review: Mapped[dict[str, Any] | None] = mapped_column(
@@ -109,55 +122,4 @@ class SituationCardRecord(Base):
     )
     expert_reviewed_at: Mapped[datetime | None] = mapped_column(
         DateTime, nullable=True, comment="专家评审最近一次提交时刻",
-    )
-
-
-class AgentTaskRecord(Base):
-    """处置任务记录（agent_tasks 表，V1.0 6.4 任务链）。
-
-    生命周期：指控员下发任务 → POST /api/v1/agent/task 按 taskId upsert
-    （指控侧取号，backend 校验回显不生成）→ 任务执行完毕 → GET
-    /api/v1/agent/task-complete?taskId= → 文书与报告生成智能体产简报 →
-    report_md 同行后写赢 → report_result 帧回流指挥端。
-
-    - task_id 由指控载荷携带（PK，同 taskId 重推覆盖 plan_json/create_time，
-      report 列保留——简报对既往执行负责）
-    - plan_json 为实际下发的任务定稿（算子方案六键，含值班员指令追加段）
-    - situation_id 关联 situation_cards（经它取关联态势卡材料）
-    - 租户恒系统租户（后台链路产出，镜像 situation_cards 铁律）
-    """
-
-    __tablename__ = "agent_tasks"
-
-    id: Mapped[int] = mapped_column(
-        BigInteger, primary_key=True, autoincrement=True,
-    )
-    enterprise_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
-
-    # 指控侧生成的任务号（业务主键；1~64 字符）
-    task_id: Mapped[str] = mapped_column(
-        String(64), nullable=False, unique=True, comment="任务 id（指控侧生成）",
-    )
-    situation_id: Mapped[str] = mapped_column(
-        String(16), nullable=False, comment="关联态势 id（situation_cards.situation_id）",
-    )
-
-    # 任务定稿方案（POST /agent/task 载荷 plan 原文：headline/summary/
-    # targetPlans/timeline/resourceUsage/planText）
-    plan_json: Mapped[dict[str, Any]] = mapped_column(
-        JSON, nullable=False, comment="实际下发的任务定稿方案",
-    )
-    create_time: Mapped[datetime] = mapped_column(
-        DateTime, nullable=False, comment="任务下发时刻（指控侧 createTime）",
-    )
-
-    # 任务简报（task-complete 后文书与报告生成智能体产出；同行后写赢）
-    report_md: Mapped[str | None] = mapped_column(
-        Text, nullable=True, comment="任务简报 markdown（NULL=未生成）",
-    )
-    report_at: Mapped[datetime | None] = mapped_column(
-        DateTime, nullable=True, comment="简报最近一次生成时间",
-    )
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime, default=now_bj_naive, nullable=False,
     )

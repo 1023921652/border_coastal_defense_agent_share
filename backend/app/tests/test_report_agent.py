@@ -51,7 +51,8 @@ CARD = {
     "degradedTargets": [],
 }
 
-# 任务定稿方案（agent_tasks.plan_json：coa-post 落库三键，tasks 新契约）
+# 任务定稿方案（卡行 coa_override_json 的方案部分：coa-post 落库，
+# tasks 新契约；format_plan 只取 headline/targetPlans，taskId 审计键静默忽略）
 PLAN = {
     "situationId": SID,
     "headline": "T-17,T-21的处置方案",
@@ -86,15 +87,16 @@ HISTORY_T17 = {
     ],
 }
 
-# 任务表整行（agent_tasks，get_task 返回形状）
-TASK = {
+# 卡整行（situation_cards，get_card_by_task_id 返回形状——agent_tasks 已退役，
+# 任务链归一卡上）：plan 取 coa_override_json ?? coa_structured_json
+# （override=coa-post 定稿版），headline 同行 card_json 取
+TASK_CARD_ROW = {
     "task_id": TID,
     "situation_id": SID,
-    "plan_json": PLAN,
-    "create_time": "2026-11-20 15:10:00",
+    "card_json": CARD,
+    "coa_override_json": PLAN,
+    "coa_structured_json": None,
     "report_md": None,
-    "report_at": None,
-    "enterprise_id": 1,
 }
 
 
@@ -211,17 +213,16 @@ class TestPlanRender:
 def _install_service_mocks(
     monkeypatch,
     *,
-    task="unset",
-    card="unset",
+    card_row="unset",
     history=None,
     invoke="ok",
     fail_publish=False,
 ):
-    """mock service 命名空间（get_task / get_card_by_uuid / c2 航迹与推送 /
-    ainvoke_report_agent / update_task_report）。
+    """mock service 命名空间（get_card_by_task_id / c2 航迹与推送 /
+    ainvoke_report_agent / update_card_report）。
 
-    task："unset"→TASK；None→查不到；Exception→DB 故障；dict→无方案等变体。
-    card："unset"→CARD；None→关联卡缺席（降级空标题）。
+    card_row："unset"→TASK_CARD_ROW；None→任务不存在；Exception→DB 故障；
+    dict→无方案 / card_json 畸形等变体。
     history：aget_target_history 返回值（None=拉取失败降级）。
     invoke："ok"→REPORT_MD；Exception→抛；callable→直挂原函数（捕获/门控型）。
     fail_publish：推送返 False。
@@ -229,18 +230,12 @@ def _install_service_mocks(
     published = []
     updates = []
 
-    the_task = TASK if task == "unset" else task
-    the_card = CARD if card == "unset" else card
+    the_row = TASK_CARD_ROW if card_row == "unset" else card_row
 
-    async def fake_task(tid):
-        if isinstance(the_task, Exception):
-            raise the_task
-        return the_task
-
-    async def fake_card(sid):
-        if isinstance(the_card, Exception):
-            raise the_card
-        return the_card
+    async def fake_card_row(tid):
+        if isinstance(the_row, Exception):
+            raise the_row
+        return the_row
 
     async def fake_history(uuid, last_minutes=5):
         return history
@@ -264,18 +259,17 @@ def _install_service_mocks(
         updates.append((tid, md))
         return True
 
-    monkeypatch.setattr(svc, "get_task", fake_task)
-    monkeypatch.setattr(svc, "get_card_by_uuid", fake_card)
+    monkeypatch.setattr(svc, "get_card_by_task_id", fake_card_row)
     monkeypatch.setattr(c2_mod, "aget_target_history", fake_history)
     monkeypatch.setattr(c2_mod, "push_report_result", fake_push)
     monkeypatch.setattr(svc, "ainvoke_report_agent", fake_invoke)
-    monkeypatch.setattr(svc, "update_task_report", fake_update)
+    monkeypatch.setattr(svc, "update_card_report", fake_update)
     return published, updates
 
 
 class TestGenerateAndDispatch:
     async def test_task_not_found_publishes_error_frame(self, monkeypatch):
-        published, updates = _install_service_mocks(monkeypatch, task=None)
+        published, updates = _install_service_mocks(monkeypatch, card_row=None)
         await svc.generate_and_dispatch(TID)
         assert len(published) == 1
         frame = published[0]
@@ -287,32 +281,38 @@ class TestGenerateAndDispatch:
 
     async def test_task_db_failure_publishes_error_frame(self, monkeypatch):
         published, _ = _install_service_mocks(
-            monkeypatch, task=RuntimeError("db down")
+            monkeypatch, card_row=RuntimeError("db down")
         )
         await svc.generate_and_dispatch(TID)  # 永不抛
         assert published[0].get("error") and "任务查询失败" in published[0]["error"]
 
     async def test_no_plan_publishes_error_frame(self, monkeypatch):
         published, _ = _install_service_mocks(
-            monkeypatch, task=dict(TASK, plan_json=None),
+            monkeypatch,
+            card_row=dict(TASK_CARD_ROW, coa_override_json=None,
+                          coa_structured_json=None),
         )
         await svc.generate_and_dispatch(TID)
         assert len(published) == 1
         assert "无定稿方案" in published[0]["error"]
 
-    async def test_card_failure_degrades_empty_headline(self, monkeypatch):
-        """关联卡查询失败不阻断简报（降级空标题）。"""
+    async def test_malformed_card_json_degrades_empty_headline(self, monkeypatch):
+        """card_json 畸形（NULL/非 dict）降级空标题，简报不阻断。"""
         received = []
 
         async def capture_invoke(tracks_md, plan_text, headline):
             received.append(headline)
             return REPORT_MD
 
-        _install_service_mocks(
-            monkeypatch, card=RuntimeError("db down"), invoke=capture_invoke
-        )
-        await svc.generate_and_dispatch(TID)  # 不抛、不走 error 帧
-        assert received == [""]
+        for junk in (None, "broken"):
+            _install_service_mocks(
+                monkeypatch,
+                card_row=dict(TASK_CARD_ROW, card_json=junk),
+                invoke=capture_invoke,
+            )
+            await svc.generate_and_dispatch(TID)  # 不抛、不走 error 帧
+            assert received[-1] == ""
+        assert received == ["", ""]
 
     async def test_llm_failure_publishes_error_frame(self, monkeypatch):
         published, updates = _install_service_mocks(

@@ -51,6 +51,16 @@ function nextTaskId(): string {
   return String(seq);
 }
 
+/** 本地帧时刻（YYYY-MM-DD HH:MM:SS，与服务端收帧盖章格式一致——
+ * coa-post 不再回环推帧，本地写帧时自盖 createTime） */
+function formatBjTime(d: Date): string {
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  return (
+    `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ` +
+    `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
+  );
+}
+
 export function useSimulationFeed() {
   // --- 轮询链路 ---
   const status = ref<FeedStatus>('idle');
@@ -86,8 +96,6 @@ export function useSimulationFeed() {
   const lastCoaSid = ref<null | string>(null);
   /** 刚回流待弹框的 sid（消费后置回 null，防同帧重复触发） */
   const coaArrivedSid = ref<null | string>(null);
-  /** coa-post 回环帧抑制键集合（sid|headline）：下发方刚确认过，回环帧不弹框 */
-  const suppressedCoaKeys = new Set<string>();
 
   // --- 任务链闭环（下发任务 → 任务终结 → 简报帧；均按 taskId 索引） ---
   /** 最近下发任务的 taskId（本地取号、POST /agent/coa-post 落库；任务终结按键） */
@@ -181,15 +189,9 @@ export function useSimulationFeed() {
     coaBySid[sid] = frame;
     generatingSids[sid] = false;
     lastCoaSid.value = sid;
-    // coa-post 下发成功后记录的抑制键（sid|headline）：同 key 回环帧跳过弹窗
-    //（用户刚在编辑框主动确认，重弹打扰）但数据照收；一次性消费。
     // silent=首拍 events 重放的存量帧（刷新恢复不是新事件，弹框留给会话期间
-    // 真正的新到达帧，回看走按钮）
-    const key = `${sid}|${frame.headline ?? ''}`;
-    if (suppressedCoaKeys.has(key)) {
-      suppressedCoaKeys.delete(key);
-      return;
-    }
+    // 真正的新到达帧，回看走按钮）；coa-post 本地写帧也走 silent（用户刚在
+    // 编辑框主动确认，重弹打扰）
     if (!silent) {
       coaArrivedSid.value = sid;
     }
@@ -355,9 +357,9 @@ export function useSimulationFeed() {
 
   /**
    * 指控下发任务（6.4 coa-post）：编辑定稿方案 → 本地取号 taskId（1~9999
-   * 循环）→ POST /agent/coa-post（backend override + agent_tasks 落库并回环
-   * 推三键帧刷新大屏）→ 记录抑制键防回环帧自弹 + taskId 供任务终结
-   * （task-complete?taskId=）。
+   * 循环）→ POST /agent/coa-post（backend 落卡行 task_id + override，不再
+   * 回环推帧）→ 本地写定稿帧刷新大屏方案面板（silent 不重弹框）→ taskId
+   * 供任务终结（task-complete?taskId=）。
    */
   async function postCoaTask(
     plan: SimulationApi.CoaPlanPayload,
@@ -372,7 +374,19 @@ export function useSimulationFeed() {
       taskId,
     });
     lastTaskId.value = taskId;
-    suppressedCoaKeys.add(`${sid}|${plan.headline ?? ''}`);
+    // 大屏刷新：本地构造定稿帧写 coaBySid（backend 6.4 修订后不再回环推帧；
+    // silent——用户刚确认编辑不重弹框；首拍合并语义 !(sid in coaBySid)
+    // 保证轮询旧帧不覆盖本地新帧）
+    handleCoa(
+      {
+        type: 'coa_result',
+        situationId: sid,
+        headline: plan.headline ?? '',
+        targetPlans: plan.targetPlans ?? [],
+        createTime: formatBjTime(new Date()),
+      },
+      true,
+    );
     void poll();
     return taskId;
   }

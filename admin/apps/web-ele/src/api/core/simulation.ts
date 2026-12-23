@@ -323,8 +323,9 @@ export async function fetchKnowledgeApi() {
   );
 }
 
-/** 方案任务下发（6.4 coa-post：override + agent_tasks 落库 + 回环推三键帧
- *  刷新大屏；同 taskId 重推幂等覆盖，简报表列保留） */
+/** 方案任务下发（6.4 修订 coa-post：backend 落卡行 task_id +
+ *  coa_override_json，不回环推帧——大屏由前端提交成功后本地写帧刷新；
+ *  同 taskId 重推幂等覆盖，换 taskId 重推清旧简报） */
 export async function postCoaTaskApi(params: SimulationApi.CoaPostParams) {
   return requestClient.post<{ ok: boolean }>(
     '/v1/agent/coa-post',

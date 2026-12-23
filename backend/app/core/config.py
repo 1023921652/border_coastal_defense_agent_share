@@ -412,8 +412,8 @@ class Settings(BaseSettings):
 
     # ============ 算子服务 operator（独立 FastAPI 项目 :8005）============
     # 四算子：意图识别 / 威胁评估 / 态势综合（真实 LLM）+ 方案生成（规则模板）
-    operator_base_url: str = "http://localhost:8005"
-    # operator_base_url: str = "http://192.168.139.47:8000"
+    # operator_base_url: str = "http://localhost:8005"
+    operator_base_url: str = "http://192.168.139.47:8000"
     operator_connect_timeout_sec: float = 3.0   # 连不上快速失败（算子挂了单目标降级）
     operator_request_timeout_sec: float = 30.0  # read 放宽：算子内部还要调 LLM
     operator_max_retries: int = 2

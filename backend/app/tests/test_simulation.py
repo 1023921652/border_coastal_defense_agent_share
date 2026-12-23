@@ -16,8 +16,8 @@
 - router：未认证 401、/state 响应形状、start 幂等、stop 置停
 - coa-request：异构 targets（str|组）清洗派发、跨元素去重、超长截断 500、
   免鉴权直连
-- 任务链：POST /agent/coa-post（taskId 指控携带：override 落库含 taskId +
-  upsert_task plan_json 三键 + c2 回环推帧）、
+- 任务链：POST /agent/coa-post（6.4 修订两步：预校验卡行 + 落卡行 task_id +
+  coa_override_json，不回环推帧——大屏刷新由 admin 本地写帧承担）、
   GET /agent/task-complete（404/500/派发简报）
 - GET coa 回读 + report-review（targetUuids 展平交叉校验）
 - publisher：publish channel/payload 合法、单拍失败跳过、结束自动置停
@@ -802,9 +802,9 @@ def _coa_post_body(sid: str = "42", task_id: str = "101") -> dict:
     return {"taskId": task_id, **body}
 
 
-async def test_coa_post_success_writes_and_republishes(async_client, monkeypatch):
-    """成功路径：override 落库（含 taskId 审计）→ upsert_task（plan_json
-    三键）→ c2 回环推三键帧；data.ok=true。"""
+async def test_coa_post_success_writes_override_and_task_id(async_client, monkeypatch):
+    """成功路径两步：预校验卡行存在 → 落库 task_id + override（含 taskId 审计）；
+    **不回环推帧**（6.4 修订：push_coa_result 零调用防回归守护）；data.ok=true。"""
     from app.api.v1 import situation as situation_api
     from app.c2 import client as c2_mod
 
@@ -813,16 +813,11 @@ async def test_coa_post_success_writes_and_republishes(async_client, monkeypatch
                                         "targetPlans": []},
                 "coa_override_json": None, "card_json": {}}
 
-    overrides: list[tuple[str, dict]] = []
-    upserts: list[tuple] = []
+    overrides: list[tuple[str, dict, str]] = []
     pushes: list[dict] = []
 
-    async def _update(sid, override):
-        overrides.append((sid, override))
-        return True
-
-    async def _upsert(*, task_id, situation_id, plan_json, create_time):
-        upserts.append((task_id, situation_id, plan_json, create_time))
+    async def _update(sid, override, task_id):
+        overrides.append((sid, override, task_id))
         return True
 
     async def _push(envelope):
@@ -831,55 +826,22 @@ async def test_coa_post_success_writes_and_republishes(async_client, monkeypatch
 
     monkeypatch.setattr(situation_api, "get_coa_record", _record)
     monkeypatch.setattr(situation_api, "update_coa_override", _update)
-    monkeypatch.setattr(situation_api, "upsert_task", _upsert)
     monkeypatch.setattr(c2_mod, "push_coa_result", _push)
     r = await async_client.post("/api/v1/agent/coa-post", json=_coa_post_body())
     assert r.status_code == 200
     assert r.json()["data"] == {"ok": True}
 
-    # override 落库：taskId 审计 + 三键（targetPlans 已归一为 dict 列表）
-    sid, override = overrides[0]
+    # 落库：task_id 同行 + override 四键（taskId 审计；targetPlans 已归一为 dict 列表）
+    sid, override, task_id = overrides[0]
     assert sid == "42"
+    assert task_id == "101"
     assert override["taskId"] == "101"
     assert override["situationId"] == "42"
     assert override["headline"] == "T-17,T-21的处置方案"
     assert override["targetPlans"][0]["targetUuids"] == ["T-17"]
     assert override["targetPlans"][0]["equipments"][0]["equipmentTypeCode"] == "UNIT-USV"
-    # agent_tasks 落库：plan_json 三键（简报取材真相源，无 taskId）
-    tid, psid, plan_json, _create_time = upserts[0]
-    assert tid == "101" and psid == "42"
-    assert set(plan_json) == {"situationId", "headline", "targetPlans"}
-    assert plan_json["targetPlans"] == override["targetPlans"]
-    # 回环推帧三键（复用 coa-result 端点归一化/幂等）
-    assert pushes == [{"situationId": "42", "headline": "T-17,T-21的处置方案",
-                       "targetPlans": override["targetPlans"]}]
-
-
-async def test_coa_post_push_failure_still_ok(async_client, monkeypatch):
-    """回环推帧失败仅 WARN——DB 是真相源，端点仍返 ok（下一拍轮询自然刷新）。"""
-    from app.api.v1 import situation as situation_api
-    from app.c2 import client as c2_mod
-
-    async def _record(sid):
-        return {"coa_structured_json": {"targetPlans": []},
-                "coa_override_json": None, "card_json": {}}
-
-    async def _update(sid, override):
-        return True
-
-    async def _upsert(**kw):
-        return True
-
-    async def _push(envelope):
-        return False
-
-    monkeypatch.setattr(situation_api, "get_coa_record", _record)
-    monkeypatch.setattr(situation_api, "update_coa_override", _update)
-    monkeypatch.setattr(situation_api, "upsert_task", _upsert)
-    monkeypatch.setattr(c2_mod, "push_coa_result", _push)
-    r = await async_client.post("/api/v1/agent/coa-post", json=_coa_post_body())
-    assert r.status_code == 200
-    assert r.json()["data"] == {"ok": True}
+    # 6.4 修订：backend 不回环推帧（大屏刷新由 admin 本地写帧承担）
+    assert pushes == []
 
 
 async def test_coa_post_not_found_404(async_client, monkeypatch):
@@ -951,10 +913,10 @@ async def test_coa_post_db_failure_500(async_client, monkeypatch):
         return {"coa_structured_json": {"targetPlans": []},
                 "coa_override_json": None, "card_json": {}}
 
-    async def _boom(sid, override):
+    async def _boom(sid, override, task_id):
         raise RuntimeError("db down")
 
-    async def _miss(sid, override):
+    async def _miss(sid, override, task_id):
         return False
 
     monkeypatch.setattr(situation_api, "get_coa_record", _record)
@@ -976,7 +938,7 @@ async def test_task_complete_no_auth_required(async_client, monkeypatch):
     async def _none(tid):
         return None
 
-    monkeypatch.setattr(situation_api, "get_task", _none)
+    monkeypatch.setattr(situation_api, "get_card_by_task_id", _none)
     r = await async_client.get(
         "/api/v1/agent/task-complete", params={"taskId": "42"}
     )
@@ -997,7 +959,7 @@ async def test_task_complete_query_failure_500(async_client, monkeypatch):
     async def _boom(tid):
         raise RuntimeError("db down")
 
-    monkeypatch.setattr(situation_api, "get_task", _boom)
+    monkeypatch.setattr(situation_api, "get_card_by_task_id", _boom)
     r = await async_client.get(
         "/api/v1/agent/task-complete", params={"taskId": "42"}
     )
@@ -1009,15 +971,17 @@ async def test_task_complete_dispatches_report_agent(async_client, monkeypatch):
     from app.agent.subagent.report_agent import service as report_service
     from app.api.v1 import situation as situation_api
 
-    async def _task(tid):
-        return {"task_id": "42", "situation_id": "37", "plan_json": {}}
+    async def _card(tid):
+        # get_card_by_task_id 卡行形状（端点只判 None；service 层取材全 mock）
+        return {"task_id": "42", "situation_id": "37",
+                "coa_override_json": {}, "coa_structured_json": None}
 
     calls: list[str] = []
 
     async def _fake_gen(tid: str) -> None:
         calls.append(tid)
 
-    monkeypatch.setattr(situation_api, "get_task", _task)
+    monkeypatch.setattr(situation_api, "get_card_by_task_id", _card)
     monkeypatch.setattr(report_service, "generate_and_dispatch", _fake_gen)
     r = await async_client.get(
         "/api/v1/agent/task-complete", params={"taskId": "42"}
@@ -1346,3 +1310,52 @@ async def test_save_card_real_db_roundtrip():
     await repo.save_card(card)
     got2 = await repo.get_latest_card()
     assert got2["headline"] == "回归卡v2"
+
+
+async def test_task_chain_real_db_roundtrip():
+    """任务链归一卡上真库往返：update_coa_override 落 task_id+override、
+    换 taskId 条件清简报、get_card_by_task_id 取全材、update_card_report
+    回填——update_card_report 曾因 SQLAlchemy update() 不支持 order_by
+    链式 AttributeError 静默失败（service 层全 mock 测试不触达，唯真库
+    UPDATE 能锁住 SQL 构造期错误）。"""
+    from app.situation import repository as repo
+
+    card = {
+        "situationId": "9902",
+        "createTime": "2026-11-20 12:00:00",
+        "headline": "任务链往返卡",
+        "targets": [{"uuid": "T-17"}],
+        "synthesis": {"globalThreatLevel": "high"},
+        "degradedTargets": [],
+    }
+    await repo.save_card(card)
+
+    override = {
+        "taskId": "9101", "situationId": "9902", "headline": "定稿v1",
+        "targetPlans": [{"targetUuids": ["T-17"], "taskType": "intercept",
+                          "taskTypeLabel": "拦截", "planText": "拦截。",
+                          "equipments": []}],
+    }
+    assert await repo.update_coa_override("9902", override, "9101")
+
+    row = await repo.get_card_by_task_id("9101")
+    assert row and row["situation_id"] == "9902"
+    assert row["task_id"] == "9101"
+    assert row["coa_override_json"]["taskId"] == "9101"
+    assert row["card_json"]["headline"] == "任务链往返卡"
+
+    assert await repo.update_card_report("9101", "# 简报v1")
+    row = await repo.get_card_by_task_id("9101")
+    assert row["report_md"] == "# 简报v1"
+
+    # 同 taskId 幂等重推：简报保留（简报对既往执行负责）
+    assert await repo.update_coa_override("9902", override, "9101")
+    row = await repo.get_card_by_task_id("9101")
+    assert row["report_md"] == "# 简报v1"
+
+    # 换 taskId 重推：旧简报清（防旧任务简报串新任务）
+    assert await repo.update_coa_override("9902", override, "9102")
+    row = await repo.get_card_by_task_id("9102")
+    assert row["task_id"] == "9102"
+    assert row["report_md"] is None
+

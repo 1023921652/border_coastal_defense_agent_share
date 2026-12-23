@@ -62,7 +62,7 @@
 | /api/v1/c2/scenario \| /knowledge | GET | 免 | 想定/知识库分发（data 内保留 {version, data} 结构） |
 | /api/v1/agent/tracks | POST | 免 | 增量航迹发布（认证预留） |
 | /api/v1/agent/coa-request | POST | 免 | 方案生成请求（6.2 异构 targets；认证预留；幂等=否） |
-| /api/v1/agent/coa-post | POST | 免 | 方案任务下发（6.4：override + agent_tasks 落库 + 回环推帧；同 taskId 重推幂等覆盖，简报表列保留） |
+| /api/v1/agent/coa-post | POST | 免 | 方案任务下发（6.4 修订：预校验 + 落卡行 task_id+override，不回环推帧；同 taskId 重推幂等，换 taskId 清旧简报） |
 | /api/v1/agent/task-complete | GET | 免 | 任务终结通知（认证预留，?taskId=） |
 | /api/v1/agent/situation/{sid}/coa | GET | 免 | 方案与评审回读（structured/override/expert_review 四键直传；PUT 回写已随 V1.0 tasks 契约退役） |
 | /api/v1/agent/situation/report-review | POST | 免 | 专家评审回传（认证预留） |
