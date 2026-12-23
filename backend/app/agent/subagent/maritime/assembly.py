@@ -2,6 +2,8 @@
 
 对应架构图「多模态态势装配智能体」。职责拆分（配合图节点 assemble → analyze）：
 - build_matrix：意图/威胁算子结果 → 研判矩阵（graph 与 tool/maritime.py 共用）
+- build_matrix_from_summaries：综合态势算子 targetSummaries → 研判矩阵
+  （直连循环专用；与 build_matrix 同形，缺 summary 目标产降级快照）
 - build_card_targets：矩阵 + 态势算子逐目标摘要 → 卡片 targets 数组
   （接口文档 V1.0 3.1.5 situation 载荷形状）
 - fallback_synthesis / fallback_headline：两层降级模板（对齐 operator
@@ -89,6 +91,57 @@ def build_matrix(
             tcpa=float(pa.get("tcpa") or 0.0),
             domain=feat.get("domain") or "surface",
             status=status,
+        ))
+    return matrix
+
+
+def build_matrix_from_summaries(
+    targets: list[dict], synthesis: dict
+) -> dict[str, dict]:
+    """综合态势算子 targetSummaries → 研判矩阵（直连循环用；与 build_matrix 同形）。
+
+    以窗口 targets 为真相源迭代（uuid 取窗口目标，summary 多余 uuid 忽略）：
+    summary 命中的目标按 TargetSummaryItem 字段组装（type/iff/typeLabel 以
+    算子为权威，缺省回退窗口 schema）；未命中——含 synthesis 空 / 整体降级
+    路径传 {}——产降级快照，逐字段镜像 build_matrix 的 status="failed"
+    零值收敛，保 degradedTargets 与卡片降级标注语义不变。
+    """
+    from app.agent.subagent.maritime.classify import TYPE_LABELS, TargetSnapshot
+
+    by_tid = {
+        s.get("uuid"): s
+        for s in (synthesis.get("targetSummaries") or [])
+        if isinstance(s, dict) and s.get("uuid")
+    }
+    matrix: dict[str, dict] = {}
+    for t in targets:
+        tid = t["uuid"]
+        schema = t.get("schema") or {}
+        s = by_tid.get(tid) or {}
+        intent = s.get("intent") if isinstance(s.get("intent"), dict) else {}
+        threat = s.get("threat") if isinstance(s.get("threat"), dict) else {}
+        feat = s.get("featuresSummary") if isinstance(s.get("featuresSummary"), dict) else {}
+        pa = feat.get("primaryAsset") if isinstance(feat.get("primaryAsset"), dict) else {}
+        type_code = s.get("type") or schema.get("type") or "unknown"
+        matrix[tid] = vars(TargetSnapshot(
+            uuid=tid,
+            type=type_code,
+            typeLabel=s.get("typeLabel") or TYPE_LABELS.get(type_code, "不明目标"),
+            iff=s.get("iff") or schema.get("iff") or "unknown",
+            intentLabel=intent.get("primaryLabel") or "意图待定",
+            primaryIntent=intent.get("primaryIntent") or "unknown",
+            confidence=float(intent.get("confidence") or 0.0),
+            ambiguous=bool(intent.get("ambiguous") or False),
+            threatIndex=float(threat.get("threatIndex") or 0.0),
+            threatLevel=threat.get("threatLevel") or "low",
+            threatLevelLabel=threat.get("levelLabel") or "低",
+            primaryAsset=threat.get("primaryAsset") or "",
+            zone=feat.get("zone") or "远域（预警区外）",
+            maneuver=feat.get("maneuverLabel") or "常规航行",
+            cpa=float(pa.get("cpa") or 0.0),
+            tcpa=float(pa.get("tcpa") or 0.0),
+            domain=feat.get("domain") or "surface",
+            status="ok" if s else "failed",
         ))
     return matrix
 

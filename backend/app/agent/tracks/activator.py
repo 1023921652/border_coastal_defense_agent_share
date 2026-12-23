@@ -27,6 +27,14 @@ set_scheduled_agent() 注入模块级引用（本模块激活用；构建失败�
 
 异常铁律：except Exception 全捕 WARN——后台 task 里 HTTPException 无意义，
 绝不阻塞下一拍。
+
+直连研判循环（run_maritime_direct_loop，现行链路）：替代定时激活链压低
+整轮推送耗时——不经主控调度变体 LLM、不跑 maritime StateGraph Send
+fanout，关键路径只剩 1 次综合态势算子 HTTP（不传 intents/threats，算子
+内部逐目标自算，纯函数毫秒级）+ 态势智能体 LLM；推卡（串行锁互斥防取号
+互踩）/ auto-coa / 双回写 / 记忆滑窗全部后台化。旧定时激活链
+（run_supervisor_timer + 调度变体 + run_maritime_round 工具）全部保留，
+lifespan 装配处一行切换随时回退。
 """
 
 from __future__ import annotations
@@ -356,6 +364,208 @@ async def run_supervisor_timer() -> None:
                 continue
             async with _activate_lock:
                 await _activate_supervisor()
+    finally:
+        # 唯一的锁释放点：任务取消（Lua 比对本进程 WORKER_ID，锁已易主则 no-op）
+        await _release_worker_lock()
+
+
+# ============ 直连研判循环（现行链路，见模块 docstring） ============
+
+# 推卡串行锁：后台推卡任务互斥——防并发 new_situation_id 取同号 upsert 互踩、
+# 防乱序推卡；主循环只 create_task 不 await 锁，零阻塞
+_PUSH_SERIAL_LOCK = asyncio.Lock()
+
+# 直连循环后台任务集（推卡 / auto-coa，防 GC；done_callback 记异常）
+_DIRECT_BG_TASKS: set[asyncio.Task] = set()
+
+
+def _on_direct_bg_done(task: asyncio.Task) -> None:
+    _DIRECT_BG_TASKS.discard(task)
+    if not task.cancelled() and task.exception():
+        logger.error("[direct] 直连研判后台任务异常", exc_info=task.exception())
+
+
+async def _direct_round() -> int:
+    """单轮直连研判：综合态势算子（两参直连，内部自算意图/威胁）→ matrix →
+    态势智能体 LLM → 推卡/auto-coa 后台化。返回本轮研判目标数（0=空窗未打轮）。
+
+    关键路径 = 算子 HTTP + 智能体 LLM（四段耗时日志行之一在其中两条）；
+    OperatorError → 全降级继续本轮（matrix 全 failed + fallback_synthesis，
+    card 必推/链路不断档——镜像旧链 assemble_node 降级链）；非 OperatorError
+    冒泡给外层闸④（WARN 丢本轮无卡，与旧链「只捕 OperatorError」语义一致）。
+    每轮自建 trace 锚点（后台推卡/回写任务按 PEP 567 复制 context 自动挂靠）。
+    """
+    # 延迟 import 断环（activator → maritime/situation 各包不回指 tracks）
+    from app.agent.subagent.maritime.assembly import (
+        assemble_and_publish,
+        build_card_targets,
+        build_matrix_from_summaries,
+        fallback_synthesis,
+    )
+    from app.agent.subagent.maritime.graph import maybe_auto_coa
+    from app.agent.subagent.situation_agent.agent import ainvoke_situation_agent
+    from app.agent.tool._shared.exceptions import OperatorError
+    from app.agent.tool._shared.operators import (
+        af_assess_situation,
+        research_targets_from_snap,
+    )
+    from app.agent.tracks.window import track_registry
+    from app.c2.client import aget_scenario
+    from app.core.time import now_bj_aware
+    from app.trace import context as trace_context
+    from app.trace import recorder
+
+    t0 = time.perf_counter()
+    snap = await track_registry.snapshot()
+    targets = research_targets_from_snap(snap)
+    if not targets:
+        return 0
+
+    trace_id = "maritime-direct-" + now_bj_aware().strftime("%Y%m%d-%H%M%S-%f")[:-3]
+    token = trace_context.set_trace(trace_id)
+
+    def _round_span(ok: bool, error: Exception | None = None) -> None:
+        """研判轮次 root span（镜像 maritime/service._record_round；sid 由推卡
+        任务内的 maritime_analyze span 承载——推卡后台化后 round 收尾时卡未生成）。"""
+        recorder.record_span(
+            interface="maritime_round", name="主控研判轮次", agent="research", stage_no=2,
+            ok=ok, duration_ms=(time.perf_counter() - t0) * 1000,
+            input_summary=f"时间窗 {len(targets)} 目标",
+            output_summary="直连轮完成" if ok else None,
+            attributes={"trigger": "direct"},
+            error=str(error) if error else None,
+        )
+
+    try:
+        try:
+            # 阶段Ⅰ 航迹窗口 span（镜像 graph.prepare_node——L1 树对应行结构稳定）
+            recorder.record_span(
+                interface="tracks_window", name="航迹窗口快照", agent="research", stage_no=1,
+                ok=True, duration_ms=0.0,
+                input_summary="；".join(f"{tid}:{len(pts)}点" for tid, pts in snap.items()),
+                output_summary=f"组装 {len(targets)} 个 TargetSchema",
+                request={"snapshot": snap},
+                attributes={"target_ids": [t["uuid"] for t in targets]},
+            )
+            # 想定上下文预取（进程级缓存命中零成本，恒打 span 保 L1 树有数据）
+            scenario = await aget_scenario() or {}
+            recorder.record_span(
+                interface="scenario_context", name="想定上下文拉取",
+                agent="research", stage_no=2, ok=True, duration_ms=0.0,
+                input_summary="预取海防想定（c2 / 本地兜底）",
+                output_summary=str(scenario.get("name") or "海防想定"),
+                response=scenario,
+            )
+            # 综合态势算子：只传 schemas + scenario——算子内部逐目标自算
+            # 意图/威胁（纯函数毫秒级），替代旧链 intent/threat 两层 Send fanout
+            schemas = [t["schema"] for t in targets]
+            t_op = time.perf_counter()
+            synthesis = await af_assess_situation(schemas, scenario)
+            logger.info("综合态势算子耗时%.3f", time.perf_counter() - t_op)
+            summaries = synthesis.get("targetSummaries") or []
+            matrix = build_matrix_from_summaries(targets, synthesis)
+        except OperatorError as e:
+            logger.warning("[direct] 态势算子降级（全降级推卡，链路不断档）：%s", e)
+            matrix = build_matrix_from_summaries(targets, {})
+            synthesis = fallback_synthesis(matrix)
+            summaries = []
+
+        # 威胁收敛、态势装配开始前——叙事上正是激活态势分析智能体的时刻
+        # （镜像 graph._record_activate，降级目标如实入档）
+        ok_tids = [t for t, m in matrix.items() if m.get("status") == "ok"]
+        fail_tids = [t for t in matrix if t not in ok_tids]
+        recorder.record_span(
+            interface="activate_situation_agent", name="激活态势分析智能体",
+            agent="research", stage_no=2, duration_ms=0.0,
+            input_summary=f"移交 {len(ok_tids)}/{len(matrix)} 目标",
+            output_summary="激活态势分析智能体",
+            request={"assessed_targets": sorted(ok_tids),
+                     "degraded_targets": sorted(fail_tids)},
+        )
+        # position 数据源：卡片 targets 位置取窗口最新增量点（targets_meta）
+        targets_meta = {t["uuid"]: t for t in targets}
+        # 态势智能体 LLM（关键路径大头；回写/滑窗在内部 defer 后台执行，
+        # 失败 None → headline 模板降级，语义与旧链一致）
+        agent_result = await ainvoke_situation_agent(
+            matrix, synthesis, defer_epilogue=True
+        )
+
+        # 推卡后台任务：串行锁互斥；耗时打点含取号+落库+c2 POST 整段；
+        # maritime_analyze span（ai 产出/降级 + sid）在此承载
+        async def _push_card() -> None:
+            async with _PUSH_SERIAL_LOCK:
+                t_push = time.perf_counter()
+                card, _md = await assemble_and_publish(
+                    matrix=matrix,
+                    card_targets=build_card_targets(matrix, summaries, targets_meta),
+                    synthesis=synthesis,
+                    agent_result=agent_result,
+                )
+                logger.info("态势卡推送耗时%.3f", time.perf_counter() - t_push)
+                recorder.record_span(
+                    interface="maritime_analyze", name="态势综合·研判收尾",
+                    agent="research", stage_no=3, ok=True,
+                    duration_ms=(time.perf_counter() - t_push) * 1000,
+                    input_summary=f"globalLevel={synthesis.get('globalThreatLevel') or '-'}",
+                    output_summary=(
+                        f"ai={'产出' if agent_result else '降级模板'}"
+                        f" sid={card.get('situationId') or '-'}"
+                    ),
+                    task_id=card.get("situationId"),
+                )
+
+        for coro in (_push_card(), maybe_auto_coa(matrix)):
+            task = asyncio.create_task(coro)
+            _DIRECT_BG_TASKS.add(task)
+            task.add_done_callback(_on_direct_bg_done)
+
+        logger.info(
+            "[direct] 直连研判轮完成：目标 %d，全程耗时 %.3fs",
+            len(targets), time.perf_counter() - t0,
+        )
+        _round_span(True)
+        return len(targets)
+    except Exception as e:  # noqa: BLE001 —— 冒泡给闸④，此处仅补记错误轮 span
+        _round_span(False, e)
+        raise
+    finally:
+        trace_context.reset_trace(token)
+
+
+async def run_maritime_direct_loop() -> None:
+    """lifespan 后台 task 入口：直连研判循环（现行链路）；永不正常返回。
+
+    每轮四道闸（与 run_supervisor_timer 同款，便宜的在前）：
+    ① 总开关关闭 → 退避睡眠（只入队不研判）
+    ② worker 锁维护失败/易主 → passive 退避（多 worker 防双跑，语义不变）
+    ③ 近端推送活跃闸：近 tracks_push_fresh_sec 秒无收包 → 退避睡眠
+      （活跃时零等待直连下一轮——节拍 = 上一轮关键路径耗时，无定时周期）
+    ④ 单轮异常全捕 WARN 继续（循环永不被单轮失败杀死）；空窗轮（研判目标
+      为 0，如全友方）退避防热转
+    """
+    active = await _acquire_worker_lock()
+    if not active:
+        logger.info("[direct] worker 锁被占，降级 passive（只入队不研判）")
+    try:
+        while True:
+            if not settings.tracks_auto_activation_enabled:
+                await asyncio.sleep(settings.tracks_direct_loop_idle_sec)
+                continue
+            active = await _maintain_worker_lock(active)
+            if not active:
+                await asyncio.sleep(settings.tracks_direct_loop_idle_sec)
+                continue
+            # 指控近端不推送数据也不研判（秒级静默，恢复推送下一轮复活）
+            if time.monotonic() - _last_push_ts > settings.tracks_push_fresh_sec:
+                await asyncio.sleep(settings.tracks_direct_loop_idle_sec)
+                continue
+            try:
+                n = await _direct_round()
+            except Exception:  # noqa: BLE001 —— 绝不阻塞下一轮
+                logger.warning("[direct] 直连研判轮失败（下一轮自然重试）", exc_info=True)
+                continue
+            if n == 0:
+                await asyncio.sleep(settings.tracks_direct_loop_idle_sec)
     finally:
         # 唯一的锁释放点：任务取消（Lua 比对本进程 WORKER_ID，锁已易主则 no-op）
         await _release_worker_lock()

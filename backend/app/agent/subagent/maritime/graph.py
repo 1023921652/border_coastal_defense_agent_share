@@ -319,6 +319,12 @@ async def _maybe_auto_coa(matrix: dict) -> None:
     task.add_done_callback(_on_auto_coa_done)
 
 
+# 公开别名：直连循环（activator.run_maritime_direct_loop）import 用——
+# 旧私有名、_prev_levels 记忆与触发逻辑全保留（降级目标 threatLevel=low
+# 天然不触发误报）
+maybe_auto_coa = _maybe_auto_coa
+
+
 async def analyze_node(state: MaritimeState) -> dict:
     """态势分析智能体文案 → 装配卡片 → publish + 威胁跃变探测（结论 md 透出）。
 

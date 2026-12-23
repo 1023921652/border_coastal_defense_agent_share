@@ -664,21 +664,34 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     settings.token_usage_flush_interval_sec,
                 )
 
-            # 启动增量航迹订阅者（断线重连 + 60s 看门狗；纯入队，研判由定时器驱动）
-            from app.agent.tracks.activator import run_supervisor_timer
+            # 启动增量航迹订阅者（断线重连 + 60s 看门狗；纯入队，研判由直连循环驱动）
+            from app.agent.tracks.activator import (
+                run_maritime_direct_loop,
+                run_supervisor_timer,
+            )
             from app.agent.tracks.subscriber import run_tracks_subscriber
             tracks_task = asyncio.create_task(run_tracks_subscriber())
             logger.info(
                 "tracks subscriber started (channel=%s)",
                 settings.tracks_channel,
             )
-            # 启动主控激活定时器（interval 节拍 + worker 锁防多副本重复研判；
-            # 每拍经主控调度变体调研判轮工具；auto_activation 开关只控制研判，
-            # 入队始终进行——值班员手动询问仍可用）
-            supervisor_timer_task = asyncio.create_task(run_supervisor_timer())
+            # 定时激活链暂缓（2026-12-23 用户裁定：直连循环替代，压低整轮推送耗时；
+            # run_supervisor_timer / 调度变体 / run_maritime_round 工具全部保留，
+            # 取消下两行注释并注释 maritime_direct_task 即可切回）：
+            # supervisor_timer_task = asyncio.create_task(run_supervisor_timer())
+            # logger.info(
+            #     "supervisor timer started (interval=%ss, auto_activation=%s)",
+            #     settings.tracks_supervisor_activation_interval_sec,
+            #     settings.tracks_auto_activation_enabled,
+            # )
+            # 启动直连研判循环（活跃闸放行时零等待连续轮：单次综合态势算子 +
+            # 态势智能体 LLM 构成关键路径，推卡/auto-coa/回写后台化；
+            # worker 锁防多副本重复研判语义不变；auto_activation 开关只控制
+            # 研判，入队始终进行——值班员手动询问仍可用）
+            maritime_direct_task = asyncio.create_task(run_maritime_direct_loop())
             logger.info(
-                "supervisor timer started (interval=%ss, auto_activation=%s)",
-                settings.tracks_supervisor_activation_interval_sec,
+                "maritime direct loop started (idle=%ss, auto_activation=%s)",
+                settings.tracks_direct_loop_idle_sec,
                 settings.tracks_auto_activation_enabled,
             )
 
@@ -704,7 +717,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             from app.simulation.publisher import cancel_publisher
             await cancel_publisher()
             tracks_task.cancel()
-            supervisor_timer_task.cancel()
+            # supervisor_timer_task.cancel()  # 定时激活链暂缓（与上方创建行同步注释）
+            maritime_direct_task.cancel()
             gc_task.cancel()
             retry_task.cancel()
             ttl_task.cancel()
@@ -714,7 +728,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 token_flush_task.cancel()
             if trace_flush_task is not None:
                 trace_flush_task.cancel()
-            for t in (tracks_task, supervisor_timer_task,
+            for t in (tracks_task, maritime_direct_task,
                       gc_task, retry_task, ttl_task, notif_gc_task,
                       mineru_doc_gc_task, token_flush_task, trace_flush_task):
                 if t is None:

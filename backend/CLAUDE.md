@@ -166,9 +166,9 @@ MySQL 四表（sessions / messages / keywords / assets）+ 文件双写（jsonl 
 
 全双工：AudioWorklet 16k PCM → DashScope 流式 ASR → `stream_chat`（复用主 agent）→ 切句喂 TTS → 24k PCM 下行。`session.py` 状态机 LISTENING→THINKING→SPEAKING，含 barge-in 打断、回声防御（echo guard 拦截 TTS 播放期间 ASR 收到的自身声音）、turn 代际防迟到分片。横切：query `?token=` 认证（4401）/ Redis SET NX 单会话互斥（4409）/ Semaphore 并发上限（4429）/ 60s 心跳。配置见 config.py voice 组（`voice_max_concurrent_sessions=8` 等）。**关闭顺序铁律：`voice_shutdown()` 必须在 redis pool 关闭之前**。语音链路消费 SSE 契约（content delta + tool_status），thinking/ui_action 帧被忽略——改 SSE 帧结构必须跑 `test_chat_stream_v3.py` 确认 voice 兼容。
 
-## 航迹研判链（tracks → 定时器激活调度变体 → maritime 图 → 算子确定性定级 + 海防智能体 AI 标题与文案 → 每轮推送 + 逐目标威胁上跳自动推方案）
+## 航迹研判链（tracks → 直连研判循环 → 综合态势算子（内部自算意图/威胁）+ 态势智能体 AI 标题与文案 → 每轮推送 + 逐目标威胁上跳自动推方案）
 
-「定时节拍全量研判」：指控平台增量航迹持续入窗 → **可配置定时器**（`tracks_supervisor_activation_interval_sec` 默认 10s）到点且**近端有推送**（近 `tracks_push_fresh_sec` 默认 5s 内 subscriber 有收包）才跑一轮研判 → **算子 globalThreatLevel 确定性承载全局威胁等级（low/moderate/high/severe 四档，P0/P1/P2 定级已随 V1.0 契约退役）** + 海防智能体产 AI 标题（headline）与 AI 研判文案（synthesis_text） → **每轮必推卡** → 威胁等级上跳自动推方案；研判结论 markdown 随 `run_maritime_round` 工具返回落入变体 thread 历史（ToolMessage，后续激活轮直接引用）。**激活链路经主控调度变体 LLM**（activator 激活 → `_ACTIVATION_PROMPT` → 变体调 `run_maritime_round` 工具），收尾轮压制输出仅空转一轮。
+**现行链路 = 直连研判循环（2026-12-23 用户裁定，压低整轮推送耗时）**：指控平台增量航迹持续入窗 → `activator.run_maritime_direct_loop`（lifespan 后台 task；闸①总开关 ②worker 锁 ③近端推送活跃闸`tracks_push_fresh_sec`默认 5s ④单轮异常 WARN 续跑）每轮直连 `_direct_round()`：**1 次综合态势算子 HTTP**（只传 `schemas + scenario`——不传 intents/threats，算子内部逐目标自算意图/威胁，纯函数毫秒级）→ `build_matrix_from_summaries`（窗口为真相源）→ **态势智能体 LLM**（`ainvoke_situation_agent(defer_epilogue=True)`，回写/滑窗后台化）→ **算子 globalThreatLevel 确定性承载全局威胁等级** + 态势智能体产 AI 标题（headline）与 AI 研判文案（synthesis_text） → **每轮必推卡**（推卡任务后台化 + `_PUSH_SERIAL_LOCK` 串行互斥）→ 威胁等级上跳自动推方案（后台任务化）。活跃推送期间**零等待连续轮**（节拍 = 上一轮关键路径耗时，无 10s 定时周期）；四段耗时日志行（`综合态势算子耗时` / `态势智能体响应耗时` / `态势卡推送耗时` / `直连研判轮完成…全程耗时`）供分段观测。**旧定时激活链暂缓但全保留**（`run_supervisor_timer` + 调度变体 + `run_maritime_round` 工具 + maritime StateGraph——lifespan 两行注释切换随时回退，见「直连循环」设计决策条）。
 
 **upstream 数据契约（接口文档 V1.0 6.1）**：`POST /api/v1/agent/tracks` 收 `UpstreamEventStream`——`{batchTimestamp:int UTC秒, targets:[{t:int秒, uuid(1~64), type:uav|boat, iff:friendly|hostile|unknown(默认unknown), rcs(默认1.0), longitude±180, latitude±90, altitude m(默认0), speed m/s——四字段顶层平铺（6.1.4，position 嵌套旧稿已废、出现即 40001）, domain:air|surface(默认surface)}]}`（全 extra=forbid，批上限 200/413→信封 41301；name/heading/x/y 已停报——heading 由算子从航迹推）。**旧 anomaly_tags/flag 打标机制已废除（勿复活）**——全部几何判定（zone/CPA/TCPA/平行基线/机动识别）移入 operator 特征提取算子，backend 与模拟器只推原始数据；黑名单语义由 `iff=hostile` 承接。**operator 侧契约（算子接口规范 V1.0）**：type 两值（uav=air / boat=surface，域由 type 判定）/ 意图 8 类 / threatIndex(0-1) 四级 low/moderate/high/severe / 全 camelCase；坐标经纬度（度）——`operators.py::schema_from_points` 窗口点直传（单位换算职责已移交 operator 入口投影 `_project`：经纬度→内部 km 平面 equirectangular，backend 换算已删；仅 t 相对首点秒保留；<2 点跳过该目标）。
 
@@ -177,11 +177,24 @@ POST /api/v1/agent/tracks → Redis tracks:incremental
   → subscriber（lifespan 后台 task，纯入队：订阅循环 + 60s 看门狗 + 坏包丢弃）
     → TrackWindowRegistry（TTL 300s 态势记忆；含友方全量入窗——显示渠道照常出，
       研判入口统一过滤不参与研判，见下「友方目标入窗」条）
-  → activator.run_maritime_timer（lifespan 后台 task，每拍四道闸：
-      ①总开关 ②worker锁维护 ③近端推送活跃闸 ④busy-lock 跳拍 drop-stale）
-    → ainvoke_maritime() 直调：
-      prepare → [Send×N] intent → join → [Send×N] threat → assemble → analyze_node → END
-      （intent/threat/synthesis 是 operator :8005 四算子中的三个确定性规则算子（纯函数毫秒级，
+  → activator.run_maritime_direct_loop（lifespan 后台 task，现行链路，每轮四道闸：
+      ①总开关 ②worker锁维护 ③近端推送活跃闸 ④单轮异常 WARN 续跑 + 空窗退避）
+    → _direct_round()：
+      track_registry.snapshot → research_targets_from_snap（空窗返 0 不打轮）→
+      aget_scenario（进程级缓存）→
+      af_assess_situation(schemas, scenario)（只传两参——算子内部逐目标自算
+      意图/威胁（evaluate_threat_core→fuse_intent），一次 HTTP 替代旧链
+      intent/threat 两层 Send fanout；OperatorError → 全降级继续本轮：
+      build_matrix_from_summaries(targets, {}) 全 failed + fallback_synthesis，
+      card 必推；非 OperatorError → 闸④ WARN 丢轮无卡）→
+      build_matrix_from_summaries（窗口 targets 为真相源；summary 缺失目标产
+      status=failed 降级快照，镜像 build_matrix 零值收敛）→
+      ainvoke_situation_agent(matrix, synthesis, defer_epilogue=True)（LLM 关键
+      路径大头；双回写+prune 经 _epilogue 后台任务移出关键路径）→
+      create_task[推卡（_PUSH_SERIAL_LOCK 串行互斥：防并发 new_situation_id 取同号
+      upsert 互踩、防乱序推卡——不阻塞主循环）+ maybe_auto_coa（graph 公开别名，
+      降级目标 threatLevel=low 天然不触发）]
+      （四算子是 operator :8005 确定性规则算子（纯函数毫秒级，
         POST /api/v1/operators/{assess_intent|evaluate_threat|assess_situation|generate_defense_plan}，
         统一错误体 {"error":{code,message,operator}}）——
         assess_intent E1~E6 六证据 BPA + Dempster 融合 + BetP（意图 8 类域）/
@@ -192,21 +205,22 @@ POST /api/v1/agent/tracks → Redis tracks:incremental
         想定/知识库真相源在 backend（agent 侧经 c2 客户端 GET 回环拉取，失败回退
         app/c2/knowledge.py 本地兜底；GET /api/v1/c2/scenario|knowledge
         免鉴权分发），算子知识三级加载（直传 > knowledgeDir > 内置库）；httpx 客户端在
-        tool/_shared/operators.py；单目标失败降级 status=failed → 卡 targets[].status=failed
-        + degradedTargets + 降级取值（threatIndex=0/intentLabel=意图待定/threatLevel=low）不阻断整图）
-      （assemble=矩阵构建+综合算子+卡片数据层（V1.0 3.1.5：situationId/createTime 表格格式/
+        tool/_shared/operators.py；单目标降级 status=failed → 卡 targets[].status=failed
+        + degradedTargets + 降级取值（threatIndex=0/intentLabel=意图待定/threatLevel=low））
+      （卡片数据层 V1.0 3.1.5：situationId/createTime 表格格式/
         targets[uuid,iff,type,domain,status,typeLabel,intentLabel,threatIndex,threatLevel,
         intentConfidence,threatLevelLabel,position{latitude,longitude,speed,rcs}]/
-        synthesis{算子原文+aiAssess}/degradedTargets，无 priority）；
-        analyze_node=海防智能体 AI 标题与四段文案（三段凭 checkpoint 记忆对比）
-        +推卡+威胁上跳探测；结论 analysis_md 随 graph/service 返回值透出）
-  → analyze_node：卡片经 c2 客户端 httpx POST /api/v1/c2/situation → 端点归一化入 state
-    → admin 仿真页轮询 /api/v1/c2/state
-  → _maybe_auto_coa：逐目标与上轮比较威胁等级上跳（首轮 threatLevel∈{high,severe}）
+        synthesis{算子原文+aiAssess}/degradedTargets，无 priority；position 取窗口
+        最新增量点（targets_meta latest）非算子返回）
+  → 推卡任务：assemble_and_publish → c2 客户端 httpx POST /api/v1/c2/situation
+    → 端点归一化入 state → admin 仿真页轮询 /api/v1/c2/state
+  → maybe_auto_coa：逐目标与上轮比较威胁等级上跳（首轮 threatLevel∈{high,severe}）
     + 冷却窗外 → fire-and-forget 复用 coa 流程（见「处置方案链路」）
-  → 结论 markdown 经 run_maritime_round 工具返回值进入 supervisor-timer thread 历史
-    （ToolMessage；后续激活轮直接引用）+ situation_agent 双回写（consult 记忆 +
-    supervisor-consult 值班员对话，见「结论透出语义」）
+  → situation_agent 双回写（consult 记忆 + supervisor-consult 值班员对话，后台任务，
+    见「结论透出语义」）
+  旧定时激活链（暂缓保留）：run_supervisor_timer → 调度变体 LLM → run_maritime_round
+    工具 → ainvoke_maritime()（maritime StateGraph：prepare → Send×N intent → join →
+    Send×N threat → assemble → analyze_node）——结论 md 落 supervisor-timer thread 历史
 主控侧单工具（值班员主动询问）：route_to_maritime_consult（问题转发海防智能体，
   凭 maritime-auto thread 跨轮研判记忆作答；涉实时态势时智能体自主调
   refresh_maritime_assessment 重跑三算子取最新快照）
@@ -216,10 +230,11 @@ POST /api/v1/agent/tracks → Redis tracks:incremental
 
 **不可从代码推导的设计决策**：
 
+- **直连循环关键路径构成（`activator.py::_direct_round`，用户裁定压耗时）**：关键路径只剩「1 次综合态势算子 HTTP（内部自算意图/威胁，纯函数毫秒级）+ 态势智能体 LLM（~1.5-2.5s 不可消除大头）」；推卡（取号+落库+c2 POST）、auto-coa、双回写、prune 全部 create_task 后台化（`_DIRECT_BG_TASKS`/`_EPILOGUE_TASKS` 防 GC）。**推卡必须串行**（模块级 `_PUSH_SERIAL_LOCK` 互斥）：并发 `new_situation_id` 会取同号 upsert 互踩 + 乱序推卡，但主循环只 create_task 不 await 锁——零阻塞。**OperatorError 降级链保持「card 必推」**：全降级 matrix（`build_matrix_from_summaries(targets, {})` 全 failed）+ `fallback_synthesis` 继续本轮（智能体照跑、卡照推、degradedTargets=全目标）；非 OperatorError 不捕获 → WARN 丢轮无卡（镜像旧链 assemble_node 只捕 OperatorError 语义）。**每轮自建 trace 锚点**（`maritime-direct-<ts>`，set/reset 配对——后台任务按 PEP 567 复制 context 自动挂本轮 trace）；复刻 5 条叙事 span（tracks_window / scenario_context / activate_situation_agent / maritime_analyze / maritime_round，L1 树结构稳定；sid 由推卡任务内 maritime_analyze span 承载——推卡后台化后 round 收尾时卡未生成；supervisor_dispatch/span 随主控激活移除不复刻）。**切回旧链**：lifespan 注释 `maritime_direct_task` 两行、放开 `supervisor_timer_task` 两行（创建+cancel 必须同步，否则 NameError）。**成本意识**：活跃推送期间零等待连续轮，节拍 ≈ 关键路径耗时（约 2-4s/轮）远密于旧 10s 节拍——日 LLM 轮数显著上升，按需用 `tracks_auto_activation_enabled` 或恢复定时链控频。
 - **定级已随 V1.0 契约全链退役（勿复活）**：无 classify 定级映射、卡片/返回值/state 均无 priority 与 reason 键——全局威胁等级由态势综合算子 `globalThreatLevel`（low/moderate/high/severe 四档 + globalLevelLabel 中文）确定性承载，LLM 失败/抖动不影响等级。海防智能体产 headline 标题与 AI 研判文案（synthesis_text → `card.synthesis.aiAssess`，admin 综合态势面板打「AI 研判」标签渲染）；智能体失败 → headline 降级模板 `fallback_headline`（「{uuid} 威胁{threatLevelLabel}（指数 x.xx）」，headline 是系统展示字段，模板降级不算冒充 AI）、aiAssess=None 前端不打标签，算子文案照常渲染。旧 P0/P1/P2 映射（classify_priority）、LLM 分级（AnalysisCardText.priority）与阈值兜底均已删除，勿复活。
 - **逐目标威胁上跳自动推方案（`graph.py::_maybe_auto_coa`，接口文档 3.3.1「威胁上升自动推送」）**：analyze_node 产卡后**逐目标**与上轮比较——任一目标威胁等级**序数上升**（`_LEVEL_ORDER` low<moderate<high<severe，任何档位上跳含 low→moderate），或**首轮**（目标无上轮记录，`_prev_levels` 模块级跨轮记忆）threatLevel∈{high, severe} → fire-and-forget `create_task` 复用 coa service `generate_and_dispatch(逐目标各成一组, "")`（弹药额度独立核算、任务不合并——每目标威胁上跳是独立事件；显式嵌套 `[[uid] for uid in fired]` 不传扁平，防与值班员 route_to_coa 单组语义混淆；延迟 import 断环；任务集 `_AUTO_COA_TASKS` 防 GC；空指令走快速路径）；失败仅 WARN 不重试不阻塞研判轮。**记忆恒推进**（每轮全量替换 `_prev_levels`——目标消失自然清除、重现按首轮判；冷却挡推不回滚记忆——冷却期内跃变丢失由下一次跃变兜底，防风暴优先）；冷却窗（`_AUTO_COA_COOLDOWN_SEC=300s` monotonic）是多目标交替上跳防风暴阀（恒 high 不再触发——上跳检测天然防持续高威胁重推）；`reset_auto_coa_state()` 供测试清态。测试正向用例在 `test_coa_agent.py::TestAutoCoa`（`test_maritime.py` autouse fixture 将其 no-op 打桩防 fire-and-forget 触真 coa service——同模块函数体内全局名运行时查模块 dict，monkeypatch 模块属性可拦截同模块内调用）。
 - **友方目标入窗、研判入口统一过滤（单一真相源 `tool/_shared/operators.py::research_targets_from_snap`）**：`iff=friendly` 目标**全量入窗**（态势显示需要：目标队列/海图尾迹出友方——insight 聚合 tracks/window_targets 均不滤，前端队列行显「友方 · 不参与研判」专态、海图绿圈尾迹）但不参与研判链（意图/威胁/态势/方案）——subscriber 全量入队，过滤集中共享构造函数（graph.prepare / tool/maritime refresh / op_situation_synthesis / maritime.service 判空四处共用防漏；coa 链按请求 uuid 显式取不滤，operator 侧 friendly 分支自处理）。`mark_push_received` 照刷（友方-only 批也是「producer 活着」证据，闸③语义不变）；全窗只剩友方时 service 走 M_NO_DATA 无数据路径（不打无效研判轮）。剧本 5 目标中 T-01/02/03 是 friendly——e2e 演示矩阵/推卡 targets 只剩 T-17/T-21 属预期（队列/海图仍显示友方）；operator 侧 friendly 分支（E1 友方证据/威胁降权/方案 skip）由 `operator/tests/test_operators.py` 直连独立守护。
-- **定时器四道闸顺序敏感**（便宜在前）：总开关 → worker 锁维护（active 续期/passive 重抢，每拍天然覆盖周期维护）→ 近端推送活跃闸（近 `tracks_push_fresh_sec` 默认 5s 内 subscriber 无收包即跳过——**勿改回窗口非空判定**：窗口 300s TTL 太粗，剧本停推后最长 5 分钟仍非空，每拍白跑一轮智能体 LLM；近端活跃闸停推即秒级静默，恢复推送下一拍复活）→ busy-lock 跳拍（一轮可达十余秒与周期同量级，跳拍 drop-stale 取最新快照不追旧账）。
+- **定时器四道闸顺序敏感**（便宜在前；直连循环同款闸①②③，闸④改为单轮 try/except WARN 续跑 + 空窗退避 `tracks_direct_loop_idle_sec`——循环天然串行无需 busy-lock）：总开关 → worker 锁维护（active 续期/passive 重抢，每拍天然覆盖周期维护）→ 近端推送活跃闸（近 `tracks_push_fresh_sec` 默认 5s 内 subscriber 无收包即跳过——**勿改回窗口非空判定**：窗口 300s TTL 太粗，剧本停推后最长 5 分钟仍非空，每拍白跑一轮智能体 LLM；近端活跃闸停推即秒级静默，恢复推送下一拍复活）→ busy-lock 跳拍（仅旧定时链：一轮可达十余秒与周期同量级，跳拍 drop-stale 取最新快照不追旧账）。
 - **近端活跃闸实现（`activator.py`）**：模块级 `_last_push_ts`（`time.monotonic()` 单调时钟，不受系统时钟跳变）+ `mark_push_received()`（subscriber `append_batch` 成功后延迟 import 调用；吞异常只 WARN——收包热路径故障不能阻塞入队；坏包丢弃路径不刷 ts）。跨任务无锁安全：subscriber 与定时器同事件循环单线程。`_last_push_ts=0.0` 首拍必跳过（无数据不跑）。passive 进程也刷 ts（subscriber 无锁归属判定，所有进程都入队）——升级 active 时本地 ts 是真实值。
 - **Send 链式 fanout 的 N² 陷阱**：Send 节点的 conditional edges 每实例完成各触发一次（各自只见部分 state），intent→threat 直接链 Send 会把 threat 调用放大 N 倍——**中间加空 join 节点**收敛（普通节点把同 superstep 并行写归一）。`test_maritime.py` barrier 断言是 N² 回归守护。
 - **海防智能体（analyze_node 节点用分析实例，`agent.py`；编排图在 `graph.py`）——双实例隔离输出契约**：分析实例 `create_agent(tools=[])`——**pydantic `AnalysisCardText` 为契约单一真相源**（双字段：headline min/max_length 1~60 + synthesis_text min_length=1）：字段规范由 schema 自动生成嵌入分析 prompt（`_analysis_schema_json()`，永不漂移），输出经 `_parse_card_text`（剥围栏→json.loads→正则回退）+ `model_validate` 校验（headline 空/超长/文案空 → 整包拒绝 → headline 模板 + ai_assess=None 降级，不部分采纳残缺输出）。**不用 ToolStrategy**：其内部强制 `tool_choice="required"`，当前 token_plan 私有端点（deepseek-v4-flash）在该模式下挂死（实测 >150s，纯文本 JSON 路径 12s 正常）。咨询实例（consult 工具）自然语言 prompt、无结构化契约，挂内部工具 `refresh_maritime_assessment`（`tool/maritime.py`——按时间窗最新航迹并行重跑三算子的只读快照，镜像 graph 的 prepare→intent→threat→assemble 链但无推卡/回写，不影响自动研判；归 tool 层但依赖 subagent.maritime.assembly 纯规则函数，无环——前提是 `subagent/maritime/__init__.py` 不 re-export 任何符号（曾 eager import service 构成 service→graph→agent→tool.maritime→assembly 包级回环）；**matrix 每项必带 uuid 键**，fallback_synthesis 生成 priorityOrder 依赖，形状对齐 graph `_build_matrix` 的 `vars(s)` 输出）。两实例共享 checkpointer（`checkpoints:subagent:maritime`）+ thread=`maritime-auto`（无冒号铁律）→ 记忆互通（consult 凭研判历史作答）；system_prompt 静态注入不进 checkpoint，契约互不污染。只产 card 的**AI 文案层**（headline + synthesis_text；analysis_md 标题即 AI headline），score/level/position 数据字段由算子确定性生成、prompt 铁律禁止编造。任何失败（构建/LLM/超时/校验不过）→ `None` → headline 模板 + ai_assess=None + 模板 analysis_md，**card 必推**。记忆滑窗（分析/consult 成功后触发）：thread 超 `maritime_agent_memory_max_messages`(40) 时 `aupdate_state`+`RemoveMessage` **按完整轮**删（轮边界 = Human 起、下一 Human 前，覆盖未来挂工具后的 tool_call 轮，拆开删会留孤儿 tool_call 炸后续调用；失败仅 WARN）。
@@ -231,7 +246,7 @@ POST /api/v1/agent/tracks → Redis tracks:incremental
 - **`str_redis_client` 名不副实（bytes 陷阱）**：`app/db/redis/clients.py` 双客户端共享同一 connection pool，decode_responses 在 pool 建连接时已定型——`str_redis_client` 的 `decode_responses=True` 实际不生效，`get/hget` 返回 bytes。现有消费方恰好全 bytes 兼容（`int(b"...")` / `json.loads(bytes)` / EXISTS）；**禁止对它的返回值做 str 等值比对**——需要 value 比对（锁/信号量释放）一律放 Lua 里在服务端做。
 - **thread_id 不用冒号**（`supervisor-consult` / `supervisor-timer` / `maritime-auto`）：chat history 文件持久化拿 thread_id 当文件名，冒号在 Windows 非法。
 - 阈值归属：自动推方案参数（冷却 300s / 首轮档位 {high,severe}）在 `maritime/graph.py` 模块常量；运行参数（定时器 10s / 图墙钟 180s / Send 并发 20 / 智能体 45s / consult 60s / 记忆 40 条）在 config.py；**想定/知识库真相源在 `app/c2/knowledge.py`（永久资产，修改只改该文件，版本常量 SCENARIO_VERSION/KNOWLEDGE_VERSION 须人工递增；接口文档 V1.0 结构（全 camelCase、经纬度、**距离单位 m**）：Scenario 带 `name/enemySide(north|south)/borderLabel/border[[lon,lat]…]≥2` + assets`[{name 唯一, assetsCoordinates 多边形, importance[0,1]}]` + zones`[{name, kind 6 枚举, zonesCoordinates 多边形}]`（圆/带二分已删，多边形 ray-casting 判定）；知识库 units`{uid,name,kind(hard|soft),domain(air|sea),asset,capabilities[],range(m),reaction(s),interceptSpeed(m/s),magazine(-1 不限),simultaneous}` + capabilities`{名:{label,engages[uav|boat],pk,soft,layer 0~3}}` + featureRules`{特征:{label,degrade{能力:系数}}}` + intentPolicies`{意图:{intercept,soft,monitor,note}}`；单位换算（range m→内部 km）在 operator 加载侧；`SIMULATION_SCENARIO_FILE/SIMULATION_KNOWLEDGE_FILE` 可文件覆盖——配置项历史命名，由 app/c2 消费——坏文件 import 期 fail-fast 拒绝启动；getter 每次深拷贝防篡改）**。成本意识：每拍一轮智能体 LLM（**双实例均已禁 thinking**（公共 `get_llm_no_thinking()`：token_plan deepseek-v4 系是 reasoning 模型，80 字研判文案禁思考后单拍 13.7s→1.5s；原 `_analysis_model()` 已下沉为公共变体，咨询实例同禁）；实拍中位 ~2s，偶发 13s 服务端抖动由 45s 超时 + busy-lock 跳拍兜底），默认 2880 轮/天。
-- 测试：`test_maritime.py`（Send 并行/barrier/单目标降级/每轮必推/AI 文案透传与降级/图 checkpointer 真 Redis 回看，V1.0 卡契约断言）/ `test_maritime_agent.py`（双字段 schema 校验/降级/prompt 记忆取材断言）/ `test_tracks_activation.py`（定时器四道闸 + 坏包不刷 ts + 锁维护四态）/ `test_simulation_knowledge.py`（真相源端点免鉴权契约 + getter 深拷贝 + 文件覆盖 fail-fast + scenario GET 缓存 / knowledge 实时拉取 / GET 失败回退 app.c2.knowledge）/ `test_simulation.py`（剧本经纬度数学 + state 窗口 + situation/coa-result（三键+幂等短路）/report-result 端点免鉴权入 state 与 422 + target-history + 任务链 coa-post + report-review）/ `test_coa_agent.py`（新链路九态 + planText 填充三态 + in-flight 去重 + render 模板回退 + 上跳 auto-coa 正向用例）——全部打 `no_db_reset` marker（纯内存单测跳过 conftest 全表 TRUNCATE；maritime 图用例另有 autouse fixture 清图实例单例+auto-coa 打桩，跨测试不串味）。**ts 必须相对当前时间生成**（`_pt(ts=int(time.time())-N)` 工厂，t 是 int UTC 秒）——写死历史时间的测试点隔天被 TTL 窗口当过期点清掉，append 返回 0 断言全崩（写测试当天绿、跨天集体红的隐形陷阱）。**conftest `_isolate_c2` autouse 铁律（零真网）**：c2.push_*（push_situation/push_coa_result/push_report_result）+ aget_target_history 打桩 AsyncMock + scenario GET 缓存预填本地真相源（knowledge 无缓存走打桩 get_c2_client 失败回退本地）——生产者经模块属性访问（`from ... import client as c2` + `c2.push_*`）故打桩全链路生效；新生产者若 from-import 直绑函数名则打桩失效会发真 HTTP。
+- 测试：`test_maritime.py`（Send 并行/barrier/单目标降级/每轮必推/AI 文案透传与降级/图 checkpointer 真 Redis 回看，V1.0 卡契约断言）/ `test_maritime_agent.py`（双字段 schema 校验/降级/prompt 记忆取材断言）/ `test_tracks_activation.py`（定时器四道闸 + 坏包不刷 ts + 锁维护四态）/ `test_tracks_direct_loop.py`（直连循环：build_matrix_from_summaries 四态 / defer_epilogue 双模式 / OperatorError 全降级推卡 / 非 OperatorError 冒泡丢轮 / 空窗返 0 / 推卡串行锁 / 循环闸门）/ `test_simulation_knowledge.py`（真相源端点免鉴权契约 + getter 深拷贝 + 文件覆盖 fail-fast + scenario GET 缓存 / knowledge 实时拉取 / GET 失败回退 app.c2.knowledge）/ `test_simulation.py`（剧本经纬度数学 + state 窗口 + situation/coa-result（三键+幂等短路）/report-result 端点免鉴权入 state 与 422 + target-history + 任务链 coa-post + report-review）/ `test_coa_agent.py`（新链路九态 + planText 填充三态 + in-flight 去重 + render 模板回退 + 上跳 auto-coa 正向用例）——全部打 `no_db_reset` marker（纯内存单测跳过 conftest 全表 TRUNCATE；maritime 图用例另有 autouse fixture 清图实例单例+auto-coa 打桩，跨测试不串味）。**ts 必须相对当前时间生成**（`_pt(ts=int(time.time())-N)` 工厂，t 是 int UTC 秒）——写死历史时间的测试点隔天被 TTL 窗口当过期点清掉，append 返回 0 断言全崩（写测试当天绿、跨天集体红的隐形陷阱）。**conftest `_isolate_c2` autouse 铁律（零真网）**：c2.push_*（push_situation/push_coa_result/push_report_result）+ aget_target_history 打桩 AsyncMock + scenario GET 缓存预填本地真相源（knowledge 无缓存走打桩 get_c2_client 失败回退本地）——生产者经模块属性访问（`from ... import client as c2` + `c2.push_*`）故打桩全链路生效；新生产者若 from-import 直绑函数名则打桩失效会发真 HTTP。
 
 ## 处置方案链路（窗口航迹 → 快速路径（算子四字段 + planText LLM 总结）/ 方案生成智能体完整链 → coa_result 帧 / 主控对话）
 

@@ -442,6 +442,30 @@ async def _writeback_to_consult(user_text: str, ai_text: str) -> None:
 
 _SUPERVISOR_WRITEBACK_TIMEOUT_SEC = 10.0
 
+# 成功轮收尾（双回写 + 记忆滑窗）后台任务集（防 GC；照 graph.py
+# _AUTO_COA_TASKS 范式）——defer_epilogue=True 时移出研判关键路径
+_EPILOGUE_TASKS: set[asyncio.Task] = set()
+
+
+def _on_epilogue_done(task: asyncio.Task) -> None:
+    _EPILOGUE_TASKS.discard(task)
+    if not task.cancelled() and task.exception():
+        logger.error("[situation-agent] 研判收尾后台任务异常", exc_info=task.exception())
+
+
+async def _epilogue(agent, user: str, raw_ai_text: str, analysis_md: str) -> None:
+    """成功轮收尾三步：consult 回写 → supervisor 回写 → 自身记忆滑窗。
+
+    三步串行墙钟上界 10+10s + 裁剪——直连链路 defer_epilogue=True 后台执行
+    不阻塞下一轮；各步内部已带超时与 WARN-only 语义，此处整体兜底再吞一层。
+    """
+    try:
+        await _writeback_to_consult(user, raw_ai_text)
+        await _writeback_to_supervisor(user, analysis_md)
+        await prune_thread_memory(agent, SITUATION_AGENT_THREAD_ID)
+    except Exception:  # noqa: BLE001 —— 旁路增强失败绝不影响研判轮
+        logger.warning("[situation-agent] 研判收尾（回写/滑窗）失败", exc_info=True)
+
 
 async def _writeback_to_supervisor(user_text: str, ai_text: str) -> None:
     """研判结论注入主控值班员对话（supervisor-consult thread，镜像 consult 版）。
@@ -507,6 +531,8 @@ async def _writeback_to_supervisor(user_text: str, ai_text: str) -> None:
 async def ainvoke_situation_agent(
     matrix: dict,
     synthesis: dict,
+    *,
+    defer_epilogue: bool = False,
 ) -> dict | None:
     """当轮分析：矩阵 + 综合算子结果 → {headline, synthesis_text, analysis_md}。
 
@@ -518,6 +544,9 @@ async def ainvoke_situation_agent(
     成功轮额外把 (user 原文, LLM 原始输出) 对注入 consult 记忆（见
     _writeback_to_consult）+ supervisor-consult 会话（见
     _writeback_to_supervisor，值班员对话直接引用历轮研判结论）。
+    收尾三步（双回写 + 记忆滑窗）：默认串行 await（graph 旧路径不回归）；
+    defer_epilogue=True（直连链路）改 create_task(_epilogue) 后台执行，
+    移出研判关键路径（任务集 _EPILOGUE_TASKS 防 GC）。
     任何异常（构建/LLM/超时/结构化失败）→ None
     （不抛），调用方 headline 走模板降级、aiAssess 置 None，card 必推。
     """
@@ -605,10 +634,17 @@ async def ainvoke_situation_agent(
             ai_text=raw_ai_text)
     # consult 记忆增强（raw JSON——situation 自身四段取材靠 JSON 对比）+
     # supervisor-consult 会话注入（analysis_md——值班员可直接引用形态，防
-    # 裸 JSON 模仿污染）；旁路失败均仅 WARN + 自身记忆滑窗；
-    # 双回写串行超时上界 10+10s < analyze_node 45s 预算
-    await _writeback_to_consult(user, raw_ai_text)
-    await _writeback_to_supervisor(user, parsed["analysis_md"])
-
-    await prune_thread_memory(agent, SITUATION_AGENT_THREAD_ID)
+    # 裸 JSON 模仿污染）；旁路失败均仅 WARN + 自身记忆滑窗。
+    # 默认串行（双回写超时上界 10+10s < analyze_node 45s 预算）；
+    # defer_epilogue=True 后台化（直连链路关键路径压低）
+    if defer_epilogue:
+        task = asyncio.create_task(
+            _epilogue(agent, user, raw_ai_text, parsed["analysis_md"])
+        )
+        _EPILOGUE_TASKS.add(task)
+        task.add_done_callback(_on_epilogue_done)
+    else:
+        await _writeback_to_consult(user, raw_ai_text)
+        await _writeback_to_supervisor(user, parsed["analysis_md"])
+        await prune_thread_memory(agent, SITUATION_AGENT_THREAD_ID)
     return parsed

@@ -439,6 +439,9 @@ class Settings(BaseSettings):
     # 近端推送活跃闸（秒）：近 N 秒 subscriber 有收包才跑海防 graph（窗口 300s TTL
     # 太粗，剧本停推后最长 5 分钟仍白跑 LLM；本闸停推即秒级静默）。须 ≤ 定时周期
     tracks_push_fresh_sec: float = 5.0
+    # 直连研判循环退避睡眠（秒）：闸门不放行或空窗轮（研判目标为 0）的间歇；
+    # 活跃时零等待直连下一轮（节拍 = 上一轮关键路径耗时，无定时周期）
+    tracks_direct_loop_idle_sec: float = 1.0
     # 单拍主控激活墙钟（秒）：变体决策 ~1.5s + 工具内研判（图墙钟 180s）+ 收尾
     tracks_supervisor_activation_timeout_sec: float = 240.0
     # 主控记忆滑窗上限：supervisor-timer（每拍激活 3~5 条：节拍 Human + 工具
