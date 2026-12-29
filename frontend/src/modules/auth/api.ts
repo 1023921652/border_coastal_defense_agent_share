@@ -6,9 +6,7 @@ import type {
   EnterpriseLoginRequest,
   TokenOut,
   RefreshRequest,
-  LogoutRequest,
   MeOut,
-  BootstrapRequest,
 } from './types'
 
 const PREFIX = '/v1/auth'
@@ -28,16 +26,7 @@ export async function refresh(req: RefreshRequest): Promise<TokenOut> {
   return data
 }
 
-export async function logout(req: LogoutRequest): Promise<void> {
-  await getClient().post(`${PREFIX}/logout`, req)
-}
-
 export async function getMe(): Promise<MeOut> {
   const { data } = await getClient().get<MeOut>(`${PREFIX}/me`)
-  return data
-}
-
-export async function bootstrap(req: BootstrapRequest): Promise<TokenOut> {
-  const { data } = await getClient().post<TokenOut>(`${PREFIX}/bootstrap`, req)
   return data
 }

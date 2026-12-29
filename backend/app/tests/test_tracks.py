@@ -1,4 +1,4 @@
-"""tracks 接入链测试：TrackWindowRegistry（TTL/硬上限/坏 ts/并发）+ publish 端点（鉴权/发布/超限/校验）。"""
+"""tracks 接入链测试：TrackWindowRegistry（TTL/硬上限/乱序插入/并发）+ tracks 端点（免鉴权直连/发布/超限/校验）。"""
 from __future__ import annotations
 
 import asyncio
@@ -8,36 +8,34 @@ import time
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from app.agent.tracks.schemas import TrackPoint
-from app.agent.tracks.window import TrackWindowRegistry, ts_to_epoch
+from app.agent.tracks.schemas import UpstreamTargetIncrement
+from app.agent.tracks.window import TrackWindowRegistry
 from app.core.config import settings
 
 
-def _pt(target_id="T-1", ts=None, **kw) -> TrackPoint:
+def _pt(uuid="T-1", ts=None, **kw) -> UpstreamTargetIncrement:
     # 默认 ts 取当前时刻——写死历史日期会在跨天后被 TTL 窗口当过期点清掉（踩过的坑）
     base = dict(
-        target_id=target_id, lon=121.5, lat=31.2, sog=5.0, cog=90.0,
-        ts=ts or _iso(time.time()), flag="unknown", anomaly_tags=[],
+        uuid=uuid,
+        t=int(ts if ts is not None else time.time()),
+        type="boat",
+        iff="unknown",
+        rcs=0.8,
+        longitude=121.63,
+        latitude=31.21,
+        altitude=0.0,
+        speed=5.14,
+        domain="surface",
     )
     base.update(kw)
-    return TrackPoint(**base)
+    return UpstreamTargetIncrement(**base)
 
 
-def _iso(epoch: float) -> str:
-    from datetime import datetime, timedelta, timezone
-    bj = timezone(timedelta(hours=8))
-    return datetime.fromtimestamp(epoch, tz=bj).isoformat()
-
-
-# ============ ts 解析 ============
-
-
-def test_ts_to_epoch_valid_and_invalid():
-    assert ts_to_epoch("2026-10-08T15:00:00+08:00") is not None
-    assert ts_to_epoch("not-a-time") is None
-    assert ts_to_epoch("") is None
-    # naive ts 兜底按北京时区解释（不抛）
-    assert ts_to_epoch("2026-10-08T15:00:00") is not None
+def _stream(points: list[UpstreamTargetIncrement]) -> dict:
+    return {
+        "batchTimestamp": int(time.time()),
+        "targets": [p.model_dump() for p in points],
+    }
 
 
 # ============ TrackWindowRegistry ============
@@ -48,45 +46,47 @@ class TestWindowRegistry:
         reg = TrackWindowRegistry(window_sec=300)
         now = time.time()
         await reg.append_batch([
-            _pt(ts=_iso(now - 2)),
-            _pt(ts=_iso(now - 1)),
+            _pt(ts=int(now - 2)),
+            _pt(ts=int(now - 1)),
         ])
         snap = await reg.snapshot()
         assert len(snap["T-1"]) == 2
-        assert snap["T-1"][0]["ts"] < snap["T-1"][1]["ts"]
+        assert snap["T-1"][0]["t"] < snap["T-1"][1]["t"]
 
     async def test_ttl_eviction(self):
         reg = TrackWindowRegistry(window_sec=300)
         now = time.time()
         await reg.append_batch([
-            _pt(ts=_iso(now - 400)),   # 过期
-            _pt(ts=_iso(now - 100)),   # 窗口内
+            _pt(ts=int(now - 400)),   # 过期
+            _pt(ts=int(now - 100)),   # 窗口内
         ])
         snap = await reg.snapshot()
         assert len(snap["T-1"]) == 1
-        assert snap["T-1"][0]["ts"] == _iso(now - 100)
-
-    async def test_bad_ts_dropped_not_batch(self):
-        reg = TrackWindowRegistry(window_sec=300)
-        n = await reg.append_batch([
-            _pt(ts="garbage"),
-            _pt(ts=_iso(time.time())),
-        ])
-        assert n == 1
-        snap = await reg.snapshot()
-        assert len(snap["T-1"]) == 1
+        assert snap["T-1"][0]["t"] == int(now - 100)
 
     async def test_hard_cap_per_target(self):
         reg = TrackWindowRegistry(window_sec=3600, max_points_per_target=5)
         now = time.time()
-        await reg.append_batch([_pt(ts=_iso(now - i)) for i in range(10)])
+        await reg.append_batch([_pt(ts=int(now - i)) for i in range(10)])
         snap = await reg.snapshot()
-        assert len(snap["T-1"]) == 5  # 留最新 5 点
+        assert len(snap["T-1"]) == 5  # 留最新 5 点（now-4 .. now-0）
+        assert snap["T-1"][0]["t"] == int(now - 4)
+
+    async def test_out_of_order_insert_positioned(self):
+        """乱序点按时间升序定位插入（剧本重启等边界），快照仍时间升序。"""
+        reg = TrackWindowRegistry(window_sec=300)
+        now = time.time()
+        await reg.append_batch([_pt(ts=int(now - 1))])
+        await reg.append_batch([_pt(ts=int(now - 3))])  # 乱序旧点
+        await reg.append_batch([_pt(ts=int(now - 2))])  # 乱序中间点
+        snap = await reg.snapshot()
+        ts_list = [p["t"] for p in snap["T-1"]]
+        assert ts_list == sorted(ts_list) == [int(now - 3), int(now - 2), int(now - 1)]
 
     async def test_empty_target_removed(self):
         reg = TrackWindowRegistry(window_sec=300)
         now = time.time()
-        await reg.append_batch([_pt(ts=_iso(now - 400))])
+        await reg.append_batch([_pt(ts=int(now - 400))])
         snap = await reg.snapshot()
         assert "T-1" not in snap
         assert await reg.target_ids() == []
@@ -101,19 +101,30 @@ class TestWindowRegistry:
         reg = TrackWindowRegistry(window_sec=300)
         now = time.time()
         await reg.append_batch([
-            _pt(ts=_iso(now - 2)),
-            _pt(ts=_iso(now - 1)),
+            _pt(ts=int(now - 2)),
+            _pt(ts=int(now - 1)),
         ])
         latest = await reg.latest("T-1")
-        assert latest["ts"] == _iso(now - 1)
+        assert latest["t"] == int(now - 1)
         assert await reg.latest("nope") is None
+
+    async def test_target_snapshots_latest_only(self):
+        reg = TrackWindowRegistry(window_sec=300)
+        now = time.time()
+        await reg.append_batch([
+            _pt(ts=int(now - 2)),
+            _pt("T-2", ts=int(now - 1), rcs=1.6),
+        ])
+        snaps = await reg.target_snapshots()
+        assert set(snaps.keys()) == {"T-1", "T-2"}
+        assert snaps["T-2"]["rcs"] == 1.6
 
     async def test_concurrent_append_snapshot(self):
         """并发 append + snapshot 不炸不丢锁（30 并发混跑）。"""
         reg = TrackWindowRegistry(window_sec=300)
 
         async def writer(i: int):
-            await reg.append_batch([_pt(f"T-{i % 3}", ts=_iso(time.time() - 0.1 * i))])
+            await reg.append_batch([_pt(f"T-{i % 3}", ts=int(time.time()) - i)])
 
         async def reader():
             for _ in range(10):
@@ -124,7 +135,7 @@ class TestWindowRegistry:
         assert set(snap.keys()) == {"T-0", "T-1", "T-2"}
 
 
-# ============ publish 端点 ============
+# ============ tracks 端点 ============
 
 
 async def _bootstrap_headers(client: AsyncClient):
@@ -143,14 +154,18 @@ async def _bootstrap_headers(client: AsyncClient):
         return {"Authorization": f"Bearer {r.json()['access_token']}"}
 
 
-class TestPublishEndpoint:
-    async def test_no_token_401(self):
+class TestTracksEndpoint:
+    async def test_no_token_allowed(self):
+        """免鉴权（认证预留）：无 token 直连空批 200 + 信封 accepted=0。"""
         from app.main import app
         async with AsyncClient(
             transport=ASGITransport(app=app), base_url="http://test"
         ) as c:
-            r = await c.post("/api/v3/tracks/publish", json=[])
-            assert r.status_code == 401
+            r = await c.post("/api/v1/agent/tracks", json={"batchTimestamp": 0, "targets": []})
+            assert r.status_code == 200
+            body = r.json()
+            assert body["code"] == 200
+            assert body["data"] == {"accepted": 0, "subscribers": 0}
 
     async def test_publish_ok(self, monkeypatch):
         from app.main import app
@@ -167,17 +182,19 @@ class TestPublishEndpoint:
             transport=ASGITransport(app=app), base_url="http://test"
         ) as c:
             headers = await _bootstrap_headers(c)
-            body = [_pt("T-17", flag="black", anomaly_tags=["speed_surge"]).model_dump()]
-            r = await c.post("/api/v3/tracks/publish", json=body, headers=headers)
+            body = _stream([_pt("T-17", iff="hostile")])
+            r = await c.post("/api/v1/agent/tracks", json=body, headers=headers)
             assert r.status_code == 200, r.text
             data = r.json()
-            assert data == {"accepted": 1, "subscribers": 1}
+            assert data["code"] == 200
+            assert data["data"] == {"accepted": 1, "subscribers": 1}
 
         assert len(calls) == 1
         assert calls[0][0] == settings.tracks_channel
         parsed = json.loads(calls[0][1])
-        assert parsed[0]["target_id"] == "T-17"
-        assert parsed[0]["flag"] == "black"
+        assert parsed["batchTimestamp"] == body["batchTimestamp"]
+        assert parsed["targets"][0]["uuid"] == "T-17"
+        assert parsed["targets"][0]["iff"] == "hostile"
 
     async def test_empty_batch_no_publish(self, monkeypatch):
         from app.main import app
@@ -194,9 +211,9 @@ class TestPublishEndpoint:
             transport=ASGITransport(app=app), base_url="http://test"
         ) as c:
             headers = await _bootstrap_headers(c)
-            r = await c.post("/api/v3/tracks/publish", json=[], headers=headers)
+            r = await c.post("/api/v1/agent/tracks", json=_stream([]), headers=headers)
             assert r.status_code == 200
-            assert r.json() == {"accepted": 0, "subscribers": 0}
+            assert r.json()["data"] == {"accepted": 0, "subscribers": 0}
         assert called == []
 
     async def test_oversize_batch_413(self):
@@ -205,9 +222,25 @@ class TestPublishEndpoint:
             transport=ASGITransport(app=app), base_url="http://test"
         ) as c:
             headers = await _bootstrap_headers(c)
-            body = [_pt(f"T-{i}").model_dump() for i in range(201)]
-            r = await c.post("/api/v3/tracks/publish", json=body, headers=headers)
+            body = _stream([_pt(f"T-{i}") for i in range(201)])
+            r = await c.post("/api/v1/agent/tracks", json=body, headers=headers)
             assert r.status_code == 413
+            assert r.json()["code"] == 41301
+            assert r.json()["data"] is None
+
+    async def test_extra_field_422(self):
+        """extra=forbid：残留 name/motion 等旧键整包拒绝（40001）。"""
+        from app.main import app
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as c:
+            headers = await _bootstrap_headers(c)
+            bad = _pt().model_dump() | {"name": "残留旧键"}
+            body = _stream([]) | {"targets": [bad]}
+            r = await c.post("/api/v1/agent/tracks", json=body, headers=headers)
+            assert r.status_code == 422
+            assert r.json()["code"] == 40001
+            assert r.json()["data"]["errors"]  # 校验明细列表
 
     async def test_bad_point_422(self):
         from app.main import app
@@ -215,6 +248,76 @@ class TestPublishEndpoint:
             transport=ASGITransport(app=app), base_url="http://test"
         ) as c:
             headers = await _bootstrap_headers(c)
-            bad = _pt().model_dump() | {"lon": 999}
-            r = await c.post("/api/v3/tracks/publish", json=[bad], headers=headers)
+            bad = _pt().model_dump() | {"longitude": 999}  # 平铺字段越界
+            body = _stream([]) | {"targets": [bad]}
+            r = await c.post("/api/v1/agent/tracks", json=body, headers=headers)
             assert r.status_code == 422
+            assert r.json()["code"] == 40001
+            assert r.json()["data"]["errors"]  # 校验明细列表
+
+    async def test_nested_position_rejected_422(self):
+        """旧嵌套结构（position 键）整包拒绝——V1.0 新契约经纬度顶层平铺。"""
+        from app.main import app
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as c:
+            headers = await _bootstrap_headers(c)
+            bad = _pt().model_dump() | {
+                "position": {"longitude": 121.63, "latitude": 31.21,
+                             "altitude": 0.0, "speed": 5.14},
+            }
+            body = _stream([]) | {"targets": [bad]}
+            r = await c.post("/api/v1/agent/tracks", json=body, headers=headers)
+            assert r.status_code == 422
+            assert r.json()["code"] == 40001
+
+    async def test_rcs_zero_normalized_to_default(self, monkeypatch):
+        """rcs=0（零散射物理不可能的上游误报值）入口归一默认 1.0，
+        且归一值随 publish 流入 Redis 下游（非仅模型层）。"""
+        from app.main import app
+        calls: list[str] = []
+
+        async def fake_publish(channel: str, payload: str) -> int:
+            calls.append(payload)
+            return 1
+
+        monkeypatch.setattr(
+            "app.api.v1.tracks.str_redis_client.publish", fake_publish
+        )
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as c:
+            # 工厂构造即过校验器（已归一），必须 dict 覆写直发原始 0 值
+            # 才能测到 HTTP 入口归一
+            bad = _pt("T-17").model_dump() | {"rcs": 0}
+            r = await c.post(
+                "/api/v1/agent/tracks", json=_stream([]) | {"targets": [bad]}
+            )
+            assert r.status_code == 200, r.text
+            assert r.json()["data"] == {"accepted": 1, "subscribers": 1}
+        assert json.loads(calls[0])["targets"][0]["rcs"] == 1.0
+
+    async def test_rcs_normal_value_untouched(self, monkeypatch):
+        """正常 rcs 照常透传（防校验器误伤），缺省不传仍默认 1.0。"""
+        from app.main import app
+        calls: list[str] = []
+
+        async def fake_publish(channel: str, payload: str) -> int:
+            calls.append(payload)
+            return 1
+
+        monkeypatch.setattr(
+            "app.api.v1.tracks.str_redis_client.publish", fake_publish
+        )
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as c:
+            normal = _pt("T-17").model_dump() | {"rcs": 2.5}
+            omitted = {
+                k: v for k, v in _pt("T-21").model_dump().items() if k != "rcs"
+            }
+            body = _stream([]) | {"targets": [normal, omitted]}
+            r = await c.post("/api/v1/agent/tracks", json=body)
+            assert r.status_code == 200, r.text
+        published = json.loads(calls[0])["targets"]
+        assert [p["rcs"] for p in published] == [2.5, 1.0]

@@ -1,15 +1,15 @@
-"""增量航迹 Redis 订阅者（lifespan 后台 task）。
+"""增量航迹 Redis 订阅者（lifespan 后台 task）——纯入队，零研判职责。
 
 无人兜底的后台消费者必须自带重连：
 - 外层 while 断线重连：get_message 抛错 → sleep(1) 重建 pubsub 重订阅
-- 60s 看门狗：无任何消息强制重建（防静默半开连接——TCP 没断但服务端已丢订阅）
-- 多 worker 防重复：Redis SET NX tracks:subscriber_lock；拿不到锁的进程
-  降级 passive（只入队不激活）。锁带 TTL + 周期续期，进程崩溃后其它
-  worker 可在 TTL 后接管（dev 单 worker 无感，k8s 多 replica 保命）。
-  锁操作全部 Lua 原子 acquire-or-keep：锁归我 → 续期；不归 → NX 抢。
-  看门狗/异常重建不释放锁（仅任务真正退出释放），单实例重建后无缝保
-  active，多实例无「释放→重抢」惊群窗口
-- 每包：JSON 解析（坏包 WARN 丢弃）→ track_registry 入队 → maybe_activate
+- 60s 看门狗：长静默先 pubsub.ping() 探活——pong=连接健康（上游停推，
+  重置计时继续等，不空转重建）；ping 超时/异常才重建（防静默半开连接
+  ——TCP 没断但服务端已丢订阅）
+- 每包：JSON 解析（坏包 WARN 丢弃）→ track_registry 入队
+
+worker 锁与研判激活已迁 activator.py（定时器驱动）：本文件不再判定
+active/passive，所有进程都入队本地 Registry（多 worker 下各自持有完整
+态势窗，研判由 activator 的锁持有者独跑）。
 """
 
 from __future__ import annotations
@@ -17,39 +17,30 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import time
 
-from app.agent.tracks.schemas import TrackPoint
+from app.agent.tracks.schemas import UpstreamEventStream
 from app.agent.tracks.window import track_registry
 from app.core.config import settings
 from app.db.redis.clients import str_redis_client
 
 logger = logging.getLogger(__name__)
 
-_WATCHDOG_SEC = 60.0          # 无消息看门狗：超时强制重建连接
-_LOCK_KEY = "tracks:subscriber_lock"
-_LOCK_TTL_SEC = 30            # worker 锁 TTL（崩溃后其它 worker 接管窗口）
-_LOCK_REFRESH_SEC = 10.0      # 锁续期周期（< TTL/2）
-_WORKER_ID = f"pid{os.getpid()}-{time.time():.0f}"
+_WATCHDOG_SEC = 60.0          # 无消息看门狗：超时先探活，真坏才重建
+_PING_TIMEOUT_SEC = 3.0       # 探活超时：超过视为连接已坏
 
-# acquire-or-keep：锁归本进程 → 原子续期返回 1；不归 → SET NX 抢（抢到返回 OK，失败返回 nil）。
-# 必须整体 Lua 原子：拆成「GET 判归我 + SET 覆盖」两条命令时，中间锁恰好过期被
-# 其它 worker 抢走会被盲目覆盖 → 双 active。
-_ACQUIRE_OR_KEEP_LUA = (
-    "if redis.call('get', KEYS[1]) == ARGV[1] "
-    "then redis.call('set', KEYS[1], ARGV[1], 'ex', ARGV[2]) return 1 end "
-    "return redis.call('set', KEYS[1], ARGV[1], 'nx', 'ex', ARGV[2])"
-)
 
-# 释放锁：value 比对一致才删（Lua 原子，防 TTL 过期后误删他人的 key；与 voice.py _RELEASE_SEM_LUA 同款）
-_RELEASE_LOCK_LUA = (
-    "if redis.call('get', KEYS[1]) == ARGV[1] "
-    "then return redis.call('del', KEYS[1]) else return 0 end"
-)
+async def _connection_alive(pubsub) -> bool:
+    """pubsub 连接探活（订阅连接上直接发 PING 合法）。
 
-# 激活后台任务集（防 GC；完成后自动移除）
-_activation_tasks: set[asyncio.Task] = set()
+    只要 pong 不抛即视为健康；wait_for 取消造成的解析器残态无碍——
+    本函数返回 False 后调用方必然走重建路径，旧 pubsub 整体丢弃。
+    """
+    try:
+        await asyncio.wait_for(pubsub.ping(), timeout=_PING_TIMEOUT_SEC)
+    except Exception:
+        return False
+    return True
 
 
 async def _sleep(sec: float) -> None:
@@ -60,79 +51,42 @@ async def _sleep(sec: float) -> None:
         raise
 
 
-async def _acquire_worker_lock() -> bool:
-    """acquire-or-keep：锁归我 → 续期；不归 → NX 抢（全程原子）。"""
-    try:
-        ok = await str_redis_client.eval(
-            _ACQUIRE_OR_KEEP_LUA, 1, _LOCK_KEY, _WORKER_ID, _LOCK_TTL_SEC
-        )
-        return bool(ok)
-    except Exception:
-        # Redis 拿锁失败不阻止本进程工作（订阅本身还要靠 Redis，真挂了订阅循环自己重连）
-        logger.warning("[tracks-subscriber] worker 锁获取失败，按 active 运行", exc_info=True)
-        return True
+async def _handle_message(data) -> None:
+    """单包处理：解析 → 入队；坏包 WARN 丢弃不炸循环。
 
+    UpstreamEventStream 嵌套校验（targets 逐点，camelCase/extra=forbid），
+    任一点坏整包丢弃——保持既有粒度：半包入队会造成时间窗点列残缺。
 
-async def _refresh_worker_lock() -> None:
-    """周期续期（同 acquire-or-keep 脚本）：锁已易主时不覆盖、只告警。"""
-    try:
-        ok = await str_redis_client.eval(
-            _ACQUIRE_OR_KEEP_LUA, 1, _LOCK_KEY, _WORKER_ID, _LOCK_TTL_SEC
-        )
-        if not ok:
-            logger.warning("[tracks-subscriber] worker 锁已易主，本轮维持 active，下轮重建时降级 passive")
-    except Exception:
-        logger.warning("[tracks-subscriber] worker 锁续期失败", exc_info=True)
-
-
-async def _release_worker_lock() -> None:
-    """退出时释放锁（Lua 原子比对删除——GET 后锁恰好过期被他人抢走时防误删）。"""
-    try:
-        await str_redis_client.eval(_RELEASE_LOCK_LUA, 1, _LOCK_KEY, _WORKER_ID)
-    except Exception:
-        pass
-
-
-async def _handle_message(data, activate: bool) -> None:
-    """单包处理：解析 → 入队 →（active 时）激活主控；坏包 WARN 丢弃不炸循环。"""
+    全量入窗（含友方——态势显示需要：目标队列/海图尾迹出友方）；
+    「友方不参与研判链」的过滤统一在研判入口做
+    （tool/_shared/operators.py::research_targets_from_snap，单一真相源）。
+    """
     if isinstance(data, bytes):
         # errors="replace" 的作用是：当字节序列无法按 UTF-8 正常解码时，不抛异常，而是用替换字符 �（U+FFFD）代替那些非法字节。
         data = data.decode("utf-8", errors="replace")
     try:
-        raw = json.loads(data)
-        if not isinstance(raw, list):
-            raise ValueError("payload 非数组")
-        points = [TrackPoint(**p) for p in raw]
+        stream = UpstreamEventStream.model_validate_json(data)
     except Exception:
         logger.warning("[tracks-subscriber] 坏包丢弃：%r", str(data)[:200])
         return
 
-    n = await track_registry.append_batch(points)
-    if n and activate:
-        # 关键：不在收包循环里 await 主控一轮（30-60s）——否则 pubsub 积压
-        # 按轮消化（每轮只处理一条旧消息），Registry 落后实时态势一整轮。
-        # create_task 发射 + activator busy-lock 跳拍，循环保持 1Hz 排空。
-        from app.agent.tracks.activator import maybe_activate
-        t = asyncio.create_task(maybe_activate(n))
-        _activation_tasks.add(t)
-        t.add_done_callback(_activation_tasks.discard)
+    await track_registry.append_batch(stream.targets)
+
+    # 刷新近端推送时间戳：供 activator 第③闸近端活跃判定（入队成功才刷，
+    # 坏包丢弃路径不触发；passive 进程也刷——升级 active 时本地 ts 是真实值。
+    # 延迟 import 防包内顶层互相引用）
+    from app.agent.tracks.activator import mark_push_received
+
+    mark_push_received()
 
 
 async def _subscribe_loop() -> None:
     """一轮订阅生命周期：subscribe → 收包循环 →（异常/看门狗）返回由外层重建。"""
-    active = await _acquire_worker_lock()
-    if not active:
-        logger.info("[tracks-subscriber] worker 锁被占，降级 passive（只入队不激活）")
-
     pubsub = str_redis_client.pubsub()
     await pubsub.subscribe(settings.tracks_channel)
-    logger.info(
-        "[tracks-subscriber] 已订阅 %s（mode=%s）",
-        settings.tracks_channel, "active" if active else "passive",
-    )
-
+    logger.info("[tracks-subscriber] 已订阅 %s", settings.tracks_channel)
+    # time.monotonic() 拿到的是单调时钟的当前读数，返回一个 float，单位是秒。
     last_msg_ts = time.monotonic()
-    last_lock_refresh = time.monotonic()
     try:
         while True:
             # ignore_subscribe_messages=True 的作用是：忽略 Redis Pub/Sub 的订阅/取消订阅确认消息，只返回真正的业务消息。
@@ -142,22 +96,23 @@ async def _subscribe_loop() -> None:
             now = time.monotonic()
             if msg and msg.get("type") == "message":
                 last_msg_ts = now
-                # passive 进程也入队（本地 Registry 同步态势），仅 active 激活主控
-                await _handle_message(msg.get("data"), activate=active)
-            # 看门狗：长静默强制重建（1Hz 业务下 60s 无消息 ≈ 连接已坏）
+                await _handle_message(msg.get("data"))
+            # 看门狗：长静默先探活再裁决（1Hz 业务下 60s 无消息要么上游停推
+            # 要么连接已坏——ping 区分两者，健康就不空转重建）
             if now - last_msg_ts > _WATCHDOG_SEC:
+                if await _connection_alive(pubsub):
+                    logger.debug(
+                        "[tracks-subscriber] %.0fs 无消息但 ping 通（上游停推），继续等待",
+                        _WATCHDOG_SEC,
+                    )
+                    last_msg_ts = now
+                    continue
                 logger.warning(
-                    "[tracks-subscriber] %.0fs 无消息，看门狗重建连接", _WATCHDOG_SEC
+                    "[tracks-subscriber] %.0fs 无消息且 ping 失败，看门狗重建连接",
+                    _WATCHDOG_SEC,
                 )
                 return
-            if active and now - last_lock_refresh > _LOCK_REFRESH_SEC:
-                await _refresh_worker_lock()
-                last_lock_refresh = now
     finally:
-        # 只关连接不释放锁：看门狗/异常重建后下一轮 acquire-or-keep 无缝续期保
-        # active——若在此释放，sleep(1s) 重抢的窗口会被同相位重建的邻居插队，
-        # 造成单实例也 active/passive 交替（本文件修过的 bug）。锁只在
-        # run_tracks_subscriber 真正退出（CancelledError）时释放。
         try:
             await pubsub.unsubscribe(settings.tracks_channel)
             await pubsub.aclose()
@@ -167,15 +122,11 @@ async def _subscribe_loop() -> None:
 
 async def run_tracks_subscriber() -> None:
     """lifespan 后台 task 入口；永不正常返回（CancelledError 结束）。"""
-    try:
-        while True:
-            try:
-                await _subscribe_loop()
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.warning("[tracks-subscriber] 订阅异常，1s 后重连", exc_info=True)
-            await _sleep(1.0)
-    finally:
-        # 唯一的锁释放点：进程关闭/任务取消（Lua 比对本进程 WORKER_ID，锁已易主则 no-op）
-        await _release_worker_lock()
+    while True:
+        try:
+            await _subscribe_loop()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("[tracks-subscriber] 订阅异常，1s 后重连", exc_info=True)
+        await _sleep(1.0)

@@ -6,6 +6,7 @@
          ChatView 消息漫游（↑/↓）高亮与 scrollIntoView 定位锚 -->
     <MessageItem
       :id="`ba-v3-msg-${i}`"
+      class="ba-v3-msg-row"
       :class="{ 'is-roving-active': i === props.rovingIndex }"
       :msg="msg"
       @open-image="(img) => emit('open-image', img)"
@@ -169,6 +170,32 @@ watch(
   },
 )
 
+// 流式结束定位：streamingIndex ≥0 → -1 即一轮收尾（成功/中断/失败 finally 统一
+// 置 -1，语音 _endVoiceTurn 同）。oldVal 即本轮 assistant 占位索引——isProcessing
+// 互斥保证流式期间无新消息插入，索引不漂移；abort-空占位/登出清空时消息已被
+// splice/清空，取不到自然 no-op。仅在 sticky（用户全程贴底跟随）时定位，
+// 上滚翻历史不劫持滚动；失败/中断（有内容）同样定位保持行为一致。
+watch(
+  () => chat.streamingIndex,
+  (newVal, oldVal) => {
+    if (newVal !== -1 || oldVal === undefined || oldVal < 0) return
+    if (!isStickyBottom.value) return
+    const finished = chat.messages[oldVal]
+    if (!finished || finished.role !== 'assistant') return
+    void nextTick(() => {
+      const container = document.querySelector('.ba-v3-messages')
+      if (!container) return
+      const idStr = String(finished.id ?? finished.message_uuid ?? '')
+      const el = container.querySelector<HTMLElement>(
+        `[data-msg-id="${CSS.escape(idStr)}"]`,
+      )
+      // 正常收尾后 ThinkingBlock 自动折叠收缩气泡底部——元素顶部位置不受影响，
+      // nextTick 后折叠已应用，定位稳定
+      el?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    })
+  },
+)
+
 // 历史搜索跳转触发：滚动到目标 + flash 闪烁 + 重置 sticky（防流式追加打断）
 watch(
   () => chat.highlightedMessageId,
@@ -264,6 +291,12 @@ defineExpose({ scrollToBottom })
 </script>
 
 <style scoped lang="scss">
+// 流式结束定位 block:'start' 的呼吸空间：scroll-margin 只影响 scrollIntoView
+// 对齐不影响布局；搜索跳转 block:'center' 受 8px 影响可忽略
+.ba-v3-msg-row {
+  scroll-margin-top: 8px;
+}
+
 .ba-v3-older-spinner {
   text-align: center;
   padding: 8px;

@@ -1,194 +1,157 @@
-"""海防研判 StateGraph——确定性编排图（LLM 智能都在算子里，流程固定）。
+"""海防智能体（maritime consult agent）——值班员咨询实例。
 
-```
-START → prepare → [Send×N] intent → join → [Send×N] threat → gate → assemble → END
-                                                                └→ END（skip，静默）
-```
+研判链 AI 文案层已拆至 situation_agent 包（态势分析智能体，独立
+checkpoint）；本模块只剩咨询实例：自然语言作答，挂内部工具
+refresh_maritime_assessment（按时间窗最新航迹重跑三算子的只读快照）。
 
-- Send API（map-reduce）+ **显式 join 节点**：Send 节点的条件出边按实例求值
-  （每个 intent 实例完成各触发一次路由，各自只见部分 state），链式 Send fanout
-  会 N² 放大算子调用。普通节点会把并行写收敛为单实例再进下一 superstep——
-  join 空节点先收敛全部意图结果，再 fanout threat，保证每目标只调一次
-- intent/threat 节点收到的是 Send arg（私有输入），返回值经 merge_dicts
-  reducer 合并进共享 state（并行写安全）
-- 算子节点 wrapper：单目标失败 → {status: failed} 降级，不阻断整图
-  （其余目标照常出矩阵，卡片标注「研判降级」）；Semaphore 限流防打爆 operator
-- 图不配 checkpointer：每轮全量解算，无会话语义
+记忆来源（maritime-auto thread）：①咨询自身问答；②态势分析智能体每轮
+研判成功后注入的 (当轮材料 Human, 结论 AI) 消息对（bridge 回写主控同
+范式，格式与旧分析实例直接写入的一致）——consult 凭历轮研判记忆作答。
+system_prompt 静态注入不进 checkpoint。
+
+记忆滑窗（consult 成功后触发）：thread 消息数超
+maritime_agent_memory_max_messages 时按**完整轮**删最老消息（_shared.
+prune_thread_memory 同源实现；失败仅 WARN，记忆多留几条无害）。
+
+降级铁律：consult_maritime_agent 失败抛 MaritimeError 由 @tool 层转 ⚠️。
 """
-
 from __future__ import annotations
 
 import asyncio
 import logging
 
-from langgraph.graph import END, START, StateGraph
-from langgraph.types import Send
+from langchain.agents import create_agent
+from langchain_core.messages import HumanMessage
 
-from app.agent.subagent.maritime.assembly import assemble_card
-from app.agent.subagent.maritime.gate import GateDecision, TargetSnapshot, evaluate
-from app.agent.subagent.maritime.state import MaritimeState
-from app.agent.tool._shared.exceptions import OperatorError
-from app.agent.tool._shared.operators import af_intent, af_threat
-from app.agent.tracks.window import track_registry
+from app.agent.checkpointer import get_subagent_checkpointer
+from app.agent.llm import get_llm_no_thinking
+from app.agent.middleware import (
+    ModelCallLimitMiddleware,
+    ModelRetryMiddleware,
+    OrphanToolCallSanitizerMiddleware,
+    ToolErrorMiddleware,
+)
+from app.agent.subagent._shared import (
+    last_ai_text,
+    prune_thread_memory,
+    propagate_tenant_context_from_config,
+)
+from app.agent.subagent.maritime.exceptions import MaritimeError
+from app.agent.tool.maritime import refresh_maritime_assessment
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
-# Send 并行限流（跨节点共享：intent 与 threat 同一时刻总量受控）
-_operator_sem = asyncio.Semaphore(settings.maritime_operator_concurrency)
+# thread_id 无冒号（chat history 文件持久化拿它当文件名，Windows 非法）。
+# consult 记忆 thread：写入方=consult 自身问答 + situation_agent 每轮研判注入
+MARITIME_AGENT_THREAD_ID = "maritime-auto"
+
+MARITIME_CONSULT_SYSTEM_PROMPT = """你是边海防指控平台的海防智能体（值班咨询员），为值班员解答海防态势相关问题。
+
+记忆使用：你的历史消息是历轮自动研判记录（含目标意图/威胁/等级、触发原因与研判卡片文案）与过往咨询问答——凭这些跨轮记忆作答，重点是目标威胁演变趋势、重复异常事件、历史研判结论。
+
+工具使用：refresh_maritime_assessment 可获取**当前最新**多目标研判快照（重跑三算子）。
+- 问题涉当前实时态势（「现在什么情况」「最新威胁」），或记忆可能过时/不足时，先调它再综合作答
+- 涉及历史趋势/演变的问题直接凭记忆作答即可，不必重跑
+
+作答铁律：
+- 用自然语言直接作答，禁止输出 JSON、markdown 围栏或任何结构化格式包装
+- 涉及 score/level/position 等数据时以工具结果或记忆中的研判记录为准，禁止编造；两者都没有的直说"暂无记录"，禁止臆测
+- 简洁专业，一般不超过 5 句；引用目标编号（如 T-17），数字优先于形容词"""
 
 
-# ============ prepare：快照目标列表入 state ============
+# 进程级单例 + 共享构建锁（照抄 rag_search/agent.py 双检范式）
+_consult_agent = None
+_build_lock = asyncio.Lock()
 
 
-async def prepare_node(state: MaritimeState) -> dict:
-    """时间窗快照 → targets 列表（含各目标 track_window 与最新点摘要）。"""
-    snap = await track_registry.snapshot()
-    targets = [
-        {
-            "target_id": tid,
-            "track_window": pts,
-            "latest": pts[-1],
-        }
-        for tid, pts in snap.items()
-        if pts
-    ]
-    return {"targets": targets, "intent_results": {}, "threat_results": {}}
+async def _build_maritime_agent(
+    system_prompt: str, name: str, tools=(), model=None
+):
+    """构建工厂：checkpointer namespace=subagent:maritime + thread=maritime-auto
+    ——与 situation_agent 注入目标同源（consult 记忆互通的结构基础）。"""
+    checkpointer = await get_subagent_checkpointer("maritime")
+    agent = create_agent(
+        model=model or get_llm_no_thinking(),
+        tools=list(tools),  # 咨询实例挂最新态势工具
+        middleware=[
+            ToolErrorMiddleware(),
+            ModelCallLimitMiddleware(),
+            OrphanToolCallSanitizerMiddleware(),
+            ModelRetryMiddleware(),
+        ],
+        checkpointer=checkpointer,
+        name=name,
+        system_prompt=system_prompt,
+    )
+    logger.info(
+        "[maritime-agent] %s built (tools=%d, checkpointer=%s)",
+        name,
+        len(tools),
+        "enabled" if checkpointer is not None else "none",
+    )
+    return agent
 
 
-def _fanout_intent(state: MaritimeState) -> list[Send]:
-    return [Send("intent", {"target": t}) for t in state["targets"]]
-
-
-# ============ intent / threat 算子节点（Send 私有输入） ============
-
-
-async def intent_node(payload: dict) -> dict:
-    t = payload["target"]
-    tid = t["target_id"]
-    async with _operator_sem:
+async def get_maritime_consult_agent():
+    """咨询/多功能实例：自然语言作答 + 最新态势工具（refresh_maritime_assessment）。"""
+    global _consult_agent
+    if _consult_agent is not None:
+        return _consult_agent
+    async with _build_lock:
+        if _consult_agent is not None:
+            return _consult_agent
         try:
-            result = await af_intent(tid, t["track_window"])
-            return {"intent_results": {tid: result}}
-        except OperatorError as e:
-            logger.warning("[maritime] %s 意图算子降级：%s", tid, e)
-            return {"intent_results": {tid: {"intent": "未知", "confidence": 0.0,
-                                             "triggers": [], "status": "failed"}}}
+            _consult_agent = await _build_maritime_agent(
+                MARITIME_CONSULT_SYSTEM_PROMPT, "maritime_consult_agent",
+                tools=(refresh_maritime_assessment,),
+            )
+        except Exception:
+            logger.exception("[maritime-agent] 咨询实例构建失败")
+            raise
+    return _consult_agent
 
 
-def _fanout_threat(state: MaritimeState) -> list[Send]:
-    # join 节点收敛后 state 已含全部意图结果
-    sends = []
-    for t in state["targets"]:
-        tid = t["target_id"]
-        sends.append(Send("threat", {
-            "target": t,
-            "intent_result": state["intent_results"].get(tid) or {},
-        }))
-    return sends
+def reset_maritime_agent() -> None:
+    """测试用：重置咨询单例。"""
+    global _consult_agent
+    _consult_agent = None
 
 
-async def threat_node(payload: dict) -> dict:
-    t = payload["target"]
-    tid = t["target_id"]
-    intent = payload["intent_result"]
-    async with _operator_sem:
-        try:
-            result = await af_threat(tid, t["track_window"], intent)
-            result["_intent"] = intent  # 装配节点要用（避免二次查询）
-            return {"threat_results": {tid: result}}
-        except OperatorError as e:
-            logger.warning("[maritime] %s 威胁算子降级：%s", tid, e)
-            return {"threat_results": {tid: {"threat_score": 0, "threat_level": "low",
-                                             "factors": [], "status": "failed",
-                                             "_intent": intent}}}
-
-
-# ============ join：收敛意图并行写（空节点，见模块 docstring） ============
-
-
-async def join_intent_node(state: MaritimeState) -> dict:
-    """no-op：普通节点把同 superstep 的并行写收敛为单实例，barrier 语义。"""
-    return {}
-
-
-# ============ gate：推送门禁 ============
-
-
-def _build_matrix(state: MaritimeState) -> dict[str, TargetSnapshot]:
-    """意图 + 威胁结果 → gate 输入矩阵。"""
-    matrix: dict[str, TargetSnapshot] = {}
-    for t in state["targets"]:
-        tid = t["target_id"]
-        threat = state["threat_results"].get(tid) or {}
-        intent = threat.get("_intent") or state["intent_results"].get(tid) or {}
-        latest = t["latest"]
-        status = "failed" if (threat.get("status") == "failed" or intent.get("status") == "failed") else "ok"
-        matrix[tid] = TargetSnapshot(
-            target_id=tid,
-            flag=latest.get("flag", "unknown"),
-            intent=intent.get("intent", "未知"),
-            confidence=float(intent.get("confidence") or 0.0),
-            threat_score=int(threat.get("threat_score") or 0),
-            threat_level=threat.get("threat_level", "low"),
-            anomaly_tags=latest.get("anomaly_tags", []),
-            status=status,
-        )
-    return matrix
-
-
-async def gate_node(state: MaritimeState) -> dict:
-    matrix = _build_matrix(state)
-    decision: GateDecision = evaluate(matrix)
-    if decision.passed:
-        logger.info("[maritime] gate 放行 %s：%s", decision.priority, decision.reason)
+def _agent_config() -> dict:
+    """后台 task 无 HTTP 入口，contextvar 为空——tenant 三元组显式进 config，
+    由 propagate_tenant_context_from_config 重建。"""
     return {
-        "matrix": {tid: vars(s) for tid, s in matrix.items()},
-        "gate_passed": decision.passed,
-        "priority": decision.priority,
-        "gate_reason": decision.reason,
+        "configurable": {
+            "thread_id": MARITIME_AGENT_THREAD_ID,
+            # 应该不起作用，会使用上下文中的租户和用户
+            "tenant_id": settings.tracks_system_tenant_id,
+            "user_id": settings.tracks_system_user_id,
+            "scopes": [],
+        },
+        "recursion_limit": 8,
     }
 
 
-def _route_after_gate(state: MaritimeState) -> str:
-    return "assemble" if state.get("gate_passed") else END
-
-
-# ============ assemble：态势装配与推送 ============
-
-
-async def assemble_node(state: MaritimeState) -> dict:
-    matrix = state.get("matrix") or {}
-    card = await assemble_card(
-        matrix=matrix,
-        priority=state.get("priority", "P2"),
-        reason=state.get("gate_reason", ""),
-        targets_meta={t["target_id"]: t for t in state["targets"]},
-    )
-    return {"card": card}
-
-
-# ============ 图构建 ============
-
-
-def build_maritime_graph():
-    g = StateGraph(MaritimeState)
-    g.add_node("prepare", prepare_node)
-    g.add_node("intent", intent_node)
-    g.add_node("join", join_intent_node)
-    g.add_node("threat", threat_node)
-    g.add_node("gate", gate_node)
-    g.add_node("assemble", assemble_node)
-
-    g.add_edge(START, "prepare")
-    g.add_conditional_edges("prepare", _fanout_intent, ["intent"])
-    g.add_edge("intent", "join")
-    g.add_conditional_edges("join", _fanout_threat, ["threat"])
-    g.add_edge("threat", "gate")
-    g.add_conditional_edges("gate", _route_after_gate, ["assemble", END])
-    g.add_edge("assemble", END)
-    return g.compile()
-
-
-# 模块级编译单例（图不可变，编译一次）
-maritime_app = build_maritime_graph()
+async def consult_maritime_agent(question: str) -> str:
+    """值班员咨询：咨询实例自然语言作答，同 thread（maritime-auto）凭历轮
+    研判记忆（自身问答 + situation_agent 注入）回答，不重跑算子。失败抛
+    MaritimeError（@tool 层转 ⚠️）。成功后走记忆滑窗。"""
+    config = _agent_config()
+    user = (f"值班员咨询：{question}\n")
+    try:
+        agent = await get_maritime_consult_agent()
+        async with propagate_tenant_context_from_config(config):
+            final = await asyncio.wait_for(
+                agent.ainvoke(
+                    {"messages": [HumanMessage(content=user)]}, config=config
+                ),
+                timeout=settings.maritime_agent_consult_timeout_sec,
+            )
+    except Exception as e:
+        raise MaritimeError(f"consult failed: {type(e).__name__}: {e}") from e
+    text = last_ai_text(final).strip()
+    if not text:
+        raise MaritimeError("consult returned empty answer")
+    await prune_thread_memory(agent, MARITIME_AGENT_THREAD_ID)
+    return text

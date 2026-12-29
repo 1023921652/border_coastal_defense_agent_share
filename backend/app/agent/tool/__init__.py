@@ -27,7 +27,6 @@ from app.agent.tool.frontend.tools import (
 from app.agent.tool.operators import (
     op_coa,
     op_intent,
-    op_situation_synthesis,
     op_threat,
 )
 
@@ -64,10 +63,16 @@ FRONTEND_TOOLS = [
     ui_toggle_sidebar,
 ]
 
-# 海防研判算子 @tool：主控人工询问入口（子图节点走 _shared/operators.py 服务层，
-# 不经过 @tool）；op_coa 单独挂主控（阶段四方案生成 / 值班员人工询问处置建议）
+# 海防研判算子 @tool：主控人工询问入口
+# （综合态势研判走 situation_agent/tools.py::route_to_situation_agent）
+
 MARITIME_TOOLS = [
     op_intent,
     op_threat,
-    op_situation_synthesis,
 ]
+
+# 海防研判轮（定时节拍专用）：仅主控调度变体装配（build_scheduled_agent
+# 显式挂载），用户对话实例不挂——前端不可触发完整研判轮（结构性隔离）
+from app.agent.tool.maritime_round import run_maritime_round  # noqa: E402
+
+MARITIME_ROUND_TOOLS = [run_maritime_round]

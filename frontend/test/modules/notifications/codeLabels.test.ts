@@ -24,7 +24,7 @@ describe('codeToLabel', () => {
   it('已知码返回中文标签（每域抽样）', () => {
     expect(codeToLabel('theme.save.success')).toBe('主题保存成功')
     expect(codeToLabel('theme.save.network')).toBe('主题保存失败·网络')
-    expect(codeToLabel('auth.login.success')).toBe('登录成功')
+    expect(codeToLabel('auth.session.expired')).toBe('登录已过期')
     expect(codeToLabel('chat.export.done')).toBe('消息导出成功')
     expect(codeToLabel('system.message.copied')).toBe('已复制')
     expect(codeToLabel('workspace.category.created')).toBe('知识库创建成功')

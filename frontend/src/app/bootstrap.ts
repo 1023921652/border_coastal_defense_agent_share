@@ -31,6 +31,9 @@ export function installAuthContext(): void {
       if (auth.accessToken) {
         auth.setLastAuthError(msg ?? '登录已失效，请重新登录')
         auth.clearAuth()
+        // 登录页已删：401 清态后固定账号自动重登（恰一次；失败落门组件错误态
+        // 人工重试，不自动重试——login 族端点限流 20 次/分钟防 429 风暴）
+        void auth.autoLogin()
       }
     },
   })
@@ -41,8 +44,8 @@ export function installAuthContext(): void {
  * - false → true：拉用户主题偏好 + 侧边栏配置 + 聊天历史持久化初始化（幂等护栏防重复）
  * - true → false：重置默认主题（避免下个用户看到上个用户的主题）+ 侧边栏回预设
  *
- * 覆盖全部登入/登出路径：LoginView 同步登录 / tryAutoLogin / embed setToken /
- * 401 拦截 / logout / 多 tab storage 同步——都表现为 isAuthed 翻转。
+ * 覆盖全部登入/登出路径：autoLogin 自动登录 / tryAutoLogin / embed setToken /
+ * 401 拦截 / 多 tab storage 同步——都表现为 isAuthed 翻转。
  */
 export function installSessionWatcher(): void {
   const auth = useAuthStore()
@@ -85,7 +88,7 @@ export interface AppBootOptions {
  * ② 认证上下文注册（core/http 经它取 token / threadId / 401 处理）
  * ③ 增强通知注册（core/notify 网关替换为落库 + SSE 去重实现）
  * ④ 会话翻转 watcher（主题加载/重置 + 聊天历史初始化）
- * ④.5 登录页主题快照应用（localStorage 快照，早于 LoginView 首帧；embed 品牌色随后可覆盖）
+ * ④.5 登录页主题快照应用（localStorage 快照，早于未登录首帧 AutoLoginGate；embed 品牌色随后可覆盖）
  * ⑤ embed 专属注入（品牌色走 theme 体系；token 直注 auth store，无 refresh 过期需宿主重发）
  * ⑥ refresh 续期（fire-and-forget；成功后的主题/历史初始化由 ④ 的 watcher 接管）
  */
@@ -104,8 +107,8 @@ export function bootstrapApp(opts: AppBootOptions = {}): void {
   installNotifications()
   installSessionWatcher()
 
-  // ④.5 登录页主题快照：同步应用（须早于 LoginView 首帧；tryAutoLogin 异步等不到）。
-  // embed primaryColor 在其后注入，宿主品牌色可覆盖快照——显式意图优先
+  // ④.5 登录页主题快照：同步应用（须早于未登录首帧 AutoLoginGate；tryAutoLogin 异步
+  // 等不到）。embed primaryColor 在其后注入，宿主品牌色可覆盖快照——显式意图优先
   theme.initLoginTheme()
 
   // ⑤

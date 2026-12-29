@@ -1,8 +1,13 @@
 // UI 视图状态 store
 // 管理 main 区域的视图切换（chat / search / workspace / messages / settings）
-// 不持久化：刷新后回到默认 chat 视图（避免脏状态残留）
+// 不持久化：刷新后回到默认 chat 视图（避免脏状态残留）。
+// 例外 sidebarCollapsed：新用户默认折叠 + toggle 即落盘——持久化载体在
+// core settings store（v3_settings，照 primaryColor「联动方调 action」范式），
+// 设备级与 sidebarWidth 同语义
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
+
+import { useSettingsStore } from '@/core/stores/settings'
 
 export type ActiveView = 'chat' | 'search' | 'workspace' | 'messages' | 'settings'
 
@@ -51,14 +56,17 @@ export const useUiStore = defineStore('ui', () => {
     panelMaximized.value = !panelMaximized.value
   }
 
-  const sidebarCollapsed = ref(false)
+  // 初值来自持久化载体（新用户/无存储 = 折叠）；变更写回落盘
+  const settings = useSettingsStore()
+  const sidebarCollapsed = ref(settings.sidebarCollapsed)
 
   function toggleSidebar() {
-    sidebarCollapsed.value = !sidebarCollapsed.value
+    setSidebarCollapsed(!sidebarCollapsed.value)
   }
 
   function setSidebarCollapsed(v: boolean) {
     sidebarCollapsed.value = v
+    settings.setSidebarCollapsed(v)
   }
 
   return {

@@ -5,6 +5,9 @@
 
 现有 3 条对应保留能力：文档检索（route_to_rag_search）与天气查询
 （route_to_weather）。原 5 条态势/威胁类预设已随 defense 业务下线移除。
+
+[临时裁剪] Q3（天气查询）已注释下线——route_to_weather 工具已从主控装配
+裁剪（见 app/core/lifespan.py [临时裁剪] 标记），保留按钮会得到兜底回答。
 """
 from __future__ import annotations
 
@@ -30,15 +33,16 @@ PRESET_QUERIES: Final[list[dict[str, str]]] = [
         "suggested_hint": "doc_filter=法规",
         "description": "法规文档检索 + 条款提炼",
     },
-    {
-        "id": "Q3",
-        "category": "weather",
-        "label": "重点海域天气",
-        "prompt": "查询经度 121.5 纬度 31.0 当前天气与未来 24 小时预报，并评估对海上巡逻的影响。",
-        "suggested_route": "route_to_weather",
-        "suggested_hint": "kind=current+forecast",
-        "description": "经纬度天气 + 业务影响评估",
-    },
+    # [临时裁剪] Q3 天气预制暂下线（route_to_weather 工具已注释；恢复 = 取消注释）
+    # {
+    #     "id": "Q3",
+    #     "category": "weather",
+    #     "label": "重点海域天气",
+    #     "prompt": "查询经度 121.5 纬度 31.0 当前天气与未来 24 小时预报，并评估对海上巡逻的影响。",
+    #     "suggested_route": "route_to_weather",
+    #     "suggested_hint": "kind=current+forecast",
+    #     "description": "经纬度天气 + 业务影响评估",
+    # },
 ]
 
 

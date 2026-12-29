@@ -18,7 +18,7 @@ import re
 from langchain_core.messages import HumanMessage
 from langchain_core.tools import tool
 
-from app.agent.llm import get_llm
+from app.agent.llm import get_llm_no_thinking
 from app.core.config import settings
 from app.agent.rag.document_rag.service import afulltext_search, ahierarchical_search
 from app.agent.rag.schemas import SearchResult
@@ -152,7 +152,7 @@ async def _adecompose(query: str, max_n: int) -> tuple[list[str], str]:
 
     LLM 失败 / JSON 解析失败 → 返回 ([], "")，调用方决定 fallback。
     """
-    llm = get_llm()
+    llm = get_llm_no_thinking()
     prompt = (
         _DECOMPOSE_PROMPT
         .replace("__MAX_N__", str(max_n))

@@ -55,6 +55,13 @@ _MAX_PREFS_CHARS = max(100, min(8000, int(settings.user_prefs_max_chars)))
 # 单条消息喂给总结 LLM 的截断长度（字符，防单条超长刷屏）
 _MAX_MSG_CHARS = 1000
 
+# 系统回写消息标记（additional_kwargs 键）：研判链经 aupdate_state 注入
+# supervisor-consult 的问答对不是值班员对话——偏好水位/总结窗口必须排除，
+# 否则画像被研判材料污染（曾出事故：研判材料 15s/轮回写 150s 内冲满阈值，
+# 画像被学成研判智能体行为特征并复述进主控回答）。写侧 situation_agent
+# 延迟 import 本常量（本模块不 import 任何 subagent，无环）
+PREF_EXCLUDE_FLAG = "ba_system_writeback"
+
 
 _SUMMARIZE_PROMPT = """你是边海空防智能助手的用户偏好分析器。把【现有偏好档案】与【最近对话增量】合并成一份精炼的用户偏好档案；档案将注入助手的 SystemMessage，使助手越用越懂这位用户。
 
@@ -202,9 +209,20 @@ class PreferenceSummarizationMiddleware(AgentMiddleware):
         eid, uid = identity
 
         messages = state.get("messages") or []
-        user_count = sum(1 for m in messages if isinstance(m, HumanMessage))
+        # 系统回写消息（研判注入等）不算值班员对话：水位只计真实 user 消息
+        user_count = sum(
+            1 for m in messages
+            if isinstance(m, HumanMessage)
+            and not (m.additional_kwargs or {}).get(PREF_EXCLUDE_FLAG)
+        )
         watermark = state.get("pref_last_summarized_count")
         watermark = 0 if watermark is None else int(watermark)
+        if watermark > user_count:
+            # 存量污染自愈：过滤口径变更前水位按含系统回写消息的计数推进
+            # （如 40 > 过滤后 user_count 4）→ 差值恒负永不触发总结的死锁。
+            # 写回修正水位（跳过混着回写消息的这批存量窗口——总结无价值），
+            # 后续新对话按新口径正常攒阈值
+            return {"pref_last_summarized_count": user_count}
         threshold = _clamp(settings.user_prefs_summarize_threshold, 3, 100)
         if user_count - watermark < threshold:
             return None
@@ -215,12 +233,14 @@ class PreferenceSummarizationMiddleware(AgentMiddleware):
 
         try:
             # 增量窗口：最近 window_max 条 Human/AI 消息（快照按值传入 bg，
-            # 不受本次返回的裁剪更新影响）
+            # 不受本次返回的裁剪更新影响）；系统回写问答对（带 PREF_EXCLUDE_FLAG
+            # 标记）整对排除——研判材料/结论都不是值班员对话证据
             window = _clamp(settings.user_prefs_window_max, 10, 200)
             recent = [
                 m for m in messages
                 if isinstance(m, (HumanMessage, AIMessage))
                 and not getattr(m, "tool_calls", None)  # HumanMessage 无该属性
+                and not (m.additional_kwargs or {}).get(PREF_EXCLUDE_FLAG)
             ][-window:]
             task = asyncio.create_task(
                 self._summarize_bg(eid, uid, [
@@ -241,10 +261,13 @@ class PreferenceSummarizationMiddleware(AgentMiddleware):
         # 裁剪：同一次 state 更新内完成（checkpoint 安全）
         keep = _clamp(settings.user_prefs_keep_recent_messages, 4, 500)
         cutoff, preserved = self._compute_trim(list(messages), keep)
-        # 水位重对齐到保留后缀的 user 消息数（防裁剪导致计数漂移）
+        # 水位重对齐到保留后缀的 user 消息数（防裁剪导致计数漂移）——与
+        # user_count 同口径排除系统回写消息
         updates: Dict[str, Any] = {
             "pref_last_summarized_count": sum(
-                1 for m in preserved if isinstance(m, HumanMessage)
+                1 for m in preserved
+                if isinstance(m, HumanMessage)
+                and not (m.additional_kwargs or {}).get(PREF_EXCLUDE_FLAG)
             ),
         }
         if cutoff > 0:
@@ -314,6 +337,6 @@ class PreferenceSummarizationMiddleware(AgentMiddleware):
 
     @staticmethod
     def _default_llm():
-        from app.agent.llm import get_llm
+        from app.agent.llm import get_llm_no_thinking
 
-        return get_llm()
+        return get_llm_no_thinking()

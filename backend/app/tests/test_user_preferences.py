@@ -1,8 +1,8 @@
 """用户偏好学习中间件单测（Mock LLM + tmp_path，不依赖 Redis/MySQL）。
 
-覆盖：Store 读写/缓存/独占标志、注入幂等、触发水位（含 env 阈值可调）、
-checkpoint 裁剪（官方 RemoveMessage 模式 + add_messages reducer 语义）、
-后台总结异常矩阵、no_usage_metering 计量隔离。
+覆盖：Store 读写/缓存/独占标志、注入幂等、触发水位（含 env 阈值可调 +
+系统回写消息排除/水位自愈）、checkpoint 裁剪（官方 RemoveMessage 模式 +
+add_messages reducer 语义）、后台总结异常矩阵、no_usage_metering 计量隔离。
 """
 from __future__ import annotations
 
@@ -87,6 +87,7 @@ def pin_user_prefs_defaults(monkeypatch):
     monkeypatch.setattr(settings, "user_prefs_keep_recent_messages", 20)
     monkeypatch.setattr(settings, "user_prefs_llm_timeout_sec", 60.0)
     monkeypatch.setattr(settings, "user_prefs_max_concurrent_summaries", 2)
+    monkeypatch.setattr(settings, "user_prefs_max_chars", 2000)
 
 
 # ============ 1. Store ============
@@ -323,6 +324,94 @@ async def test_disabled_flag_skips(store, monkeypatch):
     assert llm.calls == 0
 
 
+# ============ 3b. 系统回写消息排除（防画像污染）============
+
+
+def wb_h(i: int) -> HumanMessage:
+    """带 ba_system_writeback 标记的回写 Human（研判材料，非值班员对话）。"""
+    return HumanMessage(
+        content=f"研判材料{i}",
+        id=f"wb-h{i}",
+        additional_kwargs={"ba_system_writeback": True},
+    )
+
+
+def wb_ai(i: int) -> AIMessage:
+    """带 ba_system_writeback 标记的回写 AI（研判结论，非值班员对话）。"""
+    return AIMessage(
+        content=f"研判结论{i}",
+        id=f"wb-a{i}",
+        additional_kwargs={"ba_system_writeback": True},
+    )
+
+
+def make_polluted_state(n_writeback: int, n_user: int, watermark: int | None = None) -> dict:
+    """n_writeback 轮研判回写混在 n_user 轮真实对话之前的污染态 state。"""
+    msgs: list = []
+    for i in range(n_writeback):
+        msgs.append(wb_h(i))
+        msgs.append(wb_ai(i))
+    msgs.extend(make_state(n_user)["messages"])
+    state = {"messages": msgs, "user_id": 2, "tenant_id": 1}
+    if watermark is not None:
+        state["pref_last_summarized_count"] = watermark
+    return state
+
+
+async def test_writeback_messages_excluded_from_watermark(store):
+    llm = FakeLLM()
+    mw = make_summarizer(store, llm)
+    # 50 轮研判回写（15s/轮 ≈ 12 分钟即可冲满旧版无差别水位）+ 9 轮真实
+    # 对话：过滤口径下 user_count=9 < 10 → 不触发总结也不写档案
+    assert await mw.abefore_model(make_polluted_state(50, 9), None) is None
+    await drain_bg(mw)
+    assert llm.calls == 0
+    assert await store.aload(1, 2) == ""
+
+
+async def test_writeback_messages_excluded_from_summary_window(store):
+    class CaptureLLM(FakeLLM):
+        """额外捕获喂给总结 LLM 的 payload（末条 HumanMessage 内容）。"""
+
+        def __init__(self):
+            super().__init__()
+            self.payloads: list[str] = []
+
+        async def ainvoke(self, msgs, config=None, **kw):
+            self.payloads.append(msgs[-1].content)
+            return await super().ainvoke(msgs, config, **kw)
+
+    llm = CaptureLLM()
+    mw = make_summarizer(store, llm)
+    # 30 轮回写混在 12 轮真实对话前：触发总结时增量窗口只取真实对话，
+    # 研判材料/结论不得进入画像证据
+    updates = await mw.abefore_model(make_polluted_state(30, 12), None)
+    assert updates is not None
+    await drain_bg(mw)
+    assert llm.calls == 1
+    payload = llm.payloads[0]
+    assert "研判材料" not in payload
+    assert "研判结论" not in payload
+    assert "[用户] h0" in payload
+    assert "[用户] h11" in payload
+
+
+async def test_watermark_written_back_when_exceeds_user_count(store):
+    llm = FakeLLM()
+    mw = make_summarizer(store, llm)
+    # 存量污染自愈：旧口径水位 40 按含回写消息的计数推进，过滤后
+    # user_count=4 → 写回修正水位为 4（本轮不总结、不裁剪），
+    # 解除「user_count - watermark 恒负」永不触发的死锁
+    updates = await mw.abefore_model(make_state(4, watermark=40), None)
+    assert updates == {"pref_last_summarized_count": 4}
+    await drain_bg(mw)
+    assert llm.calls == 0
+    # 水位修正后再攒满 10 条真实 user 消息 → 恢复正常触发
+    assert await mw.abefore_model(make_state(14, watermark=4), None) is not None
+    await drain_bg(mw)
+    assert llm.calls == 1
+
+
 # ============ 4. checkpoint 裁剪（官方 RemoveMessage 模式）============
 
 def test_compute_trim_keep_ge_total_noop():
@@ -441,7 +530,11 @@ async def test_bg_timeout_swallowed(store, monkeypatch):
     store.release(1, 2)
 
 
-async def test_bg_content_hard_truncated(store):
+async def test_bg_content_hard_truncated(store, monkeypatch):
+    # _MAX_PREFS_CHARS 是模块 import 期固化的常量（settings 快照），须直接
+    # patch 模块属性；patch settings.user_prefs_max_chars 无效（API 用例才读它）
+    from app.agent.middleware import preference_summarization as psm
+    monkeypatch.setattr(psm, "_MAX_PREFS_CHARS", 2000)
     llm = FakeLLM(content="x" * 5000)
     mw = make_summarizer(store, llm)
     await mw.abefore_model(make_state(10), None)

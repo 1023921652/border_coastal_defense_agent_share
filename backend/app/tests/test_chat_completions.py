@@ -1,6 +1,6 @@
 """对 /v1/chat/completions 的非流式/流式/OpenWebUI task 分流做 mock 测试。
 
-通过 app.dependency_overrides 同时替换 get_agent 与 get_llm，
+通过 app.dependency_overrides 同时替换 get_agent 与 get_llm_no_thinking，
 完全隔离 Redis 和 DeepSeek API。
 """
 import json
@@ -9,7 +9,7 @@ import logging
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 
-from app.api.v1.chat import get_agent, get_llm
+from app.api.v1.chat import get_agent, get_llm_no_thinking
 from app.auth.deps import AuthContext, get_current_user
 from app.main import app
 
@@ -87,11 +87,11 @@ def _mock_auth_ctx() -> AuthContext:
 
 
 def _install_mocks(agent: MockAgent | None = None, llm: MockLLM | None = None):
-    """同时 override get_agent / get_llm / get_current_user，返回传入实例（便于断言）。"""
+    """同时 override get_agent / get_llm_no_thinking / get_current_user，返回传入实例（便于断言）。"""
     a = agent or MockAgent()
     l = llm or MockLLM()
     app.dependency_overrides[get_agent] = lambda: a
-    app.dependency_overrides[get_llm] = lambda: l
+    app.dependency_overrides[get_llm_no_thinking] = lambda: l
     app.dependency_overrides[get_current_user] = _mock_auth_ctx
     return a, l
 
@@ -616,3 +616,71 @@ def test_thread_id_logger_does_not_leak_pii():
     finally:
         app.dependency_overrides.clear()
         cap._restore()
+
+
+# ==========================================
+# 主控咨询轮 trace（L1 链路追踪数据源）
+# ==========================================
+def test_stream_records_consult_root_span(monkeypatch):
+    """流式轮结束 → buffer 出现 supervisor_consult 轮次根 span：trace_id 归
+    supervisor-consult 链、flat 对话面三键（HumanMessage/AIMessage/thread_id）、
+    ok=True。工具 span 由 ToolTraceMiddleware 埋（本用例 MockAgent 无中间件，
+    只验入口根 span）。"""
+    from app.trace import recorder
+
+    class MainTaggedMockAgent(MockAgent):
+        """事件带 main_agent 元数据的变体（仅本用例）：service 流式循环
+        is_main 过滤（metadata.lc_agent_name == "main_agent"）会跳过裸
+        MockAgent 事件的全部文本——accumulated_parts 恒空、根 span
+        output_summary 断言必败；真实 agent 事件天然带此元数据。"""
+
+        async def astream_events(self, messages, config, version="v2"):
+            self.astream_calls += 1
+            self.last_messages = messages
+            self.last_config = config
+            for tok in ["Hello", " world"]:
+                yield {
+                    "event": "on_chat_model_stream",
+                    "metadata": {"lc_agent_name": "main_agent"},
+                    "data": {"chunk": MockChunk(tok)},
+                }
+
+    agent, _ = _install_mocks(agent=MainTaggedMockAgent())
+    recorder.reset_for_test()
+    # flusher 竞态防抖：span 入 buffer 即 _WAKE 唤醒 flusher，0.2s 去抖后
+    # _take_batch popleft 写测试库——断言前 span 可能已被消费。打桩让
+    # flusher 空转（每批返空），buffer 保留到断言（模块属性打桩可拦截
+    # flusher 函数体内的同模块全局名调用）
+    monkeypatch.setattr(recorder, "_take_batch", lambda limit=500: [])
+    try:
+        with TestClient(app) as client:
+            r = client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "deepseek-chat",
+                    "messages": [{"role": "user", "content": "现在几点了"}],
+                    "stream": True,
+                },
+            )
+            assert r.status_code == 200
+
+        roots = [
+            s for s in recorder._BUFFER if s["interface"] == "supervisor_consult"
+        ]
+        assert len(roots) == 1
+        s = roots[0]
+        assert s["trace_id"] is not None and s["trace_id"].startswith(
+            "supervisor-consult-"
+        )
+        assert s["ok"] is True
+        assert s["agent"] == "supervisor"
+        assert s["stage_no"] == 1
+        assert s["input_summary"] == "现在几点了"
+        assert s["output_summary"] == "Hello world"
+        assert s["flat"]["HumanMessage"] == "现在几点了"
+        assert s["flat"]["AIMessage"] == "Hello world"
+        assert s["flat"]["thread_id"]  # resolver 实际命中值非空
+        assert isinstance(s["duration_ms"], (int, float)) and s["duration_ms"] >= 0
+    finally:
+        app.dependency_overrides.clear()
+        recorder.reset_for_test()

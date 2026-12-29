@@ -1,8 +1,0 @@
-node_modules/
-dist/
-# SDK 产物由 scripts/sync-assistant.mjs 从 ../frontend/dist 同步生成，不入库
-public/assistant/
-public/defense-assistant.css
-public/defense-assistant2.css
-.env
-*.local

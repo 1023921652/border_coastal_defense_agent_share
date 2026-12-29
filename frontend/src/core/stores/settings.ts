@@ -25,12 +25,15 @@ interface SettingsState {
   fabDocked: FabDockedSide
   // sidebar 宽度拖动持久化（null=未自定义，用 tokens 默认 190px）
   sidebarWidth: number | null
+  // sidebar 折叠态持久化：新用户（无存储值/脏数据）默认折叠 true；
+  // 用户 toggle 后落盘，此后保持最后选择（设备级，与 sidebarWidth 同语义）
+  sidebarCollapsed: boolean
 }
 
 const STORAGE_KEY = 'v3_settings'
 
-// 与 theme 模块 ocean_blue 预设的 accent.brand 一致（core 不允许 import modules，故此处字面量）
-const DEFAULT_PRIMARY_COLOR = '#3b82f6'
+// 与 theme 模块 blue_white 预设（新用户默认主题）的 accent.brand 一致（core 不允许 import modules，故此处字面量）
+const DEFAULT_PRIMARY_COLOR = '#1d4ed8'
 
 function loadFromStorage(): Partial<SettingsState> {
   try {
@@ -56,6 +59,7 @@ function save(s: SettingsState) {
         fabTop: s.fabTop,
         fabDocked: s.fabDocked,
         sidebarWidth: s.sidebarWidth,
+        sidebarCollapsed: s.sidebarCollapsed,
       }),
     )
   } catch {
@@ -100,6 +104,9 @@ export const useSettingsStore = defineStore('settings', {
       fabTop: safeFabTop,
       fabDocked: safeFabDocked,
       sidebarWidth: safeSidebarWidth,
+      // 严格 boolean 校验（?? 会让脏字符串透传）：缺失（新用户）与非法值一律回退折叠
+      sidebarCollapsed:
+        typeof persisted.sidebarCollapsed === 'boolean' ? persisted.sidebarCollapsed : true,
     }
   },
   getters: {
@@ -157,6 +164,11 @@ export const useSettingsStore = defineStore('settings', {
     setSidebarWidth(w: number | null) {
       if (w !== null && (!Number.isFinite(w) || w < 100 || w > 800)) return
       this.sidebarWidth = w
+      save(this.$state)
+    },
+    // sidebar 折叠态持久化（ui store 的 toggleSidebar / setSidebarCollapsed 调用）
+    setSidebarCollapsed(v: boolean) {
+      this.sidebarCollapsed = v
       save(this.$state)
     },
   },

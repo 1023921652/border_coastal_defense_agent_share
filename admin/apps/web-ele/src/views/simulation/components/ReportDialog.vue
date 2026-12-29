@@ -1,0 +1,548 @@
+<script lang="ts" setup>
+import type { SimulationApi } from '#/api';
+
+import { computed, reactive, ref, watch } from 'vue';
+
+import DOMPurify from 'dompurify';
+import {
+  ElButton,
+  ElDialog,
+  ElInput,
+  ElMessage,
+  ElRadioButton,
+  ElRadioGroup,
+  ElRate,
+} from 'element-plus';
+import { marked } from 'marked';
+
+import { getSituationCoaApi } from '#/api/core/simulation';
+
+/**
+ * 任务简报模态框（任务终结闭环）：report_result 三态展示 + 专家方案合理性评审。
+ *
+ * - md 渲染（marked 解析 + DOMPurify 消毒防 prompt 注入 XSS，异常降级转义）
+ * - error 帧红字降级
+ * - 评审核心是**处置方案合理性**：逐目标判定 合理/不合理，不合理时展开
+ *   结构化调整意见（战术说明/装备执行建议；战术库建议多选已随 V1.0 契约
+ *   退役）；方案数据优先取父组件内存态（props.plan，override 优先的实际
+ *   下发版），miss 时按 props.sid GET /agent/situation/{sid}/coa 兜底回读
+ * - 校验与后端 model_validator 同口径：判不合理必须至少一条意见，否则
+ *   禁提交 + 行内红字；全量提交（reasonable 判定也落库）
+ */
+defineOptions({ name: 'ReportDialog' });
+
+const props = defineProps<{
+  /** 实际下发方案（override 优先；null=内存 miss，弹框内 GET 兜底） */
+  plan: null | SimulationApi.CoaPlanPayload;
+  /** 当前展示的简报帧（null=暂无；按 taskId 索引） */
+  report: null | SimulationApi.ReportResult;
+  /** 评审关联态势号（内存 miss 时 GET 兜底回读用） */
+  sid?: null | string;
+  /** 评审提交中（按钮 loading 双锁） */
+  submitting?: boolean;
+}>();
+
+const emit = defineEmits<{
+  submit: [SimulationApi.ReportReviewParams];
+}>();
+
+const open = defineModel<boolean>('open', { default: false });
+
+// ============ 方案数据（内存优先，GET 兜底） ============
+
+const planResolved = ref<null | SimulationApi.CoaPlanPayload>(null);
+const planLoading = ref(false);
+const planError = ref('');
+
+async function ensurePlan() {
+  if (props.plan) {
+    planResolved.value = props.plan;
+    planError.value = '';
+    return;
+  }
+  const sid = props.sid;
+  if (!sid) return;
+  planLoading.value = true;
+  planError.value = '';
+  try {
+    const ctx = await getSituationCoaApi(sid);
+    planResolved.value = ctx.override ?? ctx.structured;
+    if (!planResolved.value) {
+      planError.value = '该态势无处置方案数据';
+    }
+  } catch {
+    // 拦截器已弹错；此处给出可重试的错误态（方案是逐目标评审的前提）
+    planError.value = '处置方案加载失败';
+  } finally {
+    planLoading.value = false;
+  }
+}
+
+// ============ 评审表单（弹框打开边沿重置，全部目标默认合理） ============
+
+interface TargetReviewForm {
+  equipment_note: string;
+  tactic_note: string;
+  /** 任务类型标签（tasks 新契约；展示口径替代旧 intentLabel） */
+  taskTypeLabel: string;
+  uuid: string;
+  verdict: 'reasonable' | 'unreasonable';
+}
+
+const score = ref(5);
+const comment = ref('');
+const targetReviews = reactive<TargetReviewForm[]>([]);
+
+function initReviews(plan: null | SimulationApi.CoaPlanPayload) {
+  targetReviews.splice(0);
+  for (const tp of plan?.targetPlans ?? []) {
+    // 组任务展平逐目标评审（后端校验 uuid ⊆ 实际方案展平集合）
+    for (const uuid of tp.targetUuids ?? []) {
+      targetReviews.push({
+        equipment_note: '',
+        tactic_note: '',
+        taskTypeLabel: tp.taskTypeLabel ?? '',
+        uuid,
+        verdict: 'reasonable',
+      });
+    }
+  }
+}
+
+watch(open, (isOpen, wasOpen) => {
+  if (isOpen && !wasOpen) {
+    score.value = 5;
+    comment.value = '';
+    targetReviews.splice(0);
+    planResolved.value = null;
+    planError.value = '';
+    void ensurePlan().then(() => initReviews(planResolved.value));
+  }
+});
+
+// ============ 校验（与后端 model_validator 同口径） ============
+
+function opinionMissing(tr: TargetReviewForm): boolean {
+  return (
+    tr.verdict === 'unreasonable' &&
+    !(tr.tactic_note.trim() || tr.equipment_note.trim())
+  );
+}
+
+const reviewInvalid = computed(() =>
+  targetReviews.some((tr) => opinionMissing(tr)),
+);
+
+function onSubmit() {
+  if (score.value < 1) {
+    ElMessage.warning('请先完成方案合理性打分（1~5 星）');
+    return;
+  }
+  if (reviewInvalid.value) {
+    ElMessage.warning('判「不合理」的目标须至少填写一条调整意见');
+    return;
+  }
+  emit('submit', {
+    comment: comment.value.trim(),
+    score: score.value,
+    target_reviews: targetReviews.map((tr) => ({
+      equipment_note: tr.equipment_note.trim(),
+      tactic_note: tr.tactic_note.trim(),
+      uuid: tr.uuid,
+      verdict: tr.verdict,
+    })),
+  });
+}
+
+// ============ md 渲染（消毒 + 异常降级） ============
+
+const renderedHtml = computed(() => {
+  const md = props.report?.md || '';
+  if (!md) return '';
+  try {
+    return DOMPurify.sanitize(marked.parse(md, { async: false }) as string);
+  } catch {
+    // marked 意外异常（极端输入）时降级为转义纯文本，保证内容可见
+    return DOMPurify.sanitize(
+      md.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('\n', '<br>'),
+    );
+  }
+});
+</script>
+
+<template>
+  <ElDialog
+    v-model="open"
+    title="任务简报 · 专家方案评审"
+    width="860px"
+    top="5vh"
+    append-to-body
+    :close-on-click-modal="false"
+  >
+    <div class="report-body">
+      <template v-if="report">
+        <div v-if="report.error" class="state error">{{ report.error }}</div>
+        <template v-else>
+          <div class="card-brief">
+            <span class="mono brief-sid">任务 {{ report.taskId }}</span>
+          </div>
+          <!-- 内容已经 DOMPurify 消毒（见 renderedHtml），v-html 安全 -->
+          <!-- eslint-disable-next-line vue/no-v-html -->
+          <div class="md" v-html="renderedHtml"></div>
+
+          <!-- 专家评审（仅成功帧展示；核心是方案合理性逐目标评审） -->
+          <div class="review-form">
+            <div class="review-title">专家评审 · 处置方案合理性</div>
+
+            <div v-if="planLoading" class="state">处置方案加载中…</div>
+            <template v-else-if="planError">
+              <div class="state error">{{ planError }}</div>
+              <ElButton size="small" plain class="retry-btn" @click="ensurePlan()">
+                重试加载
+              </ElButton>
+            </template>
+            <template v-else>
+              <div class="plan-hint">
+                评审对象为实际下发的处置指令（指挥员修改版优先）：
+                {{ targetReviews.length }} 个目标
+              </div>
+
+              <div
+                v-for="tr in targetReviews"
+                :key="tr.uuid"
+                class="tr-card"
+                :class="{ bad: tr.verdict === 'unreasonable' }"
+              >
+                <div class="tr-head">
+                  <span class="mono tr-tid">{{ tr.uuid }}</span>
+                  <span
+                    class="tr-tactics"
+                    :class="{ dim: !tr.taskTypeLabel }"
+                    :title="tr.taskTypeLabel"
+                  >
+                    {{ tr.taskTypeLabel || '处置任务' }}
+                  </span>
+                  <ElRadioGroup v-model="tr.verdict" size="small" class="tr-verdict">
+                    <ElRadioButton value="reasonable">合理</ElRadioButton>
+                    <ElRadioButton value="unreasonable">不合理</ElRadioButton>
+                  </ElRadioGroup>
+                </div>
+
+                <div v-if="tr.verdict === 'unreasonable'" class="tr-opinions">
+                  <ElInput
+                    v-model="tr.tactic_note"
+                    size="small"
+                    maxlength="500"
+                    placeholder="战术调整说明（例：应先封堵航线再警告驱离）"
+                  />
+                  <ElInput
+                    v-model="tr.equipment_note"
+                    size="small"
+                    maxlength="500"
+                    placeholder="装备执行建议（例：无人机提前 60s 前出侦察）"
+                  />
+                  <div v-if="opinionMissing(tr)" class="op-err">
+                    判「不合理」须至少填写一条调整意见（战术说明 / 装备建议）
+                  </div>
+                </div>
+              </div>
+            </template>
+
+            <div class="score-row">
+              <span class="score-label">方案合理性打分</span>
+              <ElRate v-model="score" :max="5" clearable />
+              <span class="mono score-num">{{ score }} / 5</span>
+            </div>
+
+            <div class="ann-title">总评</div>
+            <ElInput
+              v-model="comment"
+              type="textarea"
+              :rows="2"
+              maxlength="1000"
+              show-word-limit
+              placeholder="对本次处置方案合理性的总体评价（可留空）"
+            />
+          </div>
+        </template>
+      </template>
+      <div v-else class="state empty">暂无任务简报</div>
+    </div>
+
+    <template v-if="report && !report.error" #footer>
+      <ElButton size="small" @click="open = false">关 闭</ElButton>
+      <ElButton
+        size="small"
+        type="primary"
+        :loading="submitting"
+        :disabled="submitting || reviewInvalid || !planResolved"
+        @click="onSubmit"
+      >
+        提交评审
+      </ElButton>
+    </template>
+  </ElDialog>
+</template>
+
+<style scoped>
+.report-body {
+  max-height: 70vh;
+  overflow-y: auto;
+}
+
+.state {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  letter-spacing: 1px;
+}
+
+.state.error {
+  color: var(--el-color-danger);
+  line-height: 1.7;
+}
+
+.card-brief {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-bottom: 8px;
+  margin-bottom: 8px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  border-bottom: 1px dashed var(--el-border-color);
+}
+
+.brief-headline {
+  color: var(--el-text-color-primary);
+}
+
+.brief-sid {
+  color: var(--el-color-primary);
+  font-weight: 700;
+}
+
+/* v-html 注入内容无 scope 属性，排版规则经 :deep() 穿透（同 CoaDialog） */
+.md :deep(h1),
+.md :deep(h2),
+.md :deep(h3),
+.md :deep(h4) {
+  margin: 12px 0 6px;
+  color: var(--el-color-primary);
+  font-weight: 700;
+}
+
+.md :deep(h1) {
+  font-size: 16px;
+}
+
+.md :deep(h2) {
+  font-size: 15px;
+}
+
+.md :deep(h3) {
+  font-size: 14px;
+}
+
+.md :deep(h4) {
+  font-size: 13px;
+}
+
+.md :deep(:first-child) {
+  margin-top: 0;
+}
+
+.md :deep(p) {
+  margin: 4px 0;
+  font-size: 13px;
+  line-height: 1.8;
+  color: var(--el-text-color-primary);
+}
+
+.md :deep(ul),
+.md :deep(ol) {
+  margin: 4px 0;
+  padding-left: 22px;
+}
+
+.md :deep(li) {
+  font-size: 13px;
+  line-height: 1.8;
+  color: var(--el-text-color-primary);
+}
+
+.md :deep(strong) {
+  font-weight: 700;
+  color: var(--el-text-color-primary);
+}
+
+.md :deep(code) {
+  padding: 0 4px;
+  font-family: 'Consolas', monospace;
+  font-size: 12px;
+  background: var(--el-fill-color-light);
+  border-radius: 3px;
+}
+
+.md :deep(table) {
+  margin: 6px 0;
+  border-collapse: collapse;
+}
+
+.md :deep(th),
+.md :deep(td) {
+  padding: 3px 8px;
+  font-size: 12px;
+  border: 1px solid var(--el-border-color);
+}
+
+.md :deep(hr) {
+  margin: 10px 0;
+  border: none;
+  border-top: 1px dashed var(--el-border-color);
+}
+
+/* 评审表单 */
+.review-form {
+  padding: 10px 12px;
+  margin-top: 12px;
+  background: var(--el-fill-color-lighter);
+  border: 1px dashed var(--el-border-color);
+  border-radius: 6px;
+}
+
+.review-title {
+  margin-bottom: 8px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--el-color-primary);
+  letter-spacing: 2px;
+}
+
+.retry-btn {
+  height: 22px;
+  padding: 0 8px;
+  margin-top: 4px;
+  font-size: 11px;
+}
+
+.plan-hint {
+  margin-bottom: 8px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+
+/* 逐目标评审卡 */
+.tr-card {
+  padding: 8px 10px;
+  margin-bottom: 6px;
+  background: var(--el-bg-color);
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 5px;
+}
+
+.tr-card.bad {
+  border-color: var(--el-color-danger-light-5);
+}
+
+.tr-head {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.tr-tid {
+  flex: none;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--el-color-primary);
+}
+
+.tr-name {
+  flex: none;
+  max-width: 160px;
+  overflow: hidden;
+  font-size: 12px;
+  color: var(--el-text-color-primary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tr-tactics {
+  flex: 1;
+  overflow: hidden;
+  font-size: 11px;
+  color: var(--el-text-color-regular);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tr-tactics.dim {
+  color: var(--el-text-color-placeholder);
+}
+
+.tr-verdict {
+  flex: none;
+  margin-left: auto;
+}
+
+.tr-opinions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 0 0;
+  margin-top: 8px;
+  border-top: 1px dashed var(--el-border-color-lighter);
+}
+
+.op-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.op-label {
+  flex: none;
+  font-size: 12px;
+  color: var(--el-text-color-primary);
+}
+
+.op-select {
+  flex: 1;
+  min-width: 0;
+}
+
+.op-err {
+  font-size: 12px;
+  color: var(--el-color-danger);
+}
+
+.score-row {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  margin: 10px 0;
+}
+
+.score-label {
+  font-size: 12px;
+  color: var(--el-text-color-primary);
+}
+
+.score-num {
+  font-size: 12px;
+  color: var(--el-color-warning);
+  font-weight: 700;
+}
+
+.ann-title {
+  margin: 8px 0 6px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--el-text-color-primary);
+  letter-spacing: 1px;
+}
+
+.mono {
+  font-family: 'Consolas', monospace;
+}
+</style>

@@ -32,6 +32,7 @@ from app.auth.models import (
     AuthUserRole,
 )
 from app.auth.permissions import PERMISSIONS, ROLE_TEMPLATES, BUILTIN_ROLE_NAMES
+from app.auth.schemas import DEFAULT_SIDEBAR_CONFIG, SidebarConfig
 from app.auth.security import (
     create_access_token,
     create_refresh_token,
@@ -177,10 +178,11 @@ async def _find_user_by_identifier(session: AsyncSession, identifier: str) -> Op
     ).scalar_one_or_none()
 
 
-async def login(
+async def verify_login_user(
     session: AsyncSession, *, identifier: str, password: str
-) -> tuple[AuthUser, list[tuple[AuthEnterprise, Optional[str]]]]:
-    """返回用户 + 该用户加入的所有企业（含每个企业的首个角色名）。"""
+) -> AuthUser:
+    """密码身份核验（login / login_enterprise / 自助注册企业 共用语义）：
+    用户存在 + 密码正确 + 状态正常 +（可选）邮箱已验证。"""
     user = await _find_user_by_identifier(session, identifier)
     if not user or not verify_password(password, user.pwd_hash):
         raise AuthError("invalid_credentials", "invalid username or password", 401)
@@ -189,6 +191,14 @@ async def login(
     # 此处如何开启email_verification_required，需要验证邮箱
     if settings.email_verification_required and user.email_verified_at is None:
         raise AuthError("email_not_verified", "email verification required", 403)
+    return user
+
+
+async def login(
+    session: AsyncSession, *, identifier: str, password: str
+) -> tuple[AuthUser, list[tuple[AuthEnterprise, Optional[str]]]]:
+    """返回用户 + 该用户加入的所有企业（含每个企业的首个角色名）。"""
+    user = await verify_login_user(session, identifier=identifier, password=password)
 
     rows = (
         await session.execute(
@@ -200,10 +210,13 @@ async def login(
             .order_by(AuthEnterprise.id)
         )
     ).all()
-    # 同一企业可能出现多行（多角色），聚合取首个
+    # 同一企业可能出现多行（多角色 + 跨企业 user_roles join 出的 NULL 行），
+    # 聚合取首个非空角色名：其它企业的角色行 join 本企业后 role 为 NULL，
+    # 若先出现会把该企业角色误记为 None
     by_eid: dict[int, tuple[AuthEnterprise, Optional[str]]] = {}
     for ent, role_name in rows:
-        if ent.id not in by_eid:
+        prev = by_eid.get(ent.id)
+        if prev is None or (prev[1] is None and role_name is not None):
             by_eid[ent.id] = (ent, role_name)
     return user, list(by_eid.values())
 
@@ -245,13 +258,7 @@ async def login_enterprise(
 
     校验：用户存在 + 密码正确 + 用户是该企业成员 + 企业状态正常。
     """
-    user = await _find_user_by_identifier(session, identifier)
-    if not user or not verify_password(password, user.pwd_hash):
-        raise AuthError("invalid_credentials", "invalid username or password", 401)
-    if user.status != "active":
-        raise AuthError("user_disabled", "user is disabled", 403)
-    if settings.email_verification_required and user.email_verified_at is None:
-        raise AuthError("email_not_verified", "email verification required", 403)
+    user = await verify_login_user(session, identifier=identifier, password=password)
 
     ent = (
         await session.execute(
@@ -1579,26 +1586,49 @@ async def aput_preferences_theme(
 
 
 # ============ Sidebar Config ============
-async def aget_sidebar(session: AsyncSession, *, user_id: int) -> dict[str, Any] | None:
-    """读取侧边栏折叠菜单配置。返 None 表示未配置（前端 fallback 预设）。
+async def aget_sidebar(session: AsyncSession, *, user_id: int) -> dict[str, Any]:
+    """读取侧边栏折叠菜单配置；未配置/脏数据返回服务端默认配置（DEFAULT_SIDEBAR_CONFIG）。
 
-    sidebar_config 列结构：{"groups": [{id,label,icon,items:[{id,label,prompt}]}]}
+    sidebar_config 列结构：{"groups": [{id,label,icon,items:[{id,label,prompt}]}]}。
+    返回默认的三种情形（统一兜底，GET 永不 null、永不 500）：
+      1. 列为 NULL（新用户注册不写该列 / 清库重建用户）
+      2. 非 dict / JSON 串解析失败（脏数据）
+      3. dict 但不满足 SidebarConfig 契约（如 groups 超 12 组上限）——
+         若不在此拦截，脏数据会在响应模型构造处炸 500
+    默认值每次 model_dump() 产全新结构，调用方拿到的 dict 与共享常量零共享，
+    任何篡改/持久化写回都不会污染默认值。
     """
     row = (
         await session.execute(
             select(AuthUser.sidebar_config).where(AuthUser.id == user_id)
         )
     ).scalar_one_or_none()
+    cfg: Any = None
     if row is None:
-        return None
-    # MySQL JSON 列返 dict 或 str（视驱动）；统一归一为 dict
-    if isinstance(row, str):
+        cfg = None
+    elif isinstance(row, str):
+        # MySQL JSON 列返 dict 或 str（视驱动）；统一归一为 dict
         try:
             import json
-            return json.loads(row)
+            cfg = json.loads(row)
         except (ValueError, TypeError):
-            return None
-    return row if isinstance(row, dict) else None
+            cfg = None
+    elif isinstance(row, dict):
+        cfg = row
+    else:
+        cfg = None
+
+    if cfg is None:
+        return DEFAULT_SIDEBAR_CONFIG.model_dump()
+    try:
+        SidebarConfig.model_validate(cfg)
+    except ValueError:
+        logger.warning(
+            "user %d sidebar_config violates SidebarConfig contract; falling back to default",
+            user_id,
+        )
+        return DEFAULT_SIDEBAR_CONFIG.model_dump()
+    return cfg
 
 
 async def aput_sidebar(

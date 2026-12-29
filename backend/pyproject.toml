@@ -44,6 +44,7 @@ dependencies = [
     "puremagic>=1.28",
     "dashscope>=1.26.7",
     "nebula3-python>=3.8.3",
+    "pyyaml>=6.0.3",
 ]
 [tool.fastapi]
 entrypoint = "app.main:app"

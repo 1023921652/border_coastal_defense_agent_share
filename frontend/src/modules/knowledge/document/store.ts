@@ -6,6 +6,7 @@
 // 与 stores/workspace.ts 区别：workspace 管「已入库资源 CRUD」，本 store 管「弹窗 UI 状态」
 import { defineStore, acceptHMRUpdate } from 'pinia'
 import { useNotify } from '@/core/notify'
+import { randomUuid } from '@/core/utils/uuid'
 import * as docApi from '../api'
 import * as wsApi from '../api'
 import type { DocumentRawPreviewResponse } from '../types'
@@ -126,7 +127,7 @@ export const useDocumentDialogStore = defineStore('documentDialog', {
           continue
         }
         this.uploadFiles.push({
-          id: crypto.randomUUID(),
+          id: randomUuid(),
           file: f,
           progress: 0,
           stage: 'pending',

@@ -57,13 +57,21 @@ async def build_auth_context_from_token(token: str) -> AuthContext:
     except Exception as e:
         raise HTTPException(
             status_code=401,
-            detail={"code": "invalid_token", "message": f"token invalid: {e}"},
+            detail={
+                "code": 40102,
+                "reason": "invalid_token",
+                "message": f"token invalid: {e}",
+            },
         )
 
     if payload.get("type") != "access":
         raise HTTPException(
             status_code=401,
-            detail={"code": "wrong_token_type", "message": "access token required"},
+            detail={
+                "code": 40103,
+                "reason": "wrong_token_type",
+                "message": "access token required",
+            },
         )
 
     try:
@@ -76,7 +84,11 @@ async def build_auth_context_from_token(token: str) -> AuthContext:
     except (KeyError, ValueError) as e:
         raise HTTPException(
             status_code=401,
-            detail={"code": "malformed_token", "message": f"missing claims: {e}"},
+            detail={
+                "code": 40104,
+                "reason": "malformed_token",
+                "message": f"missing claims: {e}",
+            },
         )
     # 拦截指定的access_token失效
     # access token jti 黑名单查询（logout 后立即失效，Redis 故障 fail-open）
@@ -84,7 +96,11 @@ async def build_auth_context_from_token(token: str) -> AuthContext:
     if await is_access_jti_revoked(jti):
         raise HTTPException(
             status_code=401,
-            detail={"code": "token_revoked", "message": "access token has been revoked"},
+            detail={
+                "code": 40105,
+                "reason": "token_revoked",
+                "message": "access token has been revoked",
+            },
         )
     # 拦截指定user（改密码 / 重置密码 / replay）之前的access_token失效
     # user 级强制登出锁（改密码 / 重置密码 / replay 后立即生效）
@@ -95,7 +111,8 @@ async def build_auth_context_from_token(token: str) -> AuthContext:
         raise HTTPException(
             status_code=401,
             detail={
-                "code": "token_revoked",
+                "code": 40105,
+                "reason": "token_revoked",
                 "message": "user tokens have been revoked; please log in again",
             },
         )
@@ -134,7 +151,8 @@ def require_scope(scope: str):
             raise HTTPException(
                 status_code=403,
                 detail={
-                    "code": "insufficient_scope",
+                    "code": 40302,
+                    "reason": "insufficient_scope",
                     "required": scope,
                     "message": f"scope '{scope}' required",
                 },
@@ -153,7 +171,8 @@ def assert_tenant(ctx: AuthContext, enterprise_id: int) -> None:
         raise HTTPException(
             status_code=403,
             detail={
-                "code": "cross_tenant",
+                "code": 40303,
+                "reason": "cross_tenant",
                 "message": "token tenant does not match path enterprise",
             },
         )

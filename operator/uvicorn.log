@@ -1,0 +1,12 @@
+warning: `VIRTUAL_ENV=E:\绋嬪簭\border_coastal_defense_agent\backend\.venv` does not match the project environment path `.venv` and will be ignored; use `--active` to target the active environment instead
+INFO:     Started server process [21844]
+INFO:     Waiting for application startup.
+2026-11-13 17:26:29,896 INFO [operator] 算子服务启动：deterministic-v3（2026-11 规范 v2 四算子契约，无 LLM 依赖）
+INFO:     Application startup complete.
+INFO:     Uvicorn running on http://0.0.0.0:8005 (Press CTRL+C to quit)
+INFO:     192.168.139.45:58150 - "GET /openapi.json HTTP/1.1" 200 OK
+INFO:     192.168.139.45:64274 - "POST /api/v1/operators/assess_intent HTTP/1.1" 200 OK
+INFO:     192.168.139.45:64275 - "POST /api/v1/operators/assess_intent HTTP/1.1" 200 OK
+INFO:     192.168.139.45:64274 - "POST /api/v1/operators/evaluate_threat HTTP/1.1" 200 OK
+INFO:     192.168.139.45:64275 - "POST /api/v1/operators/evaluate_threat HTTP/1.1" 200 OK
+INFO:     192.168.139.45:64274 - "POST /api/v1/operators/assess_situation HTTP/1.1" 200 OK

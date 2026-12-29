@@ -6,3 +6,7 @@
 {"id": 2, "message_uuid": "a1dc3cf64db447d2a5ada45a874754ad", "role": "assistant", "content_text": "", "created_at": "2026-10-08T14:49:44.162800"}
 {"id": 3, "message_uuid": "8ebcf2141eb6440e985ccbee701e3701", "role": "tool", "content_text": "当前系统时间：\n- beijing: 2026-08-10 10:00:00 CST (UTC+8)\n- iso_utc: 2026-08-10T02:00:00Z", "created_at": "2026-10-08T14:49:44.322317"}
 {"id": 4, "message_uuid": "67496b587e7d433f96cf0c7ea6b57429", "role": "assistant", "content_text": "现在是上午十点整。", "created_at": "2026-10-08T14:49:44.522991"}
+{"id": 1, "message_uuid": "0cec3fd637c44b33b00c7a4db3fc4fe5", "role": "user", "content_text": "现在几点了", "created_at": "2026-10-29T10:49:33.803341"}
+{"id": 2, "message_uuid": "541bba669c6a4698a20bbd1c3ff28225", "role": "assistant", "content_text": "", "created_at": "2026-10-29T10:49:33.903857"}
+{"id": 3, "message_uuid": "e243ad2174894a6595ff2fbf0799058b", "role": "tool", "content_text": "当前系统时间：\n- beijing: 2026-08-10 10:00:00 CST (UTC+8)\n- iso_utc: 2026-08-10T02:00:00Z", "created_at": "2026-10-29T10:49:34.023864"}
+{"id": 4, "message_uuid": "71ba1a00e37f49b3b7e5cdd98e2b1d68", "role": "assistant", "content_text": "现在是上午十点整。", "created_at": "2026-10-29T10:49:34.172496"}

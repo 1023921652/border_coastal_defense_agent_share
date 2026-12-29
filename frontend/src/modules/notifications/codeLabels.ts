@@ -8,14 +8,8 @@
 // 漂移守护：test/modules/notifications/codeLabels.test.ts 扫描 src 断言所有静态码
 // 都在本字典中——新增 useNotify 调用必须传 code 并同步本字典，否则测试红。
 const CODE_LABELS: Record<string, string> = {
-  // ---- auth（认证）----
+  // ---- auth（认证；登录页已删，仅剩会话过期全局提示）----
   'auth.session.expired': '登录已过期',
-  'auth.login.success': '登录成功',
-  'auth.login.failed': '登录失败',
-  'auth.login.no_enterprise': '未加入企业',
-  'auth.login.unknown_error': '登录未知错误',
-  'auth.bootstrap.success': '一键登录成功',
-  'auth.rate_limit.exceeded': '操作过于频繁',
 
   // ---- theme（主题；失败码为 `theme.<动作>.${detail.code}` 动态拼接）----
   'theme.save.success': '主题保存成功',

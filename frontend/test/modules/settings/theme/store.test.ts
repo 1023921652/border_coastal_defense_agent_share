@@ -227,6 +227,23 @@ describe('theme store 登录页主题快照', () => {
     expect(store.theme.preset).toBe(DEFAULT_THEME.preset)
   })
 
+  // ---- 新用户默认主题守护（经典蓝 blue_white）----
+
+  it('GET 返回 theme=null（新用户，后端 preferences=NULL 纯透传）→ 回退 DEFAULT 即经典蓝', async () => {
+    mocks.getPreferences.mockResolvedValueOnce({ theme: null })
+    const store = useThemeStore()
+
+    await store.loadThemeFromBackend()
+
+    expect(store.theme.preset).toBe('blue_white')
+    expect(store.committedTheme.preset).toBe('blue_white')
+  })
+
+  it('DEFAULT_THEME 与 blue_white 预设不漂移（单一真相源守护）', () => {
+    expect(DEFAULT_THEME.preset).toBe('blue_white')
+    expect(DEFAULT_THEME.colors).toEqual(PRESETS.blue_white.colors)
+  })
+
   // ---- 存储异常 ----
 
   it('快照写失败（隐私模式/quota）不向上抛、不影响主流程', async () => {

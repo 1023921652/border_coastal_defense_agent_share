@@ -106,9 +106,9 @@ export const useThemeStore = defineStore('theme', {
       }
     },
 
-    // 登录页主题快照应用（bootstrap 装配期同步调用，须早于 LoginView 首帧——
-    // tryAutoLogin 是异步的等不到它）。命中则三同步（state/committed/:root），
-    // 未命中 no-op（tokens.scss 静态深色默认兜底）
+    // 登录页主题快照应用（bootstrap 装配期同步调用，须早于未登录首帧
+    // ——AutoLoginGate——tryAutoLogin 是异步的等不到它）。命中则三同步
+    // （state/committed/:root），未命中 no-op（tokens.scss 静态深色默认兜底）
     initLoginTheme() {
       const snap = readLoginSnapshot()
       if (!snap) return

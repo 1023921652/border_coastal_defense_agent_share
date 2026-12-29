@@ -1,10 +1,16 @@
 from langchain_openai import ChatOpenAI
 
+from app.agent.llm.stream_compat import V3StreamSanitizerMixin
 from app.core.config import settings
+
+
+class _V3CompatChatOpenAI(V3StreamSanitizerMixin, ChatOpenAI):
+    """组合 stream_compat 净化子类（同 token_plan.py，v2 无影响防 v3 隐患）。"""
+
 
 # 命名规范与 deepseek.py 一致：模块导出 {provider}_llm，
 # registry 用 getattr(module, "dashscope_llm") 取实例
-dashscope_llm = ChatOpenAI(
+dashscope_llm = _V3CompatChatOpenAI(
     api_key=settings.dashscope_api_key,
     base_url=settings.dashscope_base_url,
     model=settings.dashscope_model_name,

@@ -1,16 +1,13 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, watch } from 'vue'
-import { confirmBox } from '@/core/confirm-box'
-import LoginView from '@/modules/auth/LoginView.vue'
+import AutoLoginGate from './components/AutoLoginGate.vue'
 import Panel from './components/Panel.vue'
 import Fab from './components/Fab.vue'
-import { useChatStore } from '@/modules/chat/store'
 import { useAuthStore } from '@/modules/auth/store'
 import { useNotify } from '@/core/notify'
 import { bootstrapApp } from './bootstrap'
 import { installEmbedChannel } from './composables/useEmbedChannel'
 
-const chat = useChatStore()
 const auth = useAuthStore()
 const notify = useNotify()
 
@@ -18,7 +15,8 @@ const notify = useNotify()
 // auth-context 注册必须先于它的任何网络请求）
 bootstrapApp()
 
-// 多 tab 同步：localStorage 被其他 tab 清除时本 tab 也退出
+// 多 tab 同步：localStorage 被其他 tab 清除时本 tab 也退出（防御性保留——
+// 登出按钮已删，正常路径不再触发；清态后由下次启动的自动登录恢复）
 function onStorage(e: StorageEvent) {
   if (e.key === 'v3_refresh_token' && e.newValue === null && auth.accessToken) {
     auth.clearAuth()
@@ -38,17 +36,6 @@ watch(
 
 // 登录态翻转时的主题加载/重置 + 聊天历史初始化已由 installSessionWatcher 统一接管
 
-async function handleLogout() {
-  try {
-    await confirmBox('确定退出登录吗？', '提示', { type: 'warning' })
-  } catch {
-    return
-  }
-  // 清内存（保留 localStorage 历史，下次登录可恢复）；后端 logout 失败不阻塞本地清理
-  chat.clearMemory()
-  await auth.logout()
-}
-
 onMounted(() => {
   window.addEventListener('storage', onStorage)
   // 装上 embed channel 便于在 iframe 里调试
@@ -61,7 +48,8 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <LoginView v-if="!auth.isAuthed" />
+  <!-- 登录页已删（演示形态）：未认证态渲染自动登录门（loading / 失败+重试） -->
+  <AutoLoginGate v-if="!auth.isAuthed" />
   <div v-else class="ba-v3-spa-shell">
     <!-- SPA demo 顶部 banner（类似 v3 demo 页） -->
     <header class="ba-v3-spa-header">
@@ -71,7 +59,6 @@ onUnmounted(() => {
         {{ auth.user?.username || '未命名' }}
         <template v-if="auth.enterprise?.name">@ {{ auth.enterprise.name }}</template>
       </span>
-      <button class="ba-v3-logout-btn" @click="handleLogout">退出</button>
     </header>
 
     <!-- 主区域：卡片引导（仿 v3 demo） -->
@@ -143,20 +130,6 @@ onUnmounted(() => {
   margin-left: auto;
   color: var(--ba-spa-header-text);
   font-size: 13px;
-}
-
-.ba-v3-logout-btn {
-  background: transparent;
-  border: 1px solid var(--ba-spa-header-border);
-  color: var(--ba-spa-header-text);
-  padding: 4px 12px;
-  border-radius: var(--ba-radius-sm);
-  cursor: pointer;
-  font-size: 12px;
-  &:hover {
-    border-color: var(--ba-spa-danger);
-    color: var(--ba-spa-danger);
-  }
 }
 
 .ba-v3-spa-body {

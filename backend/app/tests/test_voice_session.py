@@ -1,6 +1,6 @@
 """VoiceSession 状态机测试（替身流，不连 dashscope）。
 
-monkeypatch session 模块内的 AsrStream / TtsStream / stream_chat / get_llm，
+monkeypatch session 模块内的 AsrStream / TtsStream / stream_chat / get_llm_no_thinking，
 FakeAsrStream 暴露 emit_partial / emit_final 测试钩子直接驱动 ASR 事件路径。
 """
 from __future__ import annotations
@@ -143,7 +143,7 @@ def make_session(monkeypatch, sent):
         monkeypatch.setattr(
             session_mod, "stream_chat", stream_impl or default_stream
         )
-        monkeypatch.setattr(session_mod, "get_llm", lambda: None)
+        monkeypatch.setattr(session_mod, "get_llm_no_thinking", lambda: None)
         # 固定判定参数：默认值会随版本调整（且可能被 .env 覆盖），测试需确定值
         monkeypatch.setattr(settings, "voice_barge_in_min_chars", 2)
         monkeypatch.setattr(settings, "voice_echo_guard_enabled", True)

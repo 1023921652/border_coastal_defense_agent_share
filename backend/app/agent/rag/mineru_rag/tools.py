@@ -22,7 +22,7 @@ import re
 from langchain_core.messages import HumanMessage
 from langchain_core.tools import tool
 
-from app.agent.llm import get_llm
+from app.agent.llm import get_llm_no_thinking
 from app.core.config import settings
 from app.agent.rag.mineru_rag.service import (
     afulltext_search,
@@ -166,7 +166,7 @@ _DECOMPOSE_PROMPT = """你是一个查询简化助手。你的任务是将用户
 
 
 async def _adecompose(query: str, max_n: int) -> tuple[list[str], str]:
-    llm = get_llm()
+    llm = get_llm_no_thinking()
     prompt = (
         _DECOMPOSE_PROMPT.replace("__MAX_N__", str(max_n)).replace("__QUERY__", query)
     )

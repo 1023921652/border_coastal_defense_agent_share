@@ -96,6 +96,7 @@ class Settings(BaseSettings):
     # ============ LLM provider ============
     llm_provider: str = "deepseek"  # deepseek / dashscope / token_plan
     # DeepSeek
+    deepseek_api_key: str = ""  # env DEEPSEEK_API_KEY 同名自动命中
     deepseek_model_name: str = "deepseek-chat"
     deepseek_temperature: float = 0.0
     # DashScope（Qwen）
@@ -112,6 +113,11 @@ class Settings(BaseSettings):
     )
     token_plan_model_name: str = "qwen3.7-plus"  # 平台无 qwen3.6-plus；plus 系在售版本
     token_plan_temperature: float = 0.0
+    # 智谱 bigmodel（glm，OpenAI 兼容 coding 端点，key 独立）
+    bigmodel_api_key: str = ""  # env BIGMODEL_API_KEY 同名自动命中
+    bigmodel_base_url: str = "https://open.bigmodel.cn/api/coding/paas/v4"
+    bigmodel_model_name: str = "glm-5.3-flash"
+    bigmodel_temperature: float = 0.0
 
     # ============ Voice 实时语音对话（dashscope SDK 流式 ASR/TTS）============
     # ASR 走 wss 流式（Recognition），TTS 走 SpeechSynthesizer v2 streaming_call
@@ -406,30 +412,90 @@ class Settings(BaseSettings):
 
     # ============ 算子服务 operator（独立 FastAPI 项目 :8005）============
     # 四算子：意图识别 / 威胁评估 / 态势综合（真实 LLM）+ 方案生成（规则模板）
-    operator_base_url: str = "http://localhost:8005"
+    operator_base_url: str = "http://192.168.139.45:8005"
+    # operator_base_url: str = "http://192.168.139.47:8000"
     operator_connect_timeout_sec: float = 3.0   # 连不上快速失败（算子挂了单目标降级）
     operator_request_timeout_sec: float = 30.0  # read 放宽：算子内部还要调 LLM
     operator_max_retries: int = 2
     operator_backoff_initial_sec: float = 0.5
 
+
+    # ============ 指控平台 C2（Command and Control，C2） 接口客户端（app/agent/tool/_shared/c2.py）============
+    # 当前指向本服务的指控平台模拟（app/simulation）；真实指控系统对接时只改 base_url
+    c2_base_url: str = "http://127.0.0.1:8000"
+    # c2_base_url: str = "http://192.168.139.39:10010"
+    c2_connect_timeout_sec: float = 3.0   # 连不上快速失败（回环 localhost 近乎即时）
+    c2_request_timeout_sec: float = 10.0  # read：模拟端点纯内存写，放宽防偶发抖动
+
     # ============ 增量航迹接入链（app/agent/tracks/）============
     tracks_channel: str = "tracks:incremental"  # 指控平台增量航迹 Redis 频道
     tracks_window_sec: int = 300                # 时间窗 TTL：过时航迹点自动淘汰
-    # 主控自动激活总开关（演示/排障可关：只入队不激活）
+    # 主控自动激活总开关（演示/排障可关：只入队不研判）
     tracks_auto_activation_enabled: bool = True
+    # 主控（指控）智能体定时激活周期（秒）：到点且近端有推送才激活主控调度链
+    # （内含海防研判 graph；对齐 P2 心跳节奏，智能体 LLM 约 12s 耗时须留余量；
+    # 改小前先算成本：默认 2880 轮/天）
+    tracks_supervisor_activation_interval_sec: float = 10
+    # 近端推送活跃闸（秒）：近 N 秒 subscriber 有收包才跑海防 graph（窗口 300s TTL
+    # 太粗，剧本停推后最长 5 分钟仍白跑 LLM；本闸停推即秒级静默）。须 ≤ 定时周期
+    tracks_push_fresh_sec: float = 5.0
+    # 直连研判循环退避睡眠（秒）：闸门不放行或空窗轮（研判目标为 0）的间歇；
+    # 活跃时零等待直连下一轮（节拍 = 上一轮关键路径耗时，无定时周期）
+    tracks_direct_loop_idle_sec: float = 1.0
+    # 单拍主控激活墙钟（秒）：变体决策 ~1.5s + 工具内研判（图墙钟 180s）+ 收尾
+    tracks_supervisor_activation_timeout_sec: float = 240.0
+    # 主控记忆滑窗上限：supervisor-timer（每拍激活 3~5 条：节拍 Human + 工具
+    # 返回 ToolMessage + 收尾 AI）与 supervisor-consult（研判回写每轮 2 条 +
+    # 值班员对话轮）双 thread 共用本上限；无界累积拖慢全量加载；≈8 拍记忆
+    tracks_supervisor_memory_max_messages: int = 60
     # 系统 AuthContext 身份（后台自动激活不走 JWT 链；token 用量记到该用户名下）
     tracks_system_tenant_id: int = 1
     tracks_system_user_id: int = 1
 
-    # ============ 态势推送（situation WS 三通道 P0/P1/P2）============
-    situation_channel: str = "situation:cards"  # 研判卡片 Redis 频道
-    situation_ws_max_connections: int = 20      # WS Semaphore 并发上限
-    situation_p1_min_interval_sec: float = 5.0  # P1 弱打扰限频
-    situation_p2_heartbeat_sec: float = 30.0    # P2 静默心跳保底
+    # ============ 全链路 Trace（app/trace/，span 持久化 MySQL）============
+    trace_enabled: bool = True                # 总开关（关=埋点零开销直返）
+    trace_flush_interval_sec: float = 3.0     # flusher 兜底节拍（秒；span 到达事件唤醒即时 flush，本值为防事件丢失的兜底周期）
+    trace_flush_debounce_sec: float = 0.2     # span 到达唤醒后的去抖合并窗（秒；实时性 vs INSERT 批数平衡——透视屏逐任务点亮可见延迟 ≈ 此值+缓存+轮询）
+    trace_retention_days: int = 3             # span 保留天数（0=禁用 GC）；日增 3-5 万行
+    trace_gc_interval_sec: float = 600.0      # GC 检查周期（秒，内嵌 flusher）
+    trace_span_json_max_bytes: int = 1048576  # 单 span payload 上限（1MB，超限逐级降载；tracks_window 全量快照 2 目标≈200KB，10 目标内不触发降载）
+
+    # ============ 指控平台仿真数据源（app/simulation/knowledge.py）============
+    # 想定/知识库真相源的文件覆盖：非空则启动期加载 .json/.yml/.yaml，
+    # pydantic 校验失败拒绝启动（fail-fast）；空则用内置常量 DEFAULT_*
+    simulation_scenario_file: str = ""
+    simulation_knowledge_file: str = ""
+    # 仿真剧本未知目标总数（含剧本 T-17/T-21；超出部分确定性生成 T-Uxx）。
+    # 1~197（= 200 契约批上限 - 3 友方，满配总目标恰 200 不超批）；
+    # 0 会让全窗只剩友方 → 研判链恒无数据不推卡，压测无意义。
+    # 非法值启动期 fail-fast。
+    simulation_unknown_target_count: int = Field(default=2, ge=1, le=197)
 
     # ============ 海防研判子图（app/agent/subagent/maritime/）============
-    maritime_graph_timeout_sec: float = 120.0   # 整图墙钟（覆盖 N 目标 × 2 算子最坏路径）
-    maritime_operator_concurrency: int = 20      # Send 并行算子限流（防打爆 operator）
+    # 整图墙钟（N 目标 × 2 算子 + 海防智能体 LLM + 主控回写的最坏路径）
+    maritime_graph_timeout_sec: float = 180.0
+    maritime_operator_concurrency: int = 1000      # Send 并行算子限流（防打爆 operator）
+    # ---- 海防智能体（图内 analyze_node 节点，LLM agent + 独立 checkpoint）----
+    maritime_agent_timeout_sec: float = 45.0         # 智能体单轮墙钟（超时降级模板）
+    maritime_agent_consult_timeout_sec: float = 60.0  # consult 对话墙钟（值班员在等）
+    maritime_agent_memory_max_messages: int = 40      # thread 记忆滑窗上限（超限成对删最老轮对）
+
+    # ============ 方案生成智能体（app/agent/subagent/coa_agent/）============
+    # 墙钟须 ≥ LLM 单请求超时（token_plan.py timeout=120）：墙钟包两轮 LLM
+    # （20k+ prompt / 结构化长 JSON 输出 2~3k tokens）+ 工具 + checkpoint
+    coa_agent_timeout_sec: float = 300.0        # 单次方案生成墙钟（双入口均异步体验）
+    # ≈6 个完整轮（无工具每轮恰 Human+AI 2 条；Human 八段材料含知识图谱/
+    # 想定/航迹全量 ~8-15k tokens，窗口再大会顶爆时间预算；6 轮足以支撑
+    # 处置沿革连贯性参考）
+    coa_agent_memory_max_messages: int = 12     # thread 记忆滑窗上限（按完整轮删）
+    # 快速路径（suggestions 空）planText LLM 总结限时：材料紧凑输出短 JSON，
+    # 远小于完整链墙钟；超时回退模板渲染保底（方案必达）
+    coa_plan_text_timeout_sec: float = 20.0
+
+    # ============ 文书与报告生成智能体（app/agent/subagent/report_agent/）============
+    # 一次性任务（无 checkpointer/无工具）：单条 HumanMessage（执行日志 JSON +
+    # 处置方案 md）→ 单轮 LLM 产出简报 md；后台异步（指挥端不实时等待）
+    report_agent_timeout_sec: float = 120.0    # 单次简报生成墙钟
 
     @model_validator(mode="after")
     def _validate_prod_secrets(self) -> "Settings":

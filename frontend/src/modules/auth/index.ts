@@ -1,4 +1,3 @@
-// auth 模块公共面
+// auth 模块公共面（登录页已删：autoLogin 演示形态，见 store.ts）
 export { useAuthStore } from './store'
-export { default as LoginView } from './LoginView.vue'
 export * from './types'

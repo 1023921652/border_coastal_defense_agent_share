@@ -16,7 +16,7 @@ import re
 from langchain_core.messages import HumanMessage
 from langchain_core.tools import tool
 
-from app.agent.llm import get_llm
+from app.agent.llm import get_llm_no_thinking
 from app.core.config import settings
 from app.agent.rag.contextual_rag.service import fulltext_search, hierarchical_search
 from app.agent.rag.schemas import ContextualSearchResult
@@ -136,7 +136,7 @@ _DECOMPOSE_PROMPT = """你是一个查询简化助手。你的任务是将用户
 
 def _decompose(query: str, max_n: int) -> tuple[list[str], str]:
     """调 LLM 把复杂 query 拆成 (sub_questions, fallback_question)。"""
-    llm = get_llm()
+    llm = get_llm_no_thinking()
     prompt = (
         _DECOMPOSE_PROMPT
         .replace("__MAX_N__", str(max_n))

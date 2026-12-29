@@ -1,4 +1,4 @@
-"""算子 @tool 层：把 operator 服务四算子封装成 agent 工具（HTTP 调用）。
+"""算子 @tool 层：把 operator 服务算子封装成 agent 工具（HTTP 调用）。
 
 消费方：
 - 主控 agent（值班员在大屏助手人工询问：T-17 什么意图 / 给出处置建议）
@@ -7,11 +7,14 @@
 
 异常降级：OperatorError 在 @tool 内吞为「⚠️ ...」字符串（@tool 永不抛铁律）；
 TenantContextMissingError 系统 bug，re-raise 不吞。
-航迹窗口数据从 TrackWindowRegistry 取（主控的态势记忆），LLM 不传航迹原始数据。
+航迹窗口数据从 TrackWindowRegistry 取（主控的态势记忆），LLM 不传航迹原始数据；
+想定与防御知识库真相源在 operator（GET 分发），tracks/scenario.py 拉取层带
+TTL 缓存与本地常量降级，operator 算子仍纯无状态（数据参数化下发）。
+综合态势研判不入本层——route_to_situation_agent（situation_agent/tools.py，
+算子+态势智能体）承载，旧 op_situation_synthesis 已删除。
 """
 from __future__ import annotations
 
-import asyncio
 import logging
 
 from langchain_core.tools import tool
@@ -20,70 +23,82 @@ from app.agent.tool._shared.exceptions import (
     OperatorError,
     TenantContextMissingError,
 )
+from app.c2.client import aget_knowledge, aget_scenario
 from app.agent.tool._shared.operators import (
-    af_coa,
-    af_intent,
-    af_synthesis,
-    af_threat,
+    af_assess_intent,
+    af_evaluate_threat,
+    af_plan_generation,
+    build_target_schema,
 )
-from app.agent.tracks.window import track_registry
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
 
-async def _window_of(target_id: str) -> list[dict]:
-    """从 Registry 取目标时间窗（时间升序）；无数据抛 OperatorError。"""
-    snap = await track_registry.snapshot(target_ids=[target_id])
-    pts = snap.get(target_id)
-    if not pts:
-        raise OperatorError(f"目标 {target_id} 无在窗航迹（时间窗 {settings.tracks_window_sec}s 内无数据）")
-    return pts
+async def _schema_of(target_id: str) -> dict:
+    """从 Registry 组目标 TargetSchema；无在窗数据抛 OperatorError。"""
+    schema = await build_target_schema(target_id)
+    if schema is None:
+        raise OperatorError(
+            f"目标 {target_id} 无在窗航迹（时间窗 {settings.tracks_window_sec}s 内不足 2 个点）"
+        )
+    return schema
 
 
 @tool
 async def op_intent(target_id: str) -> str:
-    """对指定目标调用「意图识别算子」，判断其当前意图（正常过境/常规巡逻/抵近敏感目标/侦察嫌疑/逃逸对抗/关AIS静默/群组协同）。
+    """对指定目标调用「意图研判算子」（E1~E6 证据 D-S 融合），判断其当前意图（正常通行/巡察巡逻/观察侦察/接近进入/跟踪监视/规避逃逸/可疑活动/对抗活动 8 类）。
 
     Args:
         target_id: 目标编号（如 T-17）
     """
     try:
-        pts = await _window_of(target_id)
-        r = await af_intent(target_id, pts)
+        schema = await _schema_of(target_id)
+        r = await af_assess_intent(schema, await aget_scenario())
+        intent = r.get("intent") or {}
+        feat = r.get("featuresSummary") or {}
+        pa = feat.get("primaryAsset") or {}
+        betp = intent.get("betp") or {}
+        betp_text = "、".join(
+            f"{k} {v:.2f}" for k, v in sorted(betp.items(), key=lambda kv: -kv[1])
+        )
         return (
             f"**{target_id} 意图研判**\n"
-            f"- 意图：{r.get('intent')}（置信度 {r.get('confidence', 0):.2f}）\n"
-            f"- 触发依据：{'、'.join(r.get('triggers') or []) or '无'}\n"
-            f"- 说明：{r.get('reason', '')}"
+            f"- 意图：{intent.get('primaryLabel')}（置信度 {intent.get('confidence', 0):.2f}）\n"
+            f"- 概率分布：{betp_text or '无'}\n"
+            f"- 运动特征：{feat.get('maneuverLabel')}，位于{feat.get('zone')}，"
+            f"CPA {pa.get('cpa', 0):.0f}m / TCPA {pa.get('tcpa', 0):.0f}s"
         )
     except TenantContextMissingError:
         raise
     except OperatorError as e:
         logger.warning("[op_intent] %s 失败：%s", target_id, e)
-        return f"⚠️ 意图识别失败：{e}"
+        return f"⚠️ 意图研判失败：{e}"
     except Exception as e:  # noqa: BLE001 —— @tool 永不抛
         logger.exception("[op_intent] 未知异常")
-        return f"⚠️ 意图识别异常：{e!r}"
+        return f"⚠️ 意图研判异常：{e!r}"
 
 
 @tool
 async def op_threat(target_id: str) -> str:
-    """对指定目标调用「威胁评估算子」，输出威胁评分（0-100）与等级（low/medium/high/critical）。内部自动先完成意图识别。"""
+    """对指定目标调用「威胁评估算子」（AHP 准则权重 + 模糊综合评判），输出威胁指数（0-1）与四级等级（低/一般/重要/严重）。内部自动先完成意图研判。"""
     try:
-        pts = await _window_of(target_id)
-        intent = await af_intent(target_id, pts)
-        r = await af_threat(target_id, pts, intent)
-        factors = "\n".join(
-            f"  - {f.get('factor')}（贡献 {f.get('weight')}）：{f.get('detail', '')}"
-            for f in r.get("factors") or []
-        )
+        schema = await _schema_of(target_id)
+        r = await af_evaluate_threat(schema, await aget_scenario())
+        threat = r.get("threat") or {}
+        c = threat.get("criteria") or {}
+        intent = r.get("intent") or {}
+        feat = r.get("featuresSummary") or {}
+        pa = feat.get("primaryAsset") or {}
         return (
             f"**{target_id} 威胁评估**\n"
-            f"- 威胁分：{r.get('threat_score')}/100，等级 **{r.get('threat_level')}**\n"
-            f"- 意图：{intent.get('intent')}（置信度 {intent.get('confidence', 0):.2f}）\n"
-            f"- 评分要素：\n{factors or '  - 无'}\n"
-            f"- 总评：{r.get('reason', '')}"
+            f"- 威胁指数：{threat.get('threatIndex', 0):.2f}/1.00，"
+            f"等级 **{threat.get('levelLabel')}**（首要受威胁要地：{threat.get('primaryAsset')}）\n"
+            f"- 意图：{intent.get('primaryLabel')}（置信度 {intent.get('confidence', 0):.2f}）\n"
+            f"- 准则得分：目标能力 {c.get('目标能力', 0):.2f} / 意图威胁 {c.get('意图威胁', 0):.2f} / "
+            f"时空紧迫 {c.get('时空紧迫', 0):.2f} / 要地价值 {c.get('要地价值', 0):.2f}\n"
+            f"- 运动特征：{feat.get('maneuverLabel')}，位于{feat.get('zone')}，"
+            f"CPA {pa.get('cpa', 0):.0f}m / TCPA {pa.get('tcpa', 0):.0f}s"
         )
     except TenantContextMissingError:
         raise
@@ -96,85 +111,26 @@ async def op_threat(target_id: str) -> str:
 
 
 @tool
-async def op_situation_synthesis() -> str:
-    """对时间窗内全部目标调用「态势综合算子」，输出全局态势指数与战术简报（自动完成各目标意图+威胁研判）。"""
-    try:
-        snap = await track_registry.snapshot()
-        if not snap:
-            return "⚠️ 当前时间窗内无任何目标航迹，无法综合研判"
-        sem = asyncio.Semaphore(settings.maritime_operator_concurrency)
-
-        async def _assess(tid: str, pts: list[dict]) -> dict:
-            async with sem:
-                last = pts[-1]
-                item: dict = {
-                    "target_id": tid,
-                    "flag": last.get("flag", "unknown"),
-                    "anomaly_tags": last.get("anomaly_tags", []),
-                    "position": {
-                        "lon": last.get("lon"), "lat": last.get("lat"),
-                        "sog": last.get("sog"), "cog": last.get("cog"),
-                    },
-                    "status": "failed",
-                }
-                try:
-                    intent = await af_intent(tid, pts)
-                    item["intent"] = intent.get("intent", "未知")
-                    item["intent_confidence"] = intent.get("confidence", 0.0)
-                    threat = await af_threat(tid, pts, intent)
-                    item["threat_score"] = threat.get("threat_score", 0)
-                    item["threat_level"] = threat.get("threat_level", "low")
-                    item["status"] = "ok"
-                except OperatorError as e:
-                    # 单目标算子降级不阻断全局综合
-                    logger.warning("[op_situation_synthesis] %s 研判降级：%s", tid, e)
-                    item["intent"] = "未知"
-                return item
-
-        items = await asyncio.gather(*(_assess(tid, pts) for tid, pts in snap.items()))
-        r = await af_synthesis(list(items))
-        ok = [i for i in items if i.get("status") == "ok"]
-        degraded = [i["target_id"] for i in items if i.get("status") == "failed"]
-        detail = "\n".join(
-            f"- {i['target_id']}：{i['intent']} / 威胁 {i['threat_score']}（{i['threat_level']}）"
-            for i in sorted(ok, key=lambda x: -x.get("threat_score", 0))
-        )
-        head = (
-            f"**全域态势综合**（指数 {r.get('global_index')}/100）\n"
-            f"- 简报：{r.get('summary')}\n"
-            f"- 关注顺序：{' > '.join(r.get('focus_order') or []) or '无'}\n"
-        )
-        if degraded:
-            head += f"- ⚠️ 研判降级目标：{'、'.join(degraded)}\n"
-        return head + (f"\n目标研判明细：\n{detail}" if detail else "")
-    except TenantContextMissingError:
-        raise
-    except OperatorError as e:
-        logger.warning("[op_situation_synthesis] 失败：%s", e)
-        return f"⚠️ 态势综合失败：{e}"
-    except Exception as e:  # noqa: BLE001
-        logger.exception("[op_situation_synthesis] 未知异常")
-        return f"⚠️ 态势综合异常：{e!r}"
-
-
-@tool
-async def op_coa(target_id: str, threat_level: str, zone: str = "") -> str:
-    """对指定目标调用「方案生成算子」，输出处置行动与约束建议（规则模板）。
+async def op_coa(target_id: str) -> str:
+    """对指定目标调用「防御方案生成算子」（包线时序 + 软硬杀伤分层梯次），输出处置方案报告（软杀伤先导、梯次拦截、弹药与时间线审计）。
 
     Args:
         target_id: 目标编号（如 T-17）
-        threat_level: 威胁等级（low/medium/high/critical）
-        zone: 目标所在或逼近的区域名称（可选）
     """
     try:
-        r = await af_coa(target_id, threat_level, zone)
-        actions = "\n".join(f"  {i}. {a}" for i, a in enumerate(r.get("actions") or [], 1))
-        constraints = "\n".join(f"  - {c}" for c in r.get("constraints") or [])
-        return (
-            f"**{target_id} 处置建议（{threat_level}）**\n"
-            f"行动：\n{actions or '  无'}\n"
-            f"约束：\n{constraints or '  无'}"
+        schema = await _schema_of(target_id)
+        r = await af_plan_generation(
+            [schema], await aget_scenario(), await aget_knowledge()
         )
+        summary = r.get("summary") or {}
+        head = (
+            f"**{target_id} 防御处置方案**"
+            f"（全局威胁「{summary.get('globalLevelLabel', '')}」，"
+            f"处置 {summary.get('nIntercepted', 0)} / 监视 {summary.get('nMonitored', 0)} / "
+            f"受限 {summary.get('nConstrained', 0)} / 跳过 {summary.get('nSkipped', 0)}）"
+        )
+        plan_text = r.get("planText") or "（算子未返回方案文本）"
+        return f"{head}\n\n{plan_text}"
     except TenantContextMissingError:
         raise
     except OperatorError as e:

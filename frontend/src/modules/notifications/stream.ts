@@ -55,7 +55,7 @@ export function streamNotifications(h: StreamHandlers): AbortController {
     }
 
     if (resp.status === 401) {
-      // 经 auth-context 通知清 token + 切登录页（真实实现见 app/bootstrap::installAuthContext）
+      // 经 auth-context 通知清 token + 触发自动重登（真实实现见 app/bootstrap::installAuthContext）
       getAuthContext().onUnauthorized('登录已失效，请重新登录')
       h.onError(new Error('SSE 401'))
       return  // 不重连

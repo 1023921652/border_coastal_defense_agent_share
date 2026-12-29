@@ -387,6 +387,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         from app.agent.rag.mineru_rag import models as mineru_rag_models  # noqa: F401  v2 多租户 + 分类管理
         from app.notifications import models as notif_models  # noqa: F401  消息系统通知表
         from app.agent.llm.token_usage import models as token_usage_models  # noqa: F401  token 用量表
+        from app.situation import models as situation_models  # noqa: F401  态势卡片存储表（P0 方案链路）
+        from app.trace import models as trace_models  # noqa: F401  全链路 span 持久化表（L1/W7）
 
         # 启动期校验 MySQL 时区设置（dev 警告 / prod 拒绝启动）
         try:
@@ -489,12 +491,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     common_count = len(common_tools)
 
     # ============ 前端 UI 控制工具（需求二十三，main agent 专用）============
-    try:
-        from app.agent.tool import FRONTEND_TOOLS
-        frontend_tools = list(FRONTEND_TOOLS)
-    except Exception:
-        logger.exception("frontend ui tools import failed; agent will start without them")
-        frontend_tools = []
+    # [临时裁剪] ui_* 工具暂下线（仅注释不删除；恢复 = 还原下方 try 块并删除空列表）。
+    # 变量级清空：supervisor/flat/MCP 降级三分支的引用点全部自动生效，拼装行零改动
+    # try:
+    #     from app.agent.tool import FRONTEND_TOOLS
+    #     frontend_tools = list(FRONTEND_TOOLS)
+    # except Exception:
+    #     logger.exception("frontend ui tools import failed; agent will start without them")
+    #     frontend_tools = []
+    frontend_tools: list = []
 
     # ============ 子代理入口工具（route_to_*）============
     # v2.1 supervisor 模式核心：主 agent 仅通过这些工具委派专家
@@ -505,53 +510,93 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         )
         subagent_tools = [route_to_rag_search]
         # weather 子代理（supervisor 模式专用；flat 模式 weather 工具已在 common_tools）
-        if settings.agent_routing_mode == "supervisor":
-            from app.agent.subagent.weather.tools import route_to_weather
-            subagent_tools.append(route_to_weather)
+        # [临时裁剪] route_to_weather 暂下线（连 if 行一起注释——体内只剩
+        # 注释会成空块 SyntaxError；恢复 = 还原下方三行）
+        # if settings.agent_routing_mode == "supervisor":
+        #     from app.agent.subagent.weather.tools import route_to_weather
+        #     subagent_tools.append(route_to_weather)
     except Exception:
         logger.exception(
             "subagent tools import failed; agent will start without them"
         )
         subagent_tools = []
 
-    # 海防研判子图入口（独立 try：挂了不拖垮 rag/weather 子代理）
+    # 海防咨询工具（独立 try：挂了不拖垮 rag/weather 子代理）
+    # [临时裁剪] route_to_maritime_consult 暂下线（仅注释不删除；恢复 = 还原下方块）
+    # try:
+    #     from app.agent.subagent.maritime.tools import route_to_maritime_consult
+    #     subagent_tools.extend([route_to_maritime_consult])
+    # except Exception:
+    #     logger.exception(
+    #         "maritime tools import failed; agent will start without them"
+    #     )
+
+    # 处置方案生成工具（独立 try：凭态势 id 调方案智能体，挂了不拖垮前三者）
     try:
-        from app.agent.subagent.maritime.tools import route_to_maritime
-        subagent_tools.append(route_to_maritime)
+        from app.agent.subagent.coa_agent.tools import route_to_coa
+        subagent_tools.extend([route_to_coa])
     except Exception:
         logger.exception(
-            "maritime tools import failed; agent will start without them"
+            "coa_agent tools import failed; agent will start without it"
         )
 
-    # op_coa 方案生成算子（规则模板，挂主控：供值班员询问与未来阶段四）
-    coa_tools = []
+    # 手工单目标研判工具（独立 try：op_intent/op_threat 算子 HTTP 工具，
+    # 按名单 import；旧 op_situation_synthesis 已删除，综合研判走下方
+    # route_to_situation_agent）
+    operator_tools: list = []
     try:
-        from app.agent.tool.operators import op_coa
-        coa_tools = [op_coa]
+        from app.agent.tool.operators import op_intent, op_threat
+        operator_tools = [op_intent, op_threat]
     except Exception:
-        logger.exception("coa tool import failed; agent will start without it")
+        logger.exception(
+            "operator tools import failed; agent will start without them"
+        )
+
+    # 态势智能体路由工具（独立 try：situation_agent 包「算子+LLM」综合研判）
+    situation_tools: list = []
+    try:
+        from app.agent.subagent.situation_agent.tools import (
+            route_to_situation_agent,
+        )
+        situation_tools = [route_to_situation_agent]
+    except Exception:
+        logger.exception(
+            "situation agent tool import failed; agent will start without it"
+        )
+
 
     subagent_count = len(subagent_tools)
 
     try:
-        from app.agent.mcp.client import tools_context
+        # [临时裁剪] MCP server 子进程启动关闭（仅注释不删除；恢复 = 还原
+        # 下方 import 行并删除 noop 顶替）。noop 空上下文管理器同名遮蔽：
+        # async with 行与体内 200+ 行缩进零改动，mcp_tools 恒为 []，
+        # supervisor/flat/日志 len() 引用全部安全，except 降级分支永不触发
+        # from app.agent.mcp.client import tools_context
+
+        @asynccontextmanager
+        async def tools_context():
+            yield []
 
         async with tools_context() as mcp_tools:
             # v2.1 按路由模式装配主 agent 工具
             if settings.agent_routing_mode == "supervisor":
-                # supervisor 模式：主 agent 仅 time + 3 route_to_* + op_coa + 前端 UI 控制 + MCP
+                # supervisor 模式（当前裁剪态）：time + route_to_rag_search/
+                # route_to_coa/route_to_situation_agent + op_intent/op_threat
+                # （ui_*/weather/maritime_consult/MCP 临时裁剪）
                 from app.agent.tool.time import get_current_time
                 main_tools = (
                     [get_current_time]
                     + frontend_tools
                     + list(subagent_tools)
-                    + coa_tools
                     + list(mcp_tools)
+                    + list(operator_tools)
+                    + list(situation_tools)
                 )
                 # supervisor 模式不挂 rag/mineru/common（下沉到 inner agent）
                 logger.info(
-                    "agent mode=supervisor, main_tools=%d (time+routes+coa+mcp=%d, "
-                    "submerged rag=%d mineru=%d common=%d)",
+                    "agent mode=supervisor, main_tools=%d (time+routes+operators"
+                    "+situation+mcp=%d, submerged rag=%d mineru=%d common=%d)",
                     len(main_tools), len(mcp_tools),
                     rag_count, mineru_count, common_count,
                 )
@@ -565,6 +610,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     + common_tools
                     + subagent_tools
                     + frontend_tools
+                    + operator_tools
+                    + situation_tools
                 )
                 logger.info(
                     "agent mode=flat, tools=%d (mcp=%d, rag=%d, mineru=%d, common=%d, subagent=%d)",
@@ -577,6 +624,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 )
             try:
                 app.state.agent = await set_agent(mcp_tools=all_tools)
+                # 主 graph 本尊登记（照抄 set_scheduled_agent 注入范式）：
+                # 后台研判链回写 supervisor-consult thread 用（app.state 无全局 getter）
+                from app.agent.main import set_main_agent
+                set_main_agent(app.state.agent)
                 logger.info(
                     "agent singleton ready (mode=%s, tools=%d)",
                     settings.agent_routing_mode, len(all_tools),
@@ -585,10 +636,22 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 logger.exception("failed to build agent at startup")
                 app.state.agent = None
 
-            # 主控 agent 模块级引用：tracks 后台激活 task 无 Request，
-            # 拿不到 app.state——装配完立即注入（失败 None → 激活降级跳过）
-            from app.agent.tracks.activator import set_auto_agent
-            set_auto_agent(app.state.agent)
+            # 主控调度变体（定时激活）：no-thinking + 共享 checkpointer +
+            # 仅挂研判轮工具（用户裁定）——用户实例全工具集不动，结构性隔离；
+            # 构建失败注入 None（激活跳拍，不做直调兜底——防双路径）
+            scheduled_agent = None
+            try:
+                from app.agent.main import build_scheduled_agent
+                scheduled_agent = await build_scheduled_agent()
+                logger.info(
+                    "scheduled supervisor agent ready (no-thinking, tools=1)"
+                )
+            except Exception:
+                logger.exception(
+                    "scheduled agent build failed; timer activation degraded"
+                )
+            from app.agent.tracks.activator import set_scheduled_agent
+            set_scheduled_agent(scheduled_agent)
 
             # ============ MinerU RAG 元信息对账（fire-and-forget 补偿）============
             # 上次运行期 fire-and-forget MySQL upsert 失败的任务留在 Redis 队列；
@@ -645,19 +708,61 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     settings.token_usage_flush_interval_sec,
                 )
 
-            # 启动增量航迹订阅者（断线重连 + 60s 看门狗 + worker 锁防多副本重复激活；
-            # auto_activation 开关只控制激活，入队始终进行——值班员手动询问仍可用）
+            # 启动增量航迹订阅者（断线重连 + 60s 看门狗；纯入队，研判由直连循环驱动）
+            from app.agent.tracks.activator import (
+                run_maritime_direct_loop,
+                run_supervisor_timer,
+            )
             from app.agent.tracks.subscriber import run_tracks_subscriber
             tracks_task = asyncio.create_task(run_tracks_subscriber())
             logger.info(
-                "tracks subscriber started (channel=%s, auto_activation=%s)",
-                settings.tracks_channel, settings.tracks_auto_activation_enabled,
+                "tracks subscriber started (channel=%s)",
+                settings.tracks_channel,
             )
+            # 定时激活链暂缓（2026-12-23 用户裁定：直连循环替代，压低整轮推送耗时；
+            # run_supervisor_timer / 调度变体 / run_maritime_round 工具全部保留，
+            # 取消下两行注释并注释 maritime_direct_task 即可切回）：
+            # supervisor_timer_task = asyncio.create_task(run_supervisor_timer())
+            # logger.info(
+            #     "supervisor timer started (interval=%ss, auto_activation=%s)",
+            #     settings.tracks_supervisor_activation_interval_sec,
+            #     settings.tracks_auto_activation_enabled,
+            # )
+            # 启动直连研判循环（活跃闸放行时零等待连续轮：单次综合态势算子 +
+            # 态势智能体 LLM 构成关键路径，推卡/auto-coa/回写后台化；
+            # worker 锁防多副本重复研判语义不变；auto_activation 开关只控制
+            # 研判，入队始终进行——值班员手动询问仍可用）
+            maritime_direct_task = asyncio.create_task(run_maritime_direct_loop())
+            logger.info(
+                "maritime direct loop started (idle=%ss, auto_activation=%s)",
+                settings.tracks_direct_loop_idle_sec,
+                settings.tracks_auto_activation_enabled,
+            )
+
+            # 启动 trace span flush 后台任务（内存 buffer → trace_spans 表，内嵌
+            # 保留期 GC；埋点热路径零 IO，写库失败整批回 buffer 头重试，不拖垮
+            # 研判/方案/简报主链路）
+            trace_flush_task = None
+            if settings.trace_enabled:
+                from app.trace.recorder import (
+                    trace_flush_loop as _trace_flush_loop,
+                    trace_shutdown_flush as _trace_shutdown_flush,
+                )
+                trace_flush_task = asyncio.create_task(_trace_flush_loop())
+                logger.info(
+                    "trace flush loop started (interval=%ss, retention=%dd)",
+                    settings.trace_flush_interval_sec, settings.trace_retention_days,
+                )
 
             yield
 
-            # 关闭后台任务（subscriber 最前：先停增量消费，防关闭期还在触发主控 LLM）
+            # 关闭后台任务（仿真剧本最前：先停剧本推流，防关闭期继续推仿真
+            # 航迹触发研判链 LLM；随后 tracks subscriber/timer 同理）
+            from app.simulation.publisher import cancel_publisher
+            await cancel_publisher()
             tracks_task.cancel()
+            # supervisor_timer_task.cancel()  # 定时激活链暂缓（与上方创建行同步注释）
+            maritime_direct_task.cancel()
             gc_task.cancel()
             retry_task.cancel()
             ttl_task.cancel()
@@ -665,8 +770,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             mineru_doc_gc_task.cancel()
             if token_flush_task is not None:
                 token_flush_task.cancel()
-            for t in (tracks_task, gc_task, retry_task, ttl_task, notif_gc_task,
-                      mineru_doc_gc_task, token_flush_task):
+            if trace_flush_task is not None:
+                trace_flush_task.cancel()
+            for t in (tracks_task, maritime_direct_task,
+                      gc_task, retry_task, ttl_task, notif_gc_task,
+                      mineru_doc_gc_task, token_flush_task, trace_flush_task):
                 if t is None:
                     continue
                 try:
@@ -678,6 +786,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             # flush loop 已停（无并发写竞争），关闭期最终 flush 落库
             if settings.token_usage_enabled:
                 await _token_usage_shutdown_flush()
+            # trace 尾部 span 落库（须在 mysql engine dispose 之前——公共关闭区
+            # 在本块之后执行，顺序天然满足）
+            if trace_flush_task is not None:
+                await _trace_shutdown_flush()
     except Exception:
         logger.exception(
             "mcp setup failed; starting agent without mcp tools"
@@ -687,7 +799,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 from app.agent.tool.time import get_current_time
                 all_tools = (
                     [get_current_time] + frontend_tools + list(subagent_tools)
-                    + coa_tools
+                    + list(operator_tools) + list(situation_tools)
                 )
             else:
                 all_tools = (
@@ -695,6 +807,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     + frontend_tools
                 )
             app.state.agent = await set_agent(mcp_tools=all_tools)
+            # 主 graph 本尊登记（与 MCP 在线分支同款）：研判回写 supervisor-consult 用
+            from app.agent.main import set_main_agent
+            set_main_agent(app.state.agent)
             logger.info(
                 "agent singleton ready (mode=%s, no mcp tools, tools=%d)",
                 settings.agent_routing_mode, len(all_tools),
@@ -702,9 +817,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         except Exception:
             logger.exception("agent build failed")
             app.state.agent = None
-        # 降级路径同样注入主控引用（None 也要注入：清掉上次引用）
-        from app.agent.tracks.activator import set_auto_agent
-        set_auto_agent(app.state.agent)
         yield
 
     # 关闭 Redis 连接池
@@ -754,3 +866,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         logger.info("operator httpx client closed")
     except Exception:
         logger.exception("operator httpx client close failed")
+
+    # 关闭指控平台 C2 接口 httpx.AsyncClient
+    try:
+        from app.c2.client import close_c2_client
+        await close_c2_client()
+        logger.info("c2 httpx client closed")
+    except Exception:
+        logger.exception("c2 httpx client close failed")

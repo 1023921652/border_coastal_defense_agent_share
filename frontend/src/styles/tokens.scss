@@ -1,124 +1,124 @@
 // V3 CSS 变量（v2 组件级解耦 + 圆角/字号/阴影）
 //
-// 默认值与 PRESETS.ocean_blue 对齐。运行时 applyTheme 会覆盖这些静态值。
+// 默认值与 PRESETS.blue_white 对齐（新用户默认主题 = 经典蓝）。运行时 applyTheme 会覆盖这些静态值。
 // 保留的非主题化 token：--ba-width / --ba-height / --ba-sidebar-w / --ba-transition
 :root {
     // ============ 页面（1）============
-    --ba-page-bg: #1a2332;
+    --ba-page-bg: #f8fafc;
 
     // ============ 顶部栏（6）============
-    --ba-header-bg: #162030;
-    --ba-header-text: #e2e8f0;
-    --ba-header-title: #3b82f6;
-    --ba-header-border: rgba(71, 85, 105, 0.5);
+    --ba-header-bg: #ffffff;
+    --ba-header-text: #000000;
+    --ba-header-title: #1d4ed8;
+    --ba-header-border: rgba(15, 23, 42, 0.08);
     // 功能按钮（搜索/用户空间/信息中心/设置/最大化/最小化）图标两态
-    --ba-header-icon: #94a3b8;
-    --ba-header-icon-hover: #3b82f6;
+    --ba-header-icon: #64748b;
+    --ba-header-icon-hover: #1d4ed8;
     // 彩虹线两色 + 功能按钮 hover 底（独立于 accent/card 组）
-    --ba-header-logo: #3b82f6;
-    --ba-header-logo-accent: #38bdf8;
-    --ba-header-icon-hover-bg: rgba(255, 255, 255, 0.04);
+    --ba-header-logo: #1d4ed8;
+    --ba-header-logo-accent: #60a5fa;
+    --ba-header-icon-hover-bg: rgba(15, 23, 42, 0.05);
 
     // ============ 侧边栏（4）============
-    --ba-sidebar-bg: #1e2a3a;
-    --ba-sidebar-text: #e2e8f0;
-    --ba-sidebar-muted: #94a3b8;
-    --ba-sidebar-border: rgba(71, 85, 105, 0.5);
+    --ba-sidebar-bg: #ffffff;
+    --ba-sidebar-text: #000000;
+    --ba-sidebar-muted: #000000;
+    --ba-sidebar-border: rgba(15, 23, 42, 0.08);
     // 折叠把手（sidebar/main 边界圆钮）三态（fold-text 由 applyTheme 按 fold_hover 亮度派生）
-    --ba-sidebar-fold-bg: #243447;
-    --ba-sidebar-fold-border: rgba(71, 85, 105, 0.5);
-    --ba-sidebar-fold-hover: #3b82f6;
+    --ba-sidebar-fold-bg: #ffffff;
+    --ba-sidebar-fold-border: rgba(15, 23, 42, 0.1);
+    --ba-sidebar-fold-hover: #1d4ed8;
     --ba-sidebar-fold-text: #ffffff;
     // 分组头 hover 底 + 菜单激活两态（独立于 card/accent 组）
-    --ba-sidebar-hover-bg: rgba(255, 255, 255, 0.04);
-    --ba-sidebar-active: #3b82f6;
-    --ba-sidebar-active-bg: rgba(59, 130, 246, 0.1);
+    --ba-sidebar-hover-bg: rgba(15, 23, 42, 0.04);
+    --ba-sidebar-active: #1d4ed8;
+    --ba-sidebar-active-bg: rgba(29, 78, 216, 0.08);
 
     // ============ 消息气泡（6）============
-    --ba-messages-user-bg: #243447;
-    --ba-messages-user-text: #e2e8f0;
-    --ba-messages-user-hover: #2d3f54;
-    --ba-messages-asst-bg: #1a2332;
-    --ba-messages-asst-text: #e2e8f0;
-    --ba-messages-asst-hover: #243447;
-    --ba-messages-link: #3b82f6;
+    --ba-messages-user-bg: #dbeafe;
+    --ba-messages-user-text: #000000;
+    --ba-messages-user-hover: #c7ddf8;
+    --ba-messages-asst-bg: #ffffff;
+    --ba-messages-asst-text: #000000;
+    --ba-messages-asst-hover: #f1f5f9;
+    --ba-messages-link: #1d4ed8;
     // 失败/警示/操作按钮/徽章（独立于 accent/status/card/button 组）
-    --ba-messages-danger: #ef4444;
-    --ba-messages-warn: #f59e0b;
-    --ba-messages-action: #94a3b8;
-    --ba-messages-action-bg: rgba(255, 255, 255, 0.04);
-    --ba-messages-badge-success: #10b981;
+    --ba-messages-danger: #dc2626;
+    --ba-messages-warn: #d97706;
+    --ba-messages-action: #000000;
+    --ba-messages-action-bg: rgba(15, 23, 42, 0.04);
+    --ba-messages-badge-success: #16a34a;
 
     // ============ 输入栏（5）============
-    --ba-input-bg: #162030;
-    --ba-input-text: #e2e8f0;
-    --ba-input-placeholder: #64748b;
-    --ba-input-border: rgba(71, 85, 105, 0.5);
+    --ba-input-bg: #ffffff;
+    --ba-input-text: #000000;
+    --ba-input-placeholder: #000000;
+    --ba-input-border: rgba(15, 23, 42, 0.12);
     --ba-input-focus: transparent;
     // 图标按钮/发送按钮（独立于 sidebar/accent/button 组）
-    --ba-input-icon: #94a3b8;
-    --ba-input-icon-hover-bg: rgba(255, 255, 255, 0.04);
-    --ba-input-icon-hover: #3b82f6;
-    --ba-input-send-bg: #3b82f6;
-    --ba-input-send-hover: #2563eb;
+    --ba-input-icon: #64748b;
+    --ba-input-icon-hover-bg: rgba(15, 23, 42, 0.06);
+    --ba-input-icon-hover: #1d4ed8;
+    --ba-input-send-bg: #1d4ed8;
+    --ba-input-send-hover: #1e40af;
     --ba-input-send-text: #ffffff;
 
     // ============ 按钮（3）：实心主按钮 ============
-    --ba-button-primary: #3b82f6;
-    --ba-button-hover: #2563eb;
+    --ba-button-primary: #1d4ed8;
+    --ba-button-hover: #1e40af;
     --ba-button-text: #ffffff;
 
     // ============ 朴素按钮（5）：关闭/取消/tab/图标钮等次要按钮 ============
-    --ba-button-plain-bg: rgba(255, 255, 255, 0.06);
-    --ba-button-plain-bg-hover: rgba(255, 255, 255, 0.12);
-    --ba-button-plain-border: rgba(71, 85, 105, 0.5);
-    --ba-button-plain-text: #cbd5e1;
-    --ba-button-plain-text-hover: #ffffff;
+    --ba-button-plain-bg: #f5f7fa;
+    --ba-button-plain-bg-hover: #e8eef7;
+    --ba-button-plain-border: rgba(15, 23, 42, 0.14);
+    --ba-button-plain-text: #475569;
+    --ba-button-plain-text-hover: #1d4ed8;
 
     // ============ 浅实心按钮（5）：次级主操作（新建库/应用主题/企业选中卡）============
-    --ba-button-light-bg: rgba(59, 130, 246, 0.1);
-    --ba-button-light-bg-hover: rgba(37, 99, 235, 0.3);
-    --ba-button-light-border: rgba(59, 130, 246, 0.3);
-    --ba-button-light-text: #ffffff;
-    --ba-button-light-text-hover: #ffffff;
+    --ba-button-light-bg: rgba(29, 78, 216, 0.1);
+    --ba-button-light-bg-hover: rgba(30, 64, 175, 0.25);
+    --ba-button-light-border: rgba(29, 78, 216, 0.3);
+    --ba-button-light-text: #0f172a;
+    --ba-button-light-text-hover: #1d4ed8;
 
     // ============ 浅朴素按钮（5）：tab/面包屑段/图标钮静止态，hover 显底 ============
     --ba-button-plain-light-bg: transparent;
-    --ba-button-plain-light-bg-hover: rgba(255, 255, 255, 0.06);
+    --ba-button-plain-light-bg-hover: rgba(15, 23, 42, 0.06);
     --ba-button-plain-light-border: transparent;
-    --ba-button-plain-light-text: #94a3b8;
-    --ba-button-plain-light-text-hover: #e2e8f0;
+    --ba-button-plain-light-text: #64748b;
+    --ba-button-plain-light-text-hover: #0f172a;
 
     // ============ 对话框（6）============
-    --ba-dialog-bg: #1e2a3a;
-    --ba-dialog-title: #e2e8f0;
-    --ba-dialog-text: #e2e8f0;
-    --ba-dialog-border: rgba(71, 85, 105, 0.5);
-    --ba-dialog-overlay: rgba(0, 0, 0, 0.5);
-    --ba-dialog-shadow: rgba(0, 0, 0, 0.35);
+    --ba-dialog-bg: #ffffff;
+    --ba-dialog-title: #000000;
+    --ba-dialog-text: #000000;
+    --ba-dialog-border: rgba(15, 23, 42, 0.1);
+    --ba-dialog-overlay: rgba(15, 23, 42, 0.4);
+    --ba-dialog-shadow: rgba(15, 23, 42, 0.18);
 
     // ============ 强调（4）============
-    --ba-accent-brand: #3b82f6;
-    --ba-accent-accent: #38bdf8;
-    --ba-accent-danger: #ef4444;
-    --ba-accent-strong-border: rgba(148, 163, 184, 0.7);
+    --ba-accent-brand: #1d4ed8;
+    --ba-accent-accent: #3b82f6;
+    --ba-accent-danger: #dc2626;
+    --ba-accent-strong-border: rgba(30, 64, 175, 0.4);
 
     // ============ 卡片（6，卡片族通用：workspace 三卡 / 通知条目 / 弹层内卡 / 登录卡）============
-    --ba-card-bg: #1e2a3a;
-    --ba-card-text: #e2e8f0;
-    --ba-card-muted: #94a3b8;
-    --ba-card-border: rgba(71, 85, 105, 0.5);
-    --ba-card-hover-bg: rgba(255, 255, 255, 0.04);
-    --ba-card-tag-bg: rgba(59, 130, 246, 0.15);
+    --ba-card-bg: #ffffff;
+    --ba-card-text: #000000;
+    --ba-card-muted: #000000;
+    --ba-card-border: rgba(15, 23, 42, 0.1);
+    --ba-card-hover-bg: rgba(15, 23, 42, 0.04);
+    --ba-card-tag-bg: rgba(29, 78, 216, 0.1);
 
     // ============ 状态色（3，语义状态：工具徽章 / 上传徽章 / 通知 severity）============
-    --ba-status-success: #10b981;
-    --ba-status-warning: #f59e0b;
-    --ba-status-info: #3b82f6;
+    --ba-status-success: #16a34a;
+    --ba-status-warning: #d97706;
+    --ba-status-info: #1d4ed8;
 
     // ============ 滚动条（2，全局）============
-    --ba-scrollbar-thumb: rgba(148, 163, 184, 0.3);
-    --ba-scrollbar-thumb-hover: rgba(148, 163, 184, 0.5);
+    --ba-scrollbar-thumb: rgba(100, 116, 139, 0.35);
+    --ba-scrollbar-thumb-hover: rgba(100, 116, 139, 0.55);
 
     // ============ 圆角（4，全局共享）============
     --ba-radius-lg: 16px;
@@ -132,37 +132,37 @@
     --ba-font-lg: 16px;
     --ba-font-xl: 18px;
 
-    // ============ 阴影（3，全局共享）============
-    --ba-shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.15);
-    --ba-shadow-md: 0 8px 24px rgba(0, 0, 0, 0.3);
-    --ba-shadow-lg: 0 16px 48px rgba(0, 0, 0, 0.5);
+    // ============ 阴影（3，全局共享：浅色主题低 alpha）============
+    --ba-shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.08);
+    --ba-shadow-md: 0 8px 24px rgba(0, 0, 0, 0.15);
+    --ba-shadow-lg: 0 16px 48px rgba(0, 0, 0, 0.25);
 
     // ============ 演示页（11，SPA 独立引导页，独立于聊天面板各区域）============
-    --ba-spa-bg: #1a2332;
-    --ba-spa-header-bg: #162030;
-    --ba-spa-header-title: #3b82f6;
-    --ba-spa-header-text: #e2e8f0;
-    --ba-spa-header-border: rgba(71, 85, 105, 0.5);
-    --ba-spa-card-bg: #243447;
-    --ba-spa-card-border: rgba(71, 85, 105, 0.5);
-    --ba-spa-card-title: #3b82f6;
-    --ba-spa-card-text: #94a3b8;
-    --ba-spa-feature-bg: #2d3f54;
-    --ba-spa-accent: #3b82f6;
-    --ba-spa-danger: #ef4444;
+    --ba-spa-bg: #f8fafc;
+    --ba-spa-header-bg: #ffffff;
+    --ba-spa-header-title: #1d4ed8;
+    --ba-spa-header-text: #334155;
+    --ba-spa-header-border: rgba(15, 23, 42, 0.08);
+    --ba-spa-card-bg: #ffffff;
+    --ba-spa-card-border: rgba(15, 23, 42, 0.08);
+    --ba-spa-card-title: #1d4ed8;
+    --ba-spa-card-text: #64748b;
+    --ba-spa-feature-bg: #dbeafe;
+    --ba-spa-accent: #1d4ed8;
+    --ba-spa-danger: #dc2626;
 
     // ============ 派生（applyTheme 写入，:root 这里仅 fallback）============
-    --ba-brand-dim: rgba(59, 130, 246, 0.1);
-    --ba-brand-glow: rgba(59, 130, 246, 0.3);
-    --ba-accent-dim: rgba(56, 189, 248, 0.12);
-    --ba-danger-dim: rgba(239, 68, 68, 0.15);
-    --ba-status-success-dim: rgba(16, 185, 129, 0.12);
-    --ba-status-warning-dim: rgba(245, 158, 11, 0.12);
-    --ba-status-info-dim: rgba(59, 130, 246, 0.12);
+    --ba-brand-dim: rgba(29, 78, 216, 0.1);
+    --ba-brand-glow: rgba(29, 78, 216, 0.3);
+    --ba-accent-dim: rgba(59, 130, 246, 0.12);
+    --ba-danger-dim: rgba(220, 38, 38, 0.15);
+    --ba-status-success-dim: rgba(22, 163, 74, 0.12);
+    --ba-status-warning-dim: rgba(217, 119, 6, 0.12);
+    --ba-status-info-dim: rgba(29, 78, 216, 0.12);
     // 区域级派生（从各区域强调色算 dim/glow）
-    --ba-sidebar-fold-glow: rgba(59, 130, 246, 0.4);
-    --ba-messages-danger-dim: rgba(239, 68, 68, 0.15);
-    --ba-messages-link-dim: rgba(59, 130, 246, 0.1);
+    --ba-sidebar-fold-glow: rgba(29, 78, 216, 0.4);
+    --ba-messages-danger-dim: rgba(220, 38, 38, 0.15);
+    --ba-messages-link-dim: rgba(29, 78, 216, 0.1);
     --ba-input-focus-dim: rgba(59, 130, 246, 0.1);
     // 键盘焦点环（focus.scss 消费）：引用 header.logo 强调色，
     // applyTheme 覆盖 --ba-header-logo 后焦点环自动跟随，无需进 theme schema

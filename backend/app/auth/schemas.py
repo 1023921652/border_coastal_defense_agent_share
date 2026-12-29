@@ -139,6 +139,14 @@ class EnterpriseCreate(BaseModel):
     slug: str = Field(min_length=1, max_length=64, pattern=r"^[a-z0-9][a-z0-9-]*$")
 
 
+class EnterpriseSelfServeIn(EnterpriseCreate):
+    """自助注册企业：无企业用户拿不到 JWT（两步登录死锁），以第一步登录
+    已验证的 identifier+password 作为身份证明——无状态、零 token 侵入。"""
+
+    identifier: str = Field(min_length=1, description="用户名/邮箱/手机号")
+    password: str = Field(min_length=1)
+
+
 class EnterpriseOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: int
@@ -639,10 +647,44 @@ class SidebarConfig(BaseModel):
 
 
 class SidebarOut(BaseModel):
-    """GET /v1/auth/me/sidebar 响应。sidebar 为 null 表示未配置（前端用预设）。"""
+    """GET /v1/auth/me/sidebar 响应。未配置/脏数据时后端返回 DEFAULT_SIDEBAR_CONFIG。"""
     model_config = ConfigDict(extra="forbid")
 
     sidebar: Optional[SidebarConfig] = None
+
+
+# 侧边栏默认配置：用户无 sidebar_config（新用户/清库重建/脏数据）时的服务端兜底。
+# 内容取自 2026-12 定制版（宿主库 admin 用户编辑态：快捷访问 1 组 3 项）。
+# 定义即 SidebarConfig 实例——模块加载期完成契约校验，常量写错 import 期即炸。
+DEFAULT_SIDEBAR_CONFIG = SidebarConfig(
+    groups=[
+        SidebarGroup(
+            id="situation",
+            icon="🔍",
+            label="快捷访问",
+            items=[
+                SidebarItem(
+                    id="threat_overall",
+                    label="推送最新态势",
+                    prompt="调用海防智能体分析当前最新态势。",
+                ),
+                SidebarItem(
+                    id="threat_high",
+                    label="高威胁目标",
+                    prompt=(
+                        "对所有目标进行意图研判、威胁评估输出威胁等级为"
+                        "重要或严重的目标，输出其运动特征"
+                    ),
+                ),
+                SidebarItem(
+                    id="i_my2qaeh5gus8",
+                    label="无人装备状态",
+                    prompt="列出当前可用的无人装备状态",
+                ),
+            ],
+        ),
+    ],
+)
 
 
 class SidebarUpdate(SidebarConfig):

@@ -1,0 +1,30 @@
+{
+  "units": [
+    {
+      "uid": "UNIT-UAV",
+      "name": "舰载侦察无人机",
+      "kind": "soft",
+      "domain": "air",
+      "asset": "值班警戒锚地",
+      "capabilities": ["红外广域搜索", "抵近成像侦察", "LED照明警告"],
+      "range": 15000.0,
+      "reaction": 30.0,
+      "interceptSpeed": 0.0,
+      "magazine": 6,
+      "simultaneous": 2
+    },
+    {
+      "uid": "UNIT-USV",
+      "name": "无人拦截艇",
+      "kind": "hard",
+      "domain": "surface",
+      "asset": "值班警戒锚地",
+      "capabilities": ["声光警告驱离", "航线封堵拦截", "S形航线压缩截停", "引导停船管控"],
+      "range": 8000.0,
+      "reaction": 60.0,
+      "interceptSpeed": 15.0,
+      "magazine": 4,
+      "simultaneous": 2
+    }
+  ]
+}

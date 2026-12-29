@@ -1,12 +1,11 @@
 [project]
 name = "operator"
-version = "0.1.0"
-description = "边海防 AI 协同作战——算子服务（意图识别 / 威胁评估 / 态势综合 / 方案生成）"
+version = "0.2.0"
+description = "边海防 AI 协同作战——算子服务（意图识别 / 威胁评估 / 态势综合 / 方案生成，确定性规则）"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "fastapi[standard]>=0.136.1",
-    "openai>=2.43.0",
     "pydantic-settings>=2.14.1",
     "pytest>=9.0.3",
     "pytest-asyncio>=0.24.0",

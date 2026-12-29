@@ -3,13 +3,15 @@
 // 覆盖：
 // - 视图切换既有行为回归（setView / toggleView）
 // - toggleMaximize 翻转 panelMaximized（多次连续翻转）
-// - toggleSidebar 翻转 / setSidebarCollapsed 显式设置
+// - toggleSidebar 翻转 / setSidebarCollapsed 显式设置（新用户默认折叠）
+// - sidebarCollapsed 持久化（v3_settings：预置展开态/落盘回读/脏数据回退）
 // - pendingSettingsTab（'?' 键 → 设置 shortcuts tab 跨树中转）
 import { describe, it, expect, beforeEach } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { useUiStore } from '@/core/stores/ui'
 
 beforeEach(() => {
+  localStorage.removeItem('v3_settings') // ui 初值吃 v3_settings，防跨用例污染
   setActivePinia(createPinia())
 })
 
@@ -66,15 +68,57 @@ describe('panelMaximized（自 Panel.vue 下沉）', () => {
   })
 })
 
-describe('sidebarCollapsed（自 Panel.vue 下沉）', () => {
-  it('初始 false；toggleSidebar 翻转 / setSidebarCollapsed 显式设置', () => {
+describe('sidebarCollapsed（自 Panel.vue 下沉；新用户默认折叠）', () => {
+  it('新用户初始 true；toggleSidebar 翻转 / setSidebarCollapsed 显式设置', () => {
     const ui = useUiStore()
-    expect(ui.sidebarCollapsed).toBe(false)
-    ui.toggleSidebar()
     expect(ui.sidebarCollapsed).toBe(true)
-    ui.setSidebarCollapsed(false)
+    ui.toggleSidebar()
     expect(ui.sidebarCollapsed).toBe(false)
     ui.setSidebarCollapsed(true)
     expect(ui.sidebarCollapsed).toBe(true)
+    ui.setSidebarCollapsed(false)
+    expect(ui.sidebarCollapsed).toBe(false)
+  })
+})
+
+describe('sidebarCollapsed 持久化（v3_settings）', () => {
+  it('预置展开态 → 老用户保持既有选择（初始展开）', () => {
+    localStorage.setItem('v3_settings', JSON.stringify({ sidebarCollapsed: false }))
+    setActivePinia(createPinia()) // 新 pinia 触发 settings 重新读盘
+    const ui = useUiStore()
+    expect(ui.sidebarCollapsed).toBe(false)
+  })
+
+  it('预置折叠态 → 初始折叠', () => {
+    localStorage.setItem('v3_settings', JSON.stringify({ sidebarCollapsed: true }))
+    setActivePinia(createPinia())
+    expect(useUiStore().sidebarCollapsed).toBe(true)
+  })
+
+  it('toggleSidebar 后落盘 v3_settings，新 store 实例回读保持', () => {
+    const ui = useUiStore()
+    ui.toggleSidebar() // 折叠 → 展开
+    const saved = JSON.parse(localStorage.getItem('v3_settings') || '{}')
+    expect(saved.sidebarCollapsed).toBe(false)
+    setActivePinia(createPinia())
+    expect(useUiStore().sidebarCollapsed).toBe(false)
+  })
+
+  it('setSidebarCollapsed 同样落盘', () => {
+    const ui = useUiStore()
+    ui.setSidebarCollapsed(true)
+    expect(JSON.parse(localStorage.getItem('v3_settings') || '{}').sidebarCollapsed).toBe(true)
+  })
+
+  it('脏数据（非 boolean）→ 回退默认折叠', () => {
+    localStorage.setItem('v3_settings', JSON.stringify({ sidebarCollapsed: 'yes' }))
+    setActivePinia(createPinia())
+    expect(useUiStore().sidebarCollapsed).toBe(true)
+  })
+
+  it('v3_settings 缺字段（老版本数据）→ 回退默认折叠', () => {
+    localStorage.setItem('v3_settings', JSON.stringify({ apiUrl: 'http://x' }))
+    setActivePinia(createPinia())
+    expect(useUiStore().sidebarCollapsed).toBe(true)
   })
 })

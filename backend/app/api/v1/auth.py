@@ -46,6 +46,7 @@ from app.auth.schemas import (
     EnterpriseCreate,
     EnterpriseLoginIn,
     EnterpriseOut,
+    EnterpriseSelfServeIn,
     EnterpriseUpdateIn,
     InvitationCreateIn,
     InvitationOut,
@@ -498,6 +499,13 @@ async def me_endpoint(session: SessionDep, ctx: CurrentUser):
             session, user_id=ctx.user_id, tenant_id=ctx.tenant_id
         )
     except service.AuthError as e:
+        # 用户/企业已不存在（被删）＝凭证实质失效，按鉴权失败返 401；
+        # 资源 404 语义会让前端 401 专属的 refresh/re-auth 拦截链失配（卡死）
+        if e.code in ("user_not_found", "enterprise_not_found"):
+            raise HTTPException(
+                status_code=401,
+                detail={"code": e.code, "message": "identity no longer exists"},
+            ) from e
         _raise_from_auth_error(e)
     return MeOut(
         user_id=user.id,
@@ -625,16 +633,10 @@ async def get_sidebar_endpoint(
     session: SessionDep,
     ctx: CurrentUser,
 ):
-    """读取当前用户侧边栏配置。sidebar=null 表示未配置（前端 fallback 预设）。"""
+    """读取当前用户侧边栏配置；未配置/脏数据由 service 统一回默认（DEFAULT_SIDEBAR_CONFIG），
+    响应永不为 null。"""
     raw = await service.aget_sidebar(session, user_id=ctx.user_id)
-    if raw is None:
-        return SidebarOut(sidebar=None)
-    try:
-        config = SidebarConfig.model_validate(raw)
-    except Exception:
-        # 脏数据（旧版本 / 手改 DB / 字段缺失）→ 视为未配置，让前端用预设
-        return SidebarOut(sidebar=None)
-    return SidebarOut(sidebar=config)
+    return SidebarOut(sidebar=SidebarConfig.model_validate(raw))
 
 
 @router.put("/me/sidebar", response_model=SidebarOut)
@@ -805,6 +807,50 @@ async def create_enterprise_endpoint(
                 user_id=ctx.user_id,
                 enterprise_id=ent.id,
                 action="enterprise.create",
+                target_type="enterprise",
+                target_id=ent.id,
+                ip=_client_ip(request),
+                ua=_client_ua(request),
+            )
+    except service.AuthError as e:
+        _raise_from_auth_error(e)
+    return EnterpriseOut.model_validate(ent, from_attributes=True)
+
+
+@router.post(
+    "/enterprises/register",
+    response_model=EnterpriseOut,
+    status_code=status.HTTP_201_CREATED,
+)
+@limiter.limit(f"{settings.rate_limit_register_per_minute}/minute")
+async def self_serve_create_enterprise_endpoint(
+    body: EnterpriseSelfServeIn,
+    request: Request,
+    session: SessionDep,
+):
+    """自助注册企业（打通「无企业用户拿不到 token」死锁）。
+
+    无 JWT——调用方是无企业用户（两步登录第一步后拿不到 token），身份证明
+    为第一步登录已验证过的 identifier+password（GitHub 敏感操作同款范式）。
+    creator 自动成为新企业 owner（service.create_enterprise 原子 7 步）。
+    与上方需 JWT 的 POST /enterprises 语义分工：本端点只服务首家企业开通。
+    """
+    try:
+        async with session.begin():
+            user = await service.verify_login_user(
+                session, identifier=body.identifier, password=body.password
+            )
+            ent = await service.create_enterprise(
+                session,
+                creator_user_id=user.id,
+                name=body.name,
+                slug=body.slug,
+            )
+            await service.audit(
+                session,
+                user_id=user.id,
+                enterprise_id=ent.id,
+                action="enterprise.self_register",
                 target_type="enterprise",
                 target_id=ent.id,
                 ip=_client_ip(request),

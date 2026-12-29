@@ -68,6 +68,7 @@ function chunk(delta: Record<string, unknown>): OpenAIStreamChunk {
 
 describe('chat store ui_action 带外帧消费', () => {
   beforeEach(() => {
+    localStorage.removeItem('v3_settings') // ui/sidebarCollapsed 初值吃 v3_settings，防跨用例污染
     setActivePinia(createPinia())
   })
 
@@ -113,7 +114,7 @@ describe('chat store ui_action 带外帧消费', () => {
   it('toggle_sidebar：翻转 sidebarCollapsed', () => {
     const store = pushAssistant()
     const ui = useUiStore()
-    expect(ui.sidebarCollapsed).toBe(false)
+    ui.setSidebarCollapsed(false) // 前置显式置展开（新用户默认折叠，不依赖默认值）
     store.onStreamChunk(0, chunk({ ui_action: { action: 'toggle_sidebar' } }))
     expect(ui.sidebarCollapsed).toBe(true)
   })
@@ -135,6 +136,7 @@ describe('chat store ui_action 带外帧消费', () => {
     try {
       const store = pushAssistant()
       const ui = useUiStore()
+      ui.setSidebarCollapsed(false) // 显式已知初值（新用户默认折叠）
       store.onStreamChunk(0, chunk({ ui_action: { action: 'future_action' } }))
       expect(ui.activeView).toBe('chat')
       expect(ui.panelMaximized).toBe(false)

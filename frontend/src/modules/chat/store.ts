@@ -23,6 +23,7 @@ import { chat as apiChat, streamChat as apiStreamChat } from '@/modules/chat/api
 import * as chatHistoryApi from '@/modules/chat/api/history'
 import { useSettingsStore } from '@/core/stores/settings'
 import { useUiStore } from '@/core/stores/ui'
+import { randomUuid } from '@/core/utils/uuid'
 import { ApiError } from '@/core/errors/apiError'
 import { getAuthContext } from '@/core/auth-context'
 import { useVoiceSession } from '@/modules/chat/voice/useVoiceSession'
@@ -150,7 +151,7 @@ function friendlyMessage(err: unknown): string {
 
 /** 前端本地生成的临时消息 id（多选 key / 渲染 key 稳定；后端加载时整体替换） */
 function genLocalMsgId(): string {
-  return `local-${crypto.randomUUID()}`
+  return `local-${randomUuid()}`
 }
 
 /** 把后端 MessageItemDTO 转成前端 ChatMessage（含图片懒加载 URL 占位） */
@@ -823,7 +824,7 @@ export const useChatStore = defineStore('chat', {
       const settings = useSettingsStore()
       await this.purgeExpired()
       const scope = currentScope()
-      if (!scope) return // 未登录：App.vue 已 v-if 切到 LoginView，此处防御
+      if (!scope) return // 未登录：App.vue 已 v-if 切到自动登录门，此处防御
       // 一次性迁移：旧 v3_chat_<tenant> → v3_chat_<userId>
       await this.migrateLegacyScope(settings.tenant, scope)
 
