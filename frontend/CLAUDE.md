@@ -2,7 +2,7 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-所有修改尽量使用 async 代码；代码中原有正确的注释需保留。
+
 
 ## 项目定位
 
